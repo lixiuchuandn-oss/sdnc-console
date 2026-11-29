@@ -12,6 +12,8 @@ import {
 import { checkPermission } from '../../permissions';
 import { logger } from '../../utils/logger';
 import { freezeSrv6BaselineJson } from '../../utils/stripVrrpOwnedFields';
+import { In } from 'typeorm';
+import { SRv6Tunnel } from '../../entities/vRouter/SRv6Tunnel';
 
 const vrConfigLog = logger.child('VR-Config');
 
@@ -430,7 +432,11 @@ vrConfigRoutes.post('/upsert', async (req, res) => {
               ? (config as Record<string, unknown>)
               : (JSON.parse(jsonStr) as Record<string, unknown>);
           const { parseSrv6Baseline } = await import('./srv6.baseline');
-          const { mergeRoleWizardIntentIntoBaseline } = await import('./srv6.roleWizardBaseline');
+          const {
+            mergeRoleWizardIntentIntoBaseline,
+            resolveProtectLanVrfsFromBoundIfNames,
+          } = await import('./srv6.roleWizardBaseline');
+          const { resolveHubLanIfFromTunnel } = await import('./srv6.hub');
           const baseline = parseSrv6Baseline(record);
           if (!baseline) {
             return res.status(409).json({
@@ -439,7 +445,31 @@ vrConfigRoutes.post('/upsert', async (req, res) => {
               message: 'SRv6 基线无法解析，已中止保存。请先修复基线或删除相关隧道后再试。',
             });
           }
-          const nextBaseline = mergeRoleWizardIntentIntoBaseline(baseline, incoming);
+          // Hub：仅保护隧道实际绑定的 LAN VRF，允许删未绑定残留（如旧 DEDICATED 口）
+          const boundLanIfs = new Set<string>();
+          const refIds = [...new Set(srv6Refs.map((r) => r.tunnelId))];
+          if (refIds.length) {
+            const tunnels = await AppDataSource.getRepository(SRv6Tunnel).find({
+              where: { id: In(refIds) },
+            });
+            for (const t of tunnels) {
+              // 仅当本 VR 是该隧道 Hub 槽位时计入绑定 LAN
+              const hubUuid = String(t.hubBindings?.hubPeUuid || '').trim();
+              const isHubSlot =
+                hubUuid === uuid ||
+                (t.hubPeSlot === 'peA' && t.peA === uuid) ||
+                (t.hubPeSlot === 'peB' && t.peB === uuid);
+              if (!isHubSlot) continue;
+              const lanIf = resolveHubLanIfFromTunnel(t);
+              if (lanIf) boundLanIfs.add(lanIf);
+            }
+          }
+          const protectLanVrfs = resolveProtectLanVrfsFromBoundIfNames(baseline, boundLanIfs);
+          const nextBaseline = mergeRoleWizardIntentIntoBaseline(
+            baseline,
+            incoming,
+            protectLanVrfs ? { protectLanVrfs } : undefined,
+          );
           record.srv6BaselineJson = freezeSrv6BaselineJson(JSON.stringify(nextBaseline));
           record.srv6BaselineAt = new Date();
           await repo.save(record);

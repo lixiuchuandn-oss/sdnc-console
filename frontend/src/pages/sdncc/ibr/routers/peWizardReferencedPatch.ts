@@ -8,6 +8,7 @@ import {
   attachHubInventoryToConfig,
   buildHubInventoryFromPeWizardValues,
   parseHubInventoryFromConfig,
+  TOWER_HUB_INVENTORY_KEY,
   type HubInventory,
   type HubLanFormRow,
   type HubWanFormRow,
@@ -770,7 +771,10 @@ export const lockedLanFieldChanges = (
     if (diffs.length) out.push(`VRF ${vrf}：${diffs.join('，')}`);
   });
   for (const vrf of saved.keys()) {
-    if (!present.has(vrf)) out.push(`VRF ${vrf}：不可删除（已被隧道引用）`);
+    if (present.has(vrf)) continue;
+    // Hub：仅拦截仍被隧道绑定的 VRF；未绑定残留 LAN（如 0/b/0·10002）允许删除
+    if (opts?.lockedVrfs && !opts.lockedVrfs.has(vrf)) continue;
+    out.push(`VRF ${vrf}：不可删除（已被隧道引用）`);
   }
   return out;
 };
@@ -786,6 +790,74 @@ export const lockedWanFieldChanges = (
   return [...locked]
     .filter((ifName) => !present.some((p) => wanIfNamesMatch(p, ifName)))
     .map((ifName) => `WAN ${ifName}：不可删除（已被隧道引用）`);
+};
+
+/** Hub：剔除未保留的 LAN VRF 实例、对应 BGP 段、接口、pe.lanConfig、inventory */
+export const pruneUnboundHubLanResidues = (
+  cfg: Record<string, unknown>,
+  keepVrfs: Set<string>,
+): string[] => {
+  const labels: string[] = [];
+  const curVrf = Array.isArray(cfg.vrf) ? (cfg.vrf as unknown[]).map(Number) : [];
+  const dropped = curVrf.filter((v) => Number.isFinite(v) && !keepVrfs.has(String(v)));
+  if (dropped.length) {
+    cfg.vrf = curVrf.filter((v) => keepVrfs.has(String(v)));
+    labels.push(`移除 VRF ${dropped.join('、')}`);
+  }
+  const curBgp = Array.isArray(cfg.bgp) ? (cfg.bgp as Record<string, unknown>[]) : [];
+  const nextBgp = curBgp.filter((b) => isPublicBgp(b) || keepVrfs.has(text(b.vrf)));
+  if (nextBgp.length !== curBgp.length) {
+    cfg.bgp = nextBgp;
+    if (!dropped.length) labels.push('移除未绑定 LAN BGP');
+  }
+  for (const key of IFACE_BUCKETS) {
+    const arr = Array.isArray(cfg[key]) ? (cfg[key] as Record<string, unknown>[]) : [];
+    if (!arr.length) continue;
+    const filtered = arr.filter((it) => {
+      const v = it?.vrf;
+      if (v === undefined || v === null || String(v).trim() === '' || Number(v) === 0) return true;
+      return keepVrfs.has(text(v));
+    });
+    if (filtered.length !== arr.length) {
+      cfg[key] = filtered;
+      labels.push('移除未绑定 LAN 口');
+    }
+  }
+  const pe =
+    cfg.pe && typeof cfg.pe === 'object' && !Array.isArray(cfg.pe)
+      ? (cfg.pe as Record<string, unknown>)
+      : undefined;
+  if (pe) {
+    const list = [pe.lanConfig, pe.LanConfig, pe.lanConfigs].find(Array.isArray) as
+      | Record<string, unknown>[]
+      | undefined;
+    if (list) {
+      const filtered = list.filter((row) => {
+        const v = text(row?.vrf);
+        return !v || keepVrfs.has(v);
+      });
+      if (filtered.length !== list.length) {
+        pe.lanConfig = filtered;
+        delete pe.LanConfig;
+        delete pe.lanConfigs;
+        cfg.pe = pe;
+        labels.push('移除未绑定 LAN 侧配置');
+      }
+    }
+  }
+  const inv = cfg[TOWER_HUB_INVENTORY_KEY];
+  if (inv && typeof inv === 'object' && !Array.isArray(inv) && Array.isArray((inv as { lan?: unknown }).lan)) {
+    const lan = (inv as { lan: Record<string, unknown>[] }).lan;
+    const filtered = lan.filter((l) => {
+      const v = text(l?.vrf);
+      return !v || keepVrfs.has(v);
+    });
+    if (filtered.length !== lan.length) {
+      (inv as { lan: Record<string, unknown>[] }).lan = filtered;
+      labels.push('移除未绑定 LAN inventory');
+    }
+  }
+  return labels;
 };
 
 /**
@@ -809,9 +881,14 @@ export function applyPeWizardReferencedChanges(
   const cfg = cloneCfg(existing);
   const changedLabels: string[] = [];
   const blockedReasons: string[] = [];
+  const hubLockedVrfs =
+    opts.isHubPe && opts.boundLanIfNames !== undefined
+      ? lockedLanVrfsForBound(existing, opts.boundLanIfNames)
+      : undefined;
   if (opts.boundLanIfNames !== undefined) {
     const identity = lockedLanFieldChanges(existing, values.lanConfigs, {
       boundLanIfNames: opts.boundLanIfNames,
+      ...(hubLockedVrfs ? { lockedVrfs: hubLockedVrfs } : {}),
     }).filter((l) => /LAN 口|LAN IPv4/.test(l));
     if (identity.length) {
       return { cfg: cloneCfg(existing), changedLabels: [], blockedReasons: identity };
@@ -842,10 +919,6 @@ export function applyPeWizardReferencedChanges(
   }
 
   if (opts.fullCfg) {
-    const hubLockedVrfs =
-      opts.isHubPe && opts.boundLanIfNames !== undefined
-        ? lockedLanVrfsForBound(existing, opts.boundLanIfNames)
-        : undefined;
     changedLabels.push(...mergeInterfacesAndLanBgp(cfg, opts.fullCfg, blockedReasons, hubLockedVrfs));
     if (blockedReasons.length) {
       return { cfg: cloneCfg(existing), changedLabels: [], blockedReasons };
@@ -885,6 +958,15 @@ export function applyPeWizardReferencedChanges(
     attachHubInventoryToConfig(cfg, nextInv);
     const label = hubInventoryChangeLabel(existing, prevInv, nextInv, !realInv);
     if (label.length) changedLabels.push(...label);
+    // 向导已去掉、且未被隧道绑定的 LAN：从 vrf/bgp/接口剔除（否则只改 pe.lanConfig 仍残留）
+    if (hubLockedVrfs) {
+      const keep = new Set<string>(hubLockedVrfs);
+      (values.lanConfigs || []).forEach((r) => {
+        const v = text(r?.vrf);
+        if (v) keep.add(v);
+      });
+      changedLabels.push(...pruneUnboundHubLanResidues(cfg, keep));
+    }
   }
 
   return { cfg, changedLabels: [...new Set(changedLabels)] };
