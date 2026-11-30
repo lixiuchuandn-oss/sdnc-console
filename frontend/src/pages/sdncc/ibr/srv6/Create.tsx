@@ -28,7 +28,7 @@ import {
 import {
   inferTunnelLinkTypeFromRoles,
   inferTunnelTopologyFromRoles,
-  resolveHubPeSlotFromRoles,
+  resolveHubPeSlotForWizard,
   SRV6_PUBLIC_EBGP_MULTIHOP,
   tunnelLinkTypeLabel,
   tunnelLinkTypeToTopology,
@@ -1049,10 +1049,16 @@ const SRv6CreatePage: React.FC = () => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editId, formValues?.peA, formValues?.peB, rolesMap]);
 
+  // spoke_hub：允许先选任意一端 Hub 即展开互联配置（不必先凑齐 Spoke）
   const inferredHubPeSlot = useMemo(
-    () => resolveHubPeSlotFromRoles(getPeRole(formValues?.peA), getPeRole(formValues?.peB)),
+    () =>
+      resolveHubPeSlotForWizard(
+        getPeRole(formValues?.peA),
+        getPeRole(formValues?.peB),
+        tunnelLinkType,
+      ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [formValues?.peA, formValues?.peB, rolesMap],
+    [formValues?.peA, formValues?.peB, rolesMap, tunnelLinkType],
   );
 
   const hubPortRegistry = useMemo(() => {
@@ -1072,7 +1078,7 @@ const SRv6CreatePage: React.FC = () => {
     const fromApi = rows
       .filter((o) => o.selectable !== false)
       .map((o) => ({
-        value: o.id,
+        value: String(o.id),
         label: o.label || `${o.ifName} · ${o.ipv6}`,
         ifName: o.ifName,
         ipv6: o.ipv6,
@@ -1128,7 +1134,7 @@ const SRv6CreatePage: React.FC = () => {
             ? `已用于 ${tunnelNames.join('、')} · 可复用`
             : '空闲';
       return {
-        value: row.id,
+        value: String(row.id),
         label: `${row.ifName} · VRF ${row.vrf} [${tag}]`,
         ifName: row.ifName,
         vrf: row.vrf,
@@ -1248,6 +1254,56 @@ const SRv6CreatePage: React.FC = () => {
   const hubLanInventoryIdEffective = hubFormSnapshot.hubLanInventoryId;
   const hubLanIfEffective = hubFormSnapshot.hubLanIf;
   const hubCeUuidEffective = hubFormSnapshot.hubCeUuid;
+
+  /**
+   * Select 展示用选项：保证当前 hubLanInventoryId 总能命中带可读 label 的项，
+   * 避免 Ant Design 在 options 未命中时把 inv-xxx 原文画进输入框。
+   */
+  const hubLanSelectOptions = useMemo(() => {
+    const opts = hubLanInventoryOptions.map((o) => ({ ...o, value: String(o.value) }));
+    const id = String(hubLanInventoryIdEffective || '').trim();
+    if (!id) return opts;
+    if (opts.some((o) => o.value === id)) return opts;
+    const ifName = String(hubLanIfEffective || '').trim();
+    const byIf = ifName ? opts.find((o) => o.ifName === ifName) : undefined;
+    // 当前 id 尚未对齐到库存项时，先用可读 label 合成 option，避免 Select 露出 inv-xxx
+    if (byIf) {
+      return [
+        ...opts,
+        {
+          value: id,
+          label: byIf.label,
+          ifName: byIf.ifName,
+          vrf: byIf.vrf,
+          disabled: false,
+          lanState: byIf.lanState,
+        },
+      ];
+    }
+    return [
+      ...opts,
+      {
+        value: id,
+        label: ifName ? `${ifName} · 已选` : '已选内网口',
+        ifName: ifName || undefined,
+        vrf: undefined as number | undefined,
+        disabled: false,
+        lanState: 'idle' as HubLanOptionState,
+      },
+    ];
+  }, [hubLanInventoryOptions, hubLanInventoryIdEffective, hubLanIfEffective]);
+
+  // options 就绪后：若表单 id 不在列表但 ifName 能命中，回写 canonical inventory id
+  useEffect(() => {
+    if (!inferredHubPeSlot) return;
+    const id = String(form.getFieldValue('hubLanInventoryId') ?? '').trim();
+    const ifName = String(form.getFieldValue('hubLanIf') ?? '').trim();
+    if (!id || !ifName || !hubLanInventoryOptions.length) return;
+    if (hubLanInventoryOptions.some((o) => String(o.value) === id)) return;
+    const hit = hubLanInventoryOptions.find((o) => o.ifName === ifName);
+    if (!hit) return;
+    form.setFieldsValue(hubLanSelectionPatch(inferredHubPeSlot, hit.ifName, String(hit.value)));
+  }, [hubLanInventoryOptions, inferredHubPeSlot, form]);
 
   const hubReuseAnchorPreview = useMemo(() => {
     if (!inferredHubPeSlot || isFirstHubTunnelOnPe) return null;
@@ -1445,8 +1501,9 @@ const SRv6CreatePage: React.FC = () => {
       }
       return;
     }
-    const fromOpts = hubLanInventoryOptions.find((l) => l.value === id);
-    const raw = hubInventoryUi?.lanOptions?.find((l) => l.id === id);
+    const sid = String(id);
+    const fromOpts = hubLanInventoryOptions.find((l) => String(l.value) === sid);
+    const raw = hubInventoryUi?.lanOptions?.find((l) => String(l.id) === sid);
     const ifName = fromOpts?.ifName ?? raw?.ifName;
     const lanState =
       fromOpts?.lanState ??
@@ -1474,8 +1531,10 @@ const SRv6CreatePage: React.FC = () => {
   );
 
   const renderHubPeInline = (peSlot: 'peA' | 'peB') => {
-    if (inferredTopology !== 'H' || inferredHubPeSlot !== peSlot) return null;
-    const lanMeta = hubLanInventoryOptions.find((o) => o.value === hubLanInventoryIdEffective);
+    // 完整 H+S 或 spoke_hub 下已识别出 Hub 槽位（含仅选 Hub）即可展示
+    const hubMode = inferredTopology === 'H' || tunnelLinkType === 'spoke_hub';
+    if (!hubMode || inferredHubPeSlot !== peSlot) return null;
+    const lanMeta = hubLanSelectOptions.find((o) => String(o.value) === String(hubLanInventoryIdEffective || ''));
     const lanIf = String(hubLanIfEffective || lanMeta?.ifName || '').trim();
     const lanVrf = lanMeta?.vrf;
     const lanIp = lanIf ? extractInterfaceIp(peConfigs[peSlot], lanIf) : undefined;
@@ -1490,6 +1549,14 @@ const SRv6CreatePage: React.FC = () => {
     return (
       <>
         {wizardSectionHeader('Hub 互联配置')}
+        {tunnelLinkType === 'spoke_hub' && inferredTopology !== 'H' ? (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="已识别 Hub，请继续选择对端 Spoke PE"
+          />
+        ) : null}
         {!hubWanInventoryOptions.length ? (
           <Alert
             type="warning"
@@ -1518,14 +1585,16 @@ const SRv6CreatePage: React.FC = () => {
             showSearch
             allowClear
             optionFilterProp="label"
+            optionLabelProp="label"
             placeholder={hubWanInventoryOptions.length ? '选择 Hub 公网口' : '暂无可用公网口'}
             onChange={(id) => {
               if (isFirstHubTunnelOnPe) {
                 markHubCustomerSideTouched();
               }
+              const sid = String(id ?? '');
               const hit =
-                hubInventoryUi?.wanOptions?.find((w) => w.id === id) ??
-                hubWanInventoryOptions.find((w) => w.value === id);
+                hubInventoryUi?.wanOptions?.find((w) => String(w.id) === sid) ??
+                hubWanInventoryOptions.find((w) => String(w.value) === sid);
               if (hit) form.setFieldsValue({ hubWanIf: hit.ifName });
             }}
           />
@@ -1541,12 +1610,13 @@ const SRv6CreatePage: React.FC = () => {
           }
         >
           <Select
-            options={hubLanInventoryOptions}
+            options={hubLanSelectOptions}
             showSearch
             allowClear
             optionFilterProp="label"
+            optionLabelProp="label"
             placeholder={
-              hubLanInventoryOptions.length ? '选择 Hub 内网口' : hubInventoryBlockMessage('lan')
+              hubLanSelectOptions.length ? '选择 Hub 内网口' : hubInventoryBlockMessage('lan')
             }
             onChange={(id) => handleHubLanInventoryChange(String(id ?? ''))}
           />
@@ -2079,7 +2149,7 @@ const SRv6CreatePage: React.FC = () => {
       const hubLanInventoryIdResolved = String(values?.hubLanInventoryId ?? '').trim();
       const hubLanIfNorm = String(hubLanIfResolved ?? '').trim().toLowerCase();
       const lanOptMatch = hubLanInventoryIdResolved
-        ? hubLanInventoryOptions.find((o) => o.value === hubLanInventoryIdResolved)
+        ? hubLanInventoryOptions.find((o) => String(o.value) === hubLanInventoryIdResolved)
         : hubLanInventoryOptions.find(
             (o) => String(o.ifName ?? '').trim().toLowerCase() === hubLanIfNorm,
           );

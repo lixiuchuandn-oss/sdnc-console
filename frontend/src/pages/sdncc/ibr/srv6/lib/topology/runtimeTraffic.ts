@@ -36,7 +36,7 @@ export function formatPps(pps?: number): string {
   return pps >= 1000 ? `${(pps / 1000).toFixed(1)}k pps` : `${Math.round(pps)} pps`;
 }
 
-/** 单方向简短文案 */
+/** 单方向简短文案；复用 VRF 共用 localsid 时仍展示合计速率并标注「共用」 */
 export function directionText(d?: Srv6DirectionTraffic): string {
   switch (d?.state) {
     case 'active':
@@ -45,17 +45,26 @@ export function directionText(d?: Srv6DirectionTraffic): string {
       return '采样中';
     case 'not_effective':
       return '未生效';
-    case 'hub_aggregate':
-      return '—（Hub 汇总）';
+    case 'hub_aggregate': {
+      const hasRate = d.bps != null || d.pps != null;
+      return hasRate ? `${formatBps(d.bps)} / ${formatPps(d.pps)}（共用）` : '共用合计';
+    }
     default:
       return '未知';
   }
 }
 
-/** 边副标题：`→ a  ← b`（A→B 为 source→target） */
-export function trafficSubLabel(rt?: TunnelRuntime): string | undefined {
+export type TrafficLabelNames = { toTarget: string; toSource: string };
+
+/**
+ * 边副标题：用端点名标注方向，避免裸 ←/→。
+ * aToB = source→target（到 target），bToA = target→source（到 source）。
+ */
+export function trafficSubLabel(rt?: TunnelRuntime, names?: TrafficLabelNames): string | undefined {
   if (!rt) return undefined;
-  return `→ ${directionText(rt.directions.aToB)}  ← ${directionText(rt.directions.bToA)}`;
+  const toT = names?.toTarget?.trim() || '对端';
+  const toS = names?.toSource?.trim() || '本端';
+  return `到${toT} ${directionText(rt.directions.aToB)} · 到${toS} ${directionText(rt.directions.bToA)}`;
 }
 
 export function directionHasBad(d?: Srv6DirectionTraffic): boolean {
@@ -82,6 +91,15 @@ export function attachStroke(att?: AttachRuntime): string | undefined {
   return undefined;
 }
 
+/** 接入边简短副标题：仅私网状态；VRF/前缀放到抽屉 */
+export function attachEdgeSubLabel(att?: AttachRuntime): string | undefined {
+  if (!att) return undefined;
+  if (att.privateBgp === 'up') return '私网正常';
+  if (att.privateBgp === 'down') return '私网异常';
+  return '私网未知';
+}
+
+/** 抽屉完整文案：私网 BGP + VRF + 前缀 */
 export function attachLiveLabel(att?: AttachRuntime): string | undefined {
   if (!att) return undefined;
   const parts = [privateBgpText(att.privateBgp)];
@@ -91,10 +109,10 @@ export function attachLiveLabel(att?: AttachRuntime): string | undefined {
 }
 
 export const TRAFFIC_TIP =
-  '流量为隧道两端入向解封装计数按采样间隔折算的速率，不代表 CE 间连通；连通性以健康巡检为准。→ 为到对端方向，← 为到本端方向。';
+  '流量为隧道两端入向解封装计数按采样间隔折算的速率，不代表 CE 间连通；连通性以健康巡检为准。「到 XX」表示发往该端（对端入向解封装）。复用 VRF 时多条 Spoke→Hub 共用同一 Hub localsid，边上该方向速率为入向合计并标「共用」，无法拆到单条隧道。';
 
-export function edgeTrafficTip(rt?: TunnelRuntime): string {
-  const rates = trafficSubLabel(rt);
+export function edgeTrafficTip(rt?: TunnelRuntime, names?: TrafficLabelNames): string {
+  const rates = trafficSubLabel(rt, names);
   return rates ? `${rates}\n${TRAFFIC_TIP}` : TRAFFIC_TIP;
 }
 

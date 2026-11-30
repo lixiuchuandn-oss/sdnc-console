@@ -100,7 +100,7 @@ export function resolvePublicBgpIndex(cfg: Record<string, unknown> | null | unde
   return pubIdx >= 0 ? pubIdx : 0;
 }
 
-function parseVrConfigJson(raw: string | null | undefined): Record<string, unknown> | null {
+export function parseVrConfigJson(raw: string | null | undefined): Record<string, unknown> | null {
   if (!raw) return null;
   try {
     const v = JSON.parse(raw);

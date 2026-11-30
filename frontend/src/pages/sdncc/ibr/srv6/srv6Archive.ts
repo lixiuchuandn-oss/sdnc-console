@@ -166,6 +166,27 @@ export const resolveHubPeSlotFromRoles = (
   return null;
 };
 
+/**
+ * Spoke–Hub 创建向导：允许先选任意一端 Hub，即可展开 Hub 互联配置。
+ * - 两端已齐 H+S → 与 resolveHubPeSlotFromRoles 一致
+ * - 仅一端为 HUB_PE（对端未选或非 Hub）→ 该端为 Hub 槽位
+ * - 非 spoke_hub 链路类型 → null
+ */
+export const resolveHubPeSlotForWizard = (
+  peARole?: string,
+  peBRole?: string,
+  linkType?: Srv6TunnelLinkType | null,
+): 'peA' | 'peB' | null => {
+  if (linkType !== 'spoke_hub') return resolveHubPeSlotFromRoles(peARole, peBRole);
+  const full = resolveHubPeSlotFromRoles(peARole, peBRole);
+  if (full) return full;
+  const a = String(peARole || '').toUpperCase();
+  const b = String(peBRole || '').toUpperCase();
+  if (a === 'HUB_PE' && b !== 'HUB_PE') return 'peA';
+  if (b === 'HUB_PE' && a !== 'HUB_PE') return 'peB';
+  return null;
+};
+
 const trimPrefix = (v?: string): string | undefined => {
   if (!v) return undefined;
   const s = String(v);

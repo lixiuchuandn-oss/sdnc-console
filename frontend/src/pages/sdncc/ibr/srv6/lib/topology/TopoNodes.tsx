@@ -21,11 +21,10 @@ import {
   type VrStatus,
 } from './status';
 import {
+  attachEdgeSubLabel,
   attachKey,
-  attachLiveLabel,
   attachStroke,
   directionText,
-  edgeTrafficTip,
   hasBadTraffic,
   runtimeStroke,
   trafficSubLabel,
@@ -164,16 +163,20 @@ export const CeTopoNode = memo(({ data, selected }: NodeProps<CeNodeData>) => (
       selected ? ' is-selected' : ''
     }${data.status === 'issue' ? ' is-issue' : ''}${isStopped(data.runtime) ? ' is-stopped' : ''}${
       data.runtime === 'warning' ? ' is-runtime-warn' : ''
-    }`}
+    }${data.vbras || data.vrrpRole ? ' has-live' : ''}`}
     title={data.uuid}
   >
     <CenterAnchors />
-    <span className="srv6-topo-ce-role">CE</span>
-    <span className="srv6-topo-ce-name">{data.name}</span>
-    {data.shared > 1 ? <span className="srv6-topo-ce-shared">×{data.shared}</span> : null}
-    <LiveBadges vbras={data.vbras} vrrpRole={data.vrrpRole} />
-    <RuntimeBadge runtime={data.runtime} />
-    <StatusDot status={data.status} />
+    <div className="srv6-topo-ce-main">
+      <span className="srv6-topo-ce-role">CE</span>
+      <span className="srv6-topo-ce-name">{data.name}</span>
+      {data.shared > 1 ? <span className="srv6-topo-ce-shared">×{data.shared}</span> : null}
+      <RuntimeBadge runtime={data.runtime} />
+      <StatusDot status={data.status} />
+    </div>
+    <div className="srv6-topo-ce-live">
+      <LiveBadges vbras={data.vbras} vrrpRole={data.vrrpRole} />
+    </div>
   </div>
 ));
 CeTopoNode.displayName = 'CeTopoNode';
@@ -261,6 +264,23 @@ export function toFlowElements(
   const uuidOf = new Map(topo.nodes.map((n) => [n.id, n.uuid]));
   const hasStatus = Object.keys(statusMap).length > 0;
 
+  // Hub/同一端点扇出的多条隧道：沿曲线错开标签锚点，避免名称+流量框叠在一起
+  const fanByEndpoint = new Map<string, string[]>();
+  topo.tunnels.forEach((t) => {
+    const key = t.source;
+    const arr = fanByEndpoint.get(key) || [];
+    arr.push(t.id);
+    fanByEndpoint.set(key, arr);
+  });
+  const labelTForTunnel = (t: { id: string; source: string; groupSize: number }): number => {
+    if (t.groupSize > 1) return 0.5; // 平行边已有垂直偏移
+    const fan = fanByEndpoint.get(t.source) || [t.id];
+    if (fan.length <= 1) return 0.5;
+    const i = Math.max(0, fan.indexOf(t.id));
+    // 在 0.34~0.66 间均匀错开
+    return 0.34 + (i / Math.max(1, fan.length - 1)) * 0.32;
+  };
+
   const edges: Edge<TunnelEdgeData>[] = [
     ...topo.attaches.map((a) => {
       const peUuid = uuidOf.get(a.peNodeId) || '';
@@ -269,7 +289,8 @@ export function toFlowElements(
       const cfgIssue =
         hasStatus && (st(ceUuid) === 'issue' || st(peUuid) === 'issue') ? 'issue' : null;
       const att = opts.attachLive?.[attachKey(peUuid, ceUuid)];
-      const liveLabel = attachLiveLabel(att);
+      // 边上只保留接口名 + 简短私网状态；VRF/前缀进抽屉
+      const edgeSub = offline ? undefined : attachEdgeSubLabel(att);
       const ifLabel = abbrIfName(a.innerIf);
       return {
         id: a.id,
@@ -281,12 +302,13 @@ export function toFlowElements(
         className: dim(a.id) ? 'is-dim' : undefined,
         data: {
           kind: 'attach' as const,
-          label: offline ? '端点离线' : ifLabel || liveLabel,
-          subLabel: offline ? ifLabel : ifLabel && liveLabel ? liveLabel : undefined,
+          label: offline ? '端点离线' : ifLabel || edgeSub,
+          subLabel: offline ? ifLabel : ifLabel && edgeSub ? edgeSub : undefined,
           focus: a.focus,
           stroke: offline ? OFFLINE_STROKE : attachStroke(att) || (cfgIssue ? STATUS_COLOR.issue : undefined),
           dashed: offline,
-          tip: liveLabel,
+          // 中段偏 CE，短标签不压 PE 节点
+          labelT: 0.58,
         },
       };
     }),
@@ -299,8 +321,9 @@ export function toFlowElements(
       if (offline) stroke = OFFLINE_STROKE;
       else if (runtimeStroke(trt)) stroke = runtimeStroke(trt);
       else if (ts && !(t.focus && ts === 'ok')) stroke = ts === 'ok' ? '#7bc96f' : STATUS_COLOR[ts];
+      const names = { toTarget: nameOf(t.targetUuid), toSource: nameOf(t.sourceUuid) };
       const wanSub = t.hubWanIf ? `WAN ${abbrIfName(t.hubWanIf)}` : undefined;
-      const trafficSub = offline ? undefined : trafficSubLabel(trt);
+      const trafficSub = offline ? undefined : trafficSubLabel(trt, names);
       return {
         id: `t:${t.id}`,
         source: t.source,
@@ -316,17 +339,16 @@ export function toFlowElements(
           kind: 'tunnel' as const,
           label: offline ? '端点离线' : t.name,
           subLabel: offline
-            ? t.name + (t.hubWanIf ? ` · WAN ${abbrIfName(t.hubWanIf)}` : '')
-            : trafficSub
-              ? (wanSub ? `${wanSub} · ` : '') + trafficSub
-              : wanSub,
+            ? t.name + (wanSub ? ` · ${wanSub}` : '')
+            : trafficSub || wanSub,
           focus: t.focus || hover,
           groupIndex: t.groupIndex,
           groupSize: t.groupSize,
           stroke,
           dashed: offline,
-          tip: offline ? undefined : edgeTrafficTip(trt),
+          // 流量口径改由图例「流量说明」承载，隧道线不再弹 title
           subWarn: hasBadTraffic(trt),
+          labelT: labelTForTunnel(t),
         },
       };
     }),

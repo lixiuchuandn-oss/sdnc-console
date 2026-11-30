@@ -127,7 +127,7 @@ const ArchFlowToolbar: React.FC<ArchFlowToolbarProps> = ({
           type="text"
           size="small"
           icon={<ExpandOutlined />}
-          onClick={() => fitView({ padding: 0.18, duration: 200 })}
+          onClick={() => fitView({ padding: 0.28, duration: 200 })}
         />
       </Tooltip>
       <Tooltip title={locked ? '解锁画布' : '锁定画布'}>
@@ -150,92 +150,91 @@ const ArchFlowLegend: React.FC<{
   hasLive: boolean;
 }> = ({ mode, hasStatus, hasRuntime, hasLive }) => (
   <div className="srv6-arch-flow-legend" aria-label="图例">
-    {mode === 'hub' ? (
-      <>
-        <span>
-          <i className="srv6-arch-legend-swatch is-hub" />
-          Hub PE
-        </span>
+    {/* 压成两行：元素+配置态 | 运行态（隧道/接入线颜色即 BGP，非另画一条线） */}
+    <div className="srv6-arch-legend-row">
+      {mode === 'hub' ? (
+        <>
+          <span>
+            <i className="srv6-arch-legend-swatch is-hub" />
+            Hub
+          </span>
+          <span>
+            <i className="srv6-arch-legend-swatch is-spoke" />
+            Spoke
+          </span>
+        </>
+      ) : (
         <span>
           <i className="srv6-arch-legend-swatch is-spoke" />
-          Spoke PE
+          PE
         </span>
-      </>
-    ) : (
+      )}
       <span>
-        <i className="srv6-arch-legend-swatch is-spoke" />
-        PE
+        <i className="srv6-arch-legend-swatch is-ce" />
+        CE
       </span>
-    )}
-    <span>
-      <i className="srv6-arch-legend-swatch is-ce" />
-      CE
-    </span>
-    <span>
-      <i className="srv6-arch-legend-line is-tunnel" />
-      隧道
-    </span>
-    <span>
-      <i className="srv6-arch-legend-line is-attach" />
-      接入
-    </span>
-    <span className="srv6-arch-legend-sep" />
-    {(['ok', 'issue', 'repaired', 'unknown'] as ConfigStatus[])
-      .filter((s) => hasStatus || s === 'unknown')
-      .map((s) => (
-        <span key={s}>
-          <i className="srv6-topo-status-dot" style={{ background: STATUS_COLOR[s] }} />
-          {STATUS_LABEL[s]}
-        </span>
-      ))}
-    {hasRuntime ? (
-      <>
-        <span className="srv6-arch-legend-sep" />
-        {(['running', 'stopped', 'warning'] as RuntimeStatus[]).map((s) => (
+      <span className="srv6-arch-legend-sep" aria-hidden />
+      {(['ok', 'issue', 'repaired', 'unknown'] as ConfigStatus[])
+        .filter((s) => hasStatus || s === 'unknown')
+        .map((s) => (
           <span key={s}>
-            <i className="srv6-topo-status-dot" style={{ background: RUNTIME_COLOR[s] }} />
-            {RUNTIME_LABEL[s]}
+            <i className="srv6-topo-status-dot" style={{ background: STATUS_COLOR[s] }} />
+            {STATUS_LABEL[s]}
           </span>
         ))}
+    </div>
+    <div className="srv6-arch-legend-row">
+      {hasLive ? (
+        <>
+          <span title="隧道与公网 BGP 同线：颜色表示公网 BGP">
+            <i className="srv6-arch-legend-line is-bgp-up" />
+            <i className="srv6-arch-legend-line is-bgp-down" style={{ marginLeft: 2 }} />
+            隧道·公网BGP
+          </span>
+          <span title="接入与私网 BGP 同线：颜色表示私网 BGP">
+            <i className="srv6-arch-legend-line is-attach is-bgp-up" />
+            <i className="srv6-arch-legend-line is-attach is-bgp-down" style={{ marginLeft: 2 }} />
+            接入·私网BGP
+          </span>
+        </>
+      ) : (
+        <>
+          <span>
+            <i className="srv6-arch-legend-line is-tunnel" />
+            隧道
+          </span>
+          <span>
+            <i className="srv6-arch-legend-line is-attach" />
+            接入
+          </span>
+        </>
+      )}
+      {hasRuntime
+        ? (['running', 'stopped', 'warning'] as RuntimeStatus[]).map((s) => (
+            <span key={s}>
+              <i className="srv6-topo-status-dot" style={{ background: RUNTIME_COLOR[s] }} />
+              {RUNTIME_LABEL[s]}
+            </span>
+          ))
+        : null}
+      {hasRuntime ? (
         <span>
           <i className="srv6-arch-legend-line is-offline" />
-          端点离线
+          离线
         </span>
-      </>
-    ) : null}
-    {hasLive ? (
-      <>
-        <span className="srv6-arch-legend-sep" />
-        <span>
-          <i className="srv6-arch-legend-line is-bgp-up" />
-          公网 BGP 正常
+      ) : null}
+      {hasLive ? (
+        <>
+          <span className="srv6-topo-live-badge is-vbras-running">vbras</span>
+          <span className="srv6-topo-live-badge is-vrrp-master">VRRP</span>
+        </>
+      ) : null}
+      <Tooltip title={TRAFFIC_TIP}>
+        <span className="srv6-arch-legend-tip">
+          <InfoCircleOutlined /> 流量
         </span>
-        <span>
-          <i className="srv6-arch-legend-line is-bgp-down" />
-          公网 BGP 异常
-        </span>
-        <span>
-          <i className="srv6-arch-legend-line is-attach is-bgp-up" />
-          私网 BGP 正常
-        </span>
-        <span>
-          <i className="srv6-arch-legend-line is-attach is-bgp-down" />
-          私网 BGP 异常
-        </span>
-        <span>
-          <span className="srv6-topo-live-badge is-vbras-running">vbras 运行</span>
-        </span>
-        <span>
-          <span className="srv6-topo-live-badge is-vrrp-master">VRRP 主/备</span>
-        </span>
-      </>
-    ) : null}
-    <span className="srv6-arch-legend-sep" />
-    <Tooltip title={TRAFFIC_TIP}>
-      <span className="srv6-arch-legend-tip">
-        <InfoCircleOutlined /> 流量说明
-      </span>
-    </Tooltip>
+      </Tooltip>
+    </div>
   </div>
 );
 
@@ -295,7 +294,7 @@ const ArchCanvas: React.FC<ArchCanvasProps> = ({
       nodeTypes={TOPO_NODE_TYPES}
       edgeTypes={TOPO_EDGE_TYPES}
       fitView
-      fitViewOptions={{ padding: 0.18 }}
+      fitViewOptions={{ padding: 0.28 }}
       minZoom={0.2}
       maxZoom={1.5}
       attributionPosition="bottom-right"
@@ -711,7 +710,11 @@ const Srv6ArchitecturePage: React.FC = () => {
                     key: 'traffic',
                     render: (_: unknown, r) => {
                       const tr = runtime?.tunnels?.[r.id];
-                      const text = trafficSubLabel(tr) || '—';
+                      const text =
+                        trafficSubLabel(tr, {
+                          toTarget: vrLabel(r.targetUuid),
+                          toSource: vrLabel(r.sourceUuid),
+                        }) || '—';
                       return (
                         <span className={hasBadTraffic(tr) ? 'srv6-topo-traffic-bad' : undefined}>{text}</span>
                       );

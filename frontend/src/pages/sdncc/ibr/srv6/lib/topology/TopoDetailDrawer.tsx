@@ -102,46 +102,16 @@ const TopoDetailDrawer: React.FC<Props> = ({
           {offline ? <Tag color="error">端点离线</Tag> : null}
         </Space>
       );
+      const tunRt = runtime?.tunnels?.[t.id];
       body = (
         <>
+          <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 8 }}>
+            配置态
+          </Typography.Title>
           <Descriptions size="small" column={1} bordered>
-            <Descriptions.Item label="配置态">
+            <Descriptions.Item label="对账">
               <StatusTag status={tunnelStatus(topo, t.id, statusMap)} />
             </Descriptions.Item>
-            <Descriptions.Item label="运行态">
-              {offline ? <Tag color="error">端点离线</Tag> : <Tag color="success">端点在线</Tag>}
-            </Descriptions.Item>
-            {runtime?.tunnels?.[t.id] ? (
-              <>
-                <Descriptions.Item label="公网 BGP">{publicBgpText(runtime.tunnels[t.id]!.publicBgp)}</Descriptions.Item>
-                <Descriptions.Item
-                  label={
-                    <Tooltip title={TRAFFIC_TIP}>
-                      <span>
-                        到 {nameOf(t.targetUuid)} <InfoCircleOutlined />
-                      </span>
-                    </Tooltip>
-                  }
-                >
-                  <DirectionValue d={runtime.tunnels[t.id]!.directions.aToB} />
-                </Descriptions.Item>
-                <Descriptions.Item label={`到 ${nameOf(t.sourceUuid)}`}>
-                  <DirectionValue d={runtime.tunnels[t.id]!.directions.bToA} />
-                </Descriptions.Item>
-                {(() => {
-                  const hubUuid = topo.centerUuid || (t.topology === 'H' ? t.sourceUuid : '');
-                  const hubAgg = hubUuid ? runtime.hubAggregates?.[hubUuid] : undefined;
-                  const spokeToHub =
-                    runtime.tunnels[t.id]!.directions.aToB.state === 'hub_aggregate' ||
-                    runtime.tunnels[t.id]!.directions.bToA.state === 'hub_aggregate';
-                  return spokeToHub && hubAgg ? (
-                    <Descriptions.Item label="Hub 入向合计">
-                      <DirectionValue d={hubAgg} />
-                    </Descriptions.Item>
-                  ) : null;
-                })()}
-              </>
-            ) : null}
             <Descriptions.Item label="类型">{t.topology === 'H' ? 'Hub-Spoke' : '点对点'}</Descriptions.Item>
             <Descriptions.Item label={topo.mode === 'hub' ? 'Hub PE' : 'PE-A'}>{nameOf(t.sourceUuid)}</Descriptions.Item>
             <Descriptions.Item label={topo.mode === 'hub' ? 'Spoke PE' : 'PE-B'}>{nameOf(t.targetUuid)}</Descriptions.Item>
@@ -154,17 +124,67 @@ const TopoDetailDrawer: React.FC<Props> = ({
               <Descriptions.Item label="VRF 模式">{t.vrfMode === 'REUSE_VRF' ? '复用 VRF' : '独立 VRF'}</Descriptions.Item>
             ) : null}
             {attaches.map((a) => {
-              const peU = uuidOf.get(a.peNodeId) || '';
               const ceU = uuidOf.get(a.ceNodeId) || '';
-              const att = runtime?.attaches?.[attachKey(peU, ceU)];
               return (
                 <Descriptions.Item key={a.id} label={`接入 ${nameOf(ceU)}`}>
-                  {[a.innerIf ? abbrIfName(a.innerIf) : '', attachLiveLabel(att)].filter(Boolean).join(' · ') || '-'}
+                  {a.innerIf ? abbrIfName(a.innerIf) : '-'}
                 </Descriptions.Item>
               );
             })}
           </Descriptions>
-          {runtime?.tunnels?.[t.id] ? (
+
+          <Typography.Title level={5} style={{ marginTop: 16, marginBottom: 8 }}>
+            运行态
+          </Typography.Title>
+          <Descriptions size="small" column={1} bordered>
+            <Descriptions.Item label="端点">
+              {offline ? <Tag color="error">端点离线</Tag> : <Tag color="success">端点在线</Tag>}
+            </Descriptions.Item>
+            {tunRt ? (
+              <>
+                <Descriptions.Item label="公网 BGP">{publicBgpText(tunRt.publicBgp)}</Descriptions.Item>
+                <Descriptions.Item
+                  label={
+                    <Tooltip title={TRAFFIC_TIP}>
+                      <span>
+                        到 {nameOf(t.targetUuid)} <InfoCircleOutlined />
+                      </span>
+                    </Tooltip>
+                  }
+                >
+                  <DirectionValue d={tunRt.directions.aToB} />
+                </Descriptions.Item>
+                <Descriptions.Item label={`到 ${nameOf(t.sourceUuid)}`}>
+                  <DirectionValue d={tunRt.directions.bToA} />
+                </Descriptions.Item>
+                {(() => {
+                  const hubUuid = topo.centerUuid || (t.topology === 'H' ? t.sourceUuid : '');
+                  const hubAgg = hubUuid ? runtime?.hubAggregates?.[hubUuid] : undefined;
+                  const spokeToHub =
+                    tunRt.directions.aToB.state === 'hub_aggregate' ||
+                    tunRt.directions.bToA.state === 'hub_aggregate';
+                  return spokeToHub && hubAgg ? (
+                    <Descriptions.Item label="Hub 入向合计（共用）">
+                      <DirectionValue d={hubAgg} />
+                    </Descriptions.Item>
+                  ) : null;
+                })()}
+              </>
+            ) : (
+              <Descriptions.Item label="流量">尚未拉取</Descriptions.Item>
+            )}
+            {attaches.map((a) => {
+              const peU = uuidOf.get(a.peNodeId) || '';
+              const ceU = uuidOf.get(a.ceNodeId) || '';
+              const att = runtime?.attaches?.[attachKey(peU, ceU)];
+              return (
+                <Descriptions.Item key={`live-${a.id}`} label={`接入 ${nameOf(ceU)}`}>
+                  {attachLiveLabel(att) || '—'}
+                </Descriptions.Item>
+              );
+            })}
+          </Descriptions>
+          {tunRt ? (
             <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0, fontSize: 12 }}>
               {TRAFFIC_TIP}
             </Typography.Paragraph>

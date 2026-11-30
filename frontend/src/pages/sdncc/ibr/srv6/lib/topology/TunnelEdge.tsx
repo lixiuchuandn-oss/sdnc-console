@@ -1,6 +1,7 @@
 /**
  * SRv6 隧道自定义边（react-flow-renderer v10）。
  * - 同节点对多条隧道：二次贝塞尔平行偏移，避免重叠
+ * - Hub 扇出多隧道：标签沿曲线错开锚点（labelT），避免叠框
  * - 无箭头（隧道双向）；当前入口隧道加粗 + 动画
  * - attach 类型：PE–CE 接入细灰线
  */
@@ -21,16 +22,37 @@ export type TunnelEdgeData = {
   tip?: string;
   /** 副标题标红（Bad Δ>0） */
   subWarn?: boolean;
+  /**
+   * 标签沿曲线位置 0~1（默认 0.5）。
+   * Hub 扇出多隧道时错开，避免名称/流量框重叠。
+   */
+  labelT?: number;
 };
 
-export const PARALLEL_GAP = 28;
+export const PARALLEL_GAP = 36;
 
 export function parallelOffset(index = 0, size = 1): number {
   return (index - (size - 1) / 2) * PARALLEL_GAP;
 }
 
-/** 返回二次贝塞尔路径与中点（标签锚点） */
-export function offsetQuadPath(sx: number, sy: number, tx: number, ty: number, offset: number) {
+/** 二次贝塞尔上参数 t 的点（P1 为控制点） */
+export function quadPoint(sx: number, sy: number, cx: number, cy: number, tx: number, ty: number, t: number) {
+  const u = 1 - t;
+  return {
+    x: u * u * sx + 2 * u * t * cx + t * t * tx,
+    y: u * u * sy + 2 * u * t * cy + t * t * ty,
+  };
+}
+
+/** 返回二次贝塞尔路径与标签锚点 */
+export function offsetQuadPath(
+  sx: number,
+  sy: number,
+  tx: number,
+  ty: number,
+  offset: number,
+  labelT = 0.5,
+) {
   const mx = (sx + tx) / 2;
   const my = (sy + ty) / 2;
   const dx = tx - sx;
@@ -41,11 +63,22 @@ export function offsetQuadPath(sx: number, sy: number, tx: number, ty: number, o
   const ny = dx / len;
   const cx = mx + nx * offset * 2;
   const cy = my + ny * offset * 2;
+  const t = Math.min(0.82, Math.max(0.18, labelT));
+  const pt = quadPoint(sx, sy, cx, cy, tx, ty, t);
   return {
     path: `M ${sx},${sy} Q ${cx},${cy} ${tx},${ty}`,
-    labelX: mx + nx * offset,
-    labelY: my + ny * offset,
+    labelX: pt.x,
+    labelY: pt.y,
   };
+}
+
+/** 估算标签框宽（中文约 7px/字，略宽于纯 ASCII） */
+function estimateTextWidth(text: string): number {
+  let w = 0;
+  for (const ch of text) {
+    w += ch.charCodeAt(0) > 255 ? 7.2 : 6.2;
+  }
+  return w;
 }
 
 const TunnelEdge: React.FC<EdgeProps<TunnelEdgeData>> = ({
@@ -64,14 +97,15 @@ const TunnelEdge: React.FC<EdgeProps<TunnelEdgeData>> = ({
     targetX,
     targetY,
     kind === 'tunnel' ? parallelOffset(data?.groupIndex, data?.groupSize) : 0,
+    data?.labelT ?? (kind === 'attach' ? 0.58 : 0.5),
   );
   const stroke =
     data?.stroke || (kind === 'attach' ? '#c9cdd4' : focus ? '#1677ff' : '#86909c');
   const width = kind === 'attach' ? 1.25 : focus ? 2.5 : 1.75;
   const label = data?.label || '';
   const sub = data?.subLabel || '';
-  const textW = Math.max(label.length, sub.length) * 6.6 + 14;
-  const boxH = sub ? 32 : 18;
+  const textW = Math.max(estimateTextWidth(label), estimateTextWidth(sub)) + 16;
+  const boxH = sub ? 34 : 18;
 
   return (
     <g className={`srv6-topo-edge srv6-topo-edge--${kind}${focus ? ' is-focus' : ''}`}>
@@ -98,12 +132,12 @@ const TunnelEdge: React.FC<EdgeProps<TunnelEdgeData>> = ({
             height={boxH}
             rx={4}
             fill="#fff"
-            fillOpacity={0.94}
+            fillOpacity={0.96}
             stroke={kind === 'tunnel' ? '#e5e6eb' : 'none'}
           />
           <text
             textAnchor="middle"
-            y={sub ? -3 : 4}
+            y={sub ? -4 : 4}
             fontSize={11}
             fontWeight={focus ? 600 : 500}
             fill={focus ? '#1677ff' : '#4e5969'}
@@ -113,7 +147,7 @@ const TunnelEdge: React.FC<EdgeProps<TunnelEdgeData>> = ({
           {sub ? (
             <text
               textAnchor="middle"
-              y={11}
+              y={12}
               fontSize={10}
               fill={data?.subWarn ? '#f53f3f' : '#86909c'}
               className="is-mono"

@@ -1,4 +1,5 @@
 import {
+  bgpFromExpectations,
   computeTunnelDirections,
   publicBgpState,
   privateBgpFromExpectations,
@@ -83,6 +84,10 @@ describe('srv6.runtime computeTunnelDirections', () => {
     };
     const second = computeTunnelDirections(t, c2);
     expect(second.directions.s1!.bToA.state).toBe('hub_aggregate');
+    expect(second.directions.s2!.bToA.state).toBe('hub_aggregate');
+    // 边上仍带合计速率，供界面直接展示（标注「共用」）
+    expect(second.directions.s1!.bToA.pps).toBeCloseTo(2);
+    expect(second.directions.s2!.bToA.pps).toBeCloseTo(2);
     expect(second.hubAggregates.H?.state).toBe('active');
     expect(second.hubAggregates.H?.pps).toBeCloseTo(2);
   });
@@ -133,6 +138,17 @@ describe('srv6.runtime privateBgpFromExpectations', () => {
   });
   it('no raw → unknown', () => {
     expect(privateBgpFromExpectations([{ vrUuid: 'PE', remoteIp: '10.1.1.2' }], {})).toBe('unknown');
+  });
+  it('public: ignores other Idle neighbors in same VRF (align health)', () => {
+    const mixed = [
+      'IPv6 Unicast Summary (VRF default):',
+      'Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down State/PfxRcd   PfxSnt Desc',
+      '2001:db8::2     4      65002        10        12        0    0    0 00:05:00 3        1 N/A',
+      '2001:db8::9     4      65009         0         0        0    0    0 00:00:00 Idle       0 N/A',
+    ].join('\n');
+    // 整 VRF 扫会 down；按预期邻居只看 ::2 → up
+    expect(publicBgpState([mixed, mixed])).toBe('down');
+    expect(bgpFromExpectations([{ vrUuid: 'PE', remoteIp: '2001:db8::2' }], { PE: mixed })).toBe('up');
   });
 });
 

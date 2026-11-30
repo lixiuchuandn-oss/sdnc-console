@@ -374,13 +374,13 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
         );
       },
     },
-    { title: 'PE-A', dataIndex: 'peA', key: 'peA', render: (id: string) => vrLabel(id) },
-    { title: 'PE-B', dataIndex: 'peB', key: 'peB', render: (id: string) => vrLabel(id) },
     {
       title: 'CE-A',
       key: 'ceA',
       render: (_: unknown, row) => renderSrv6ListCeCell(row.ceA, row.ceAHaGroupName, vrLabel),
     },
+    { title: 'PE-A', dataIndex: 'peA', key: 'peA', render: (id: string) => vrLabel(id) },
+    { title: 'PE-B', dataIndex: 'peB', key: 'peB', render: (id: string) => vrLabel(id) },
     {
       title: 'CE-B',
       key: 'ceB',

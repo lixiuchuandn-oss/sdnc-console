@@ -1,4 +1,9 @@
-import { buildTunnelArchive, inferTunnelTopologyFromRoles, resolveHubPeSlotFromRoles } from './srv6Archive';
+import {
+  buildTunnelArchive,
+  inferTunnelTopologyFromRoles,
+  resolveHubPeSlotForWizard,
+  resolveHubPeSlotFromRoles,
+} from './srv6Archive';
 
 describe('srv6Archive topology helpers', () => {
   it('infers S and H from PE roles', () => {
@@ -6,6 +11,16 @@ describe('srv6Archive topology helpers', () => {
     expect(inferTunnelTopologyFromRoles('HUB_PE', 'SPOKE_PE')).toBe('H');
     expect(resolveHubPeSlotFromRoles('HUB_PE', 'SPOKE_PE')).toBe('peA');
     expect(resolveHubPeSlotFromRoles('SPOKE_PE', 'HUB_PE')).toBe('peB');
+  });
+
+  it('resolveHubPeSlotForWizard allows Hub-first on spoke_hub', () => {
+    expect(resolveHubPeSlotForWizard(undefined, 'HUB_PE', 'spoke_hub')).toBe('peB');
+    expect(resolveHubPeSlotForWizard('HUB_PE', undefined, 'spoke_hub')).toBe('peA');
+    expect(resolveHubPeSlotForWizard('SPOKE_PE', 'HUB_PE', 'spoke_hub')).toBe('peB');
+    expect(resolveHubPeSlotForWizard('HUB_PE', 'SPOKE_PE', 'spoke_hub')).toBe('peA');
+    // 非 spoke_hub：单边 Hub 不展开
+    expect(resolveHubPeSlotForWizard(undefined, 'HUB_PE', 'spoke_spoke')).toBeNull();
+    expect(resolveHubPeSlotForWizard(undefined, 'HUB_PE', null)).toBeNull();
   });
 });
 

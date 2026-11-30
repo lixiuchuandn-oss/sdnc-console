@@ -4,6 +4,7 @@
  * - 方向：本端 policy 最后一跳 segment = 对端 localsid（A→B 取 PE-B 的 localsid Good/Bad）
  * - 速率：Δcounter / Δt（设备 sampledAtMs）；首次或 Δ<0 → sampling，不把累计值当速率
  * - Hub 复用 VRF：同一 Hub localsid 被多条 Spoke 指向 → 该方向 hub_aggregate
+ * - 公网 BGP：对齐健康巡检，按档案 injectedDelta 公网邻居判定（不再扫整 VRF default）
  * - 私网 BGP：按接入边 `${peUuid}|${ceUuid}`，对齐档案 injectedDelta 私网邻居
  * - VRRP 角色：仅 HA 组成员解析 forwarding/vrrp
  */
@@ -11,6 +12,7 @@ import { In } from 'typeorm';
 import { AppDataSource } from '../../config/database';
 import { IbrHaGroupMember } from '../../entities/vRouter/IbrHaGroupMember';
 import { SRv6Tunnel } from '../../entities/vRouter/SRv6Tunnel';
+import { VRConfig } from '../../entities/vRouter/VRConfig';
 import type { Srv6EndpointFingerprint } from '../../entities/vRouter/srv6Tunnel.types';
 import {
   getManagementIpForVr,
@@ -20,7 +22,13 @@ import {
 } from '../../services/vrouter/ibrLocalWebClient';
 import { parseBgpSummaryNeighbors } from '../../utils/parseBgpSummary';
 import { parseVrrpGroupsShow, parseVrrpInstancesShow } from '../../utils/parseVrrpShow';
-import { collectExpectedNeighbors, isBgpSessionUp, normalizeNeighborIp } from './srv6.health';
+import {
+  collectExpectedNeighbors,
+  isBgpSessionUp,
+  normalizeNeighborIp,
+  parseVrConfigJson,
+  resolvePublicBgpIndex,
+} from './srv6.health';
 import { toTopologyRow, type Srv6TopologyTunnelRow } from './srv6.topology';
 
 export type CounterPair = { packets: number; bytes: number };
@@ -157,8 +165,11 @@ export const publicBgpState = (rawList: Array<string | undefined>): LinkHealth =
   return parts.length ? 'up' : 'unknown';
 };
 
-/** 接入边私网 BGP：档案私网邻居 vs 设备 summary */
-export const privateBgpFromExpectations = (
+/**
+ * 按档案预期邻居判定 BGP（公网/私网共用）。
+ * 与健康巡检一致：只看本隧道注入的 remote_ip，不受同 VRF 其它邻居拖累。
+ */
+export const bgpFromExpectations = (
   exps: Array<{ vrUuid: string; remoteIp: string }>,
   bgpRawByVr: Record<string, string | undefined>,
 ): LinkHealth => {
@@ -174,6 +185,9 @@ export const privateBgpFromExpectations = (
   }
   return seen > 0 ? 'up' : 'unknown';
 };
+
+/** @deprecated 语义同 bgpFromExpectations；保留别名以免旧测试/调用断裂 */
+export const privateBgpFromExpectations = bgpFromExpectations;
 
 /** 接入边前缀数：PE 侧私网邻居 PfxRcd 合计 */
 export const prefixReceivedFromExpectations = (
@@ -261,6 +275,12 @@ export const computeTunnelDirections = (
   const directions: Record<string, { aToB: Srv6DirectionTraffic; bToA: Srv6DirectionTraffic }> = {};
   const hubAggregates: Record<string, Srv6DirectionTraffic> = {};
   const done = new Set<string>();
+  /** 共享 localsid 的速率只算一次，各条边复用同一份数值（界面标注「共用」） */
+  const sharedTraffic = new Map<string, Srv6DirectionTraffic>();
+  const asHubAggregate = (tr: Srv6DirectionTraffic): Srv6DirectionTraffic => ({
+    ...tr,
+    state: 'hub_aggregate',
+  });
   const one = (dstVr: string, ls: LocalsidCounter | null | undefined): Srv6DirectionTraffic => {
     if (ls === undefined) return { state: 'unknown' };
     if (ls === null) return { state: 'not_effective' };
@@ -268,15 +288,18 @@ export const computeTunnelDirections = (
     const shared = (refCount.get(k) ?? 0) > 1;
     if (done.has(k)) {
       // 共享 localsid：只按第一次 trafficFor 入账，避免第二条隧道用已提交的当前样本把 Δt 算成 0
-      return shared
-        ? { state: 'hub_aggregate', localsid: norm(ls.address) }
-        : trafficFor(dstVr, counters[dstVr]!, ls, { commit: false, store });
+      if (shared) {
+        const cached = sharedTraffic.get(k);
+        return cached ? asHubAggregate(cached) : { state: 'hub_aggregate', localsid: norm(ls.address) };
+      }
+      return trafficFor(dstVr, counters[dstVr]!, ls, { commit: false, store });
     }
     const tr = trafficFor(dstVr, counters[dstVr]!, ls, { commit: commitDefault, store });
     done.add(k);
     if (shared) {
+      sharedTraffic.set(k, tr);
       hubAggregates[dstVr] = tr;
-      return { state: 'hub_aggregate', localsid: tr.localsid };
+      return asHubAggregate(tr);
     }
     return tr;
   };
@@ -462,20 +485,39 @@ export const buildSrv6TopologyRuntime = async (
     }
   }
   publishSamples(store);
-  const tunnels: Srv6TopologyRuntime['tunnels'] = {};
-  rows.forEach((t) => {
-    tunnels[t.id] = {
-      publicBgp: publicBgpState([byVr.get(t.peA)?.bgpRaw, byVr.get(t.peB)?.bgpRaw]),
-      directions: directions[t.id]!,
-    };
-  });
 
+  // 公网块下标：与健康巡检同源（VR config_json.publicBgpIndex）
+  const peUuids = Array.from(
+    new Set(entities.flatMap((t) => [t.peA, t.peB]).map((x) => s(x)).filter(Boolean)),
+  );
+  const vrCfgs = peUuids.length
+    ? await AppDataSource.getRepository(VRConfig).find({
+        where: { uuid: In(peUuids) },
+        select: ['uuid', 'config_json'],
+      })
+    : [];
+  const cfgByUuid = new Map(vrCfgs.map((v) => [v.uuid, v.config_json]));
+  const publicIndexFor = (vrUuid: string): number =>
+    resolvePublicBgpIndex(parseVrConfigJson(cfgByUuid.get(vrUuid)));
+
+  const tunnels: Srv6TopologyRuntime['tunnels'] = {};
   const attaches: Record<string, Srv6RuntimeAttach> = {};
   entities.forEach((t) => {
-    const expected = collectExpectedNeighbors({
-      tunnel: t,
-      publicBgpIndexBySlot: {},
-    });
+    const publicBgpIndexBySlot: Partial<Record<'peA' | 'peB', number>> = {};
+    const peA = s(t.peA);
+    const peB = s(t.peB);
+    if (peA) publicBgpIndexBySlot.peA = publicIndexFor(peA);
+    if (peB) publicBgpIndexBySlot.peB = publicIndexFor(peB);
+    const expected = collectExpectedNeighbors({ tunnel: t, publicBgpIndexBySlot });
+    const pubExps = expected.public.map((e) => ({ vrUuid: e.vrUuid, remoteIp: e.remoteIp }));
+    tunnels[t.id] = {
+      // 有档案公网邻居 → 按预期邻居；否则回退整 VRF default（兼容无 injectedDelta）
+      publicBgp: pubExps.length
+        ? bgpFromExpectations(pubExps, bgpRawByVr)
+        : publicBgpState([byVr.get(t.peA)?.bgpRaw, byVr.get(t.peB)?.bgpRaw]),
+      directions: directions[t.id]!,
+    };
+
     const fp = (t.endpointFingerprint || null) as Srv6EndpointFingerprint | null;
     const pairs: Array<{ pe: string; ce: string; slots: Array<'peA' | 'peB' | 'ceA' | 'ceB'>; vrf?: string | number }> = [
       { pe: t.peA, ce: t.ceA, slots: ['peA', 'ceA'], vrf: fp?.peA?.innerVrf },
@@ -488,7 +530,7 @@ export const buildSrv6TopologyRuntime = async (
       const key = attachKey(pe, ce);
       if (attaches[key]) return;
       const exps = expected.private.filter((e) => p.slots.includes(e.slot));
-      const row: Srv6RuntimeAttach = { privateBgp: privateBgpFromExpectations(exps, bgpRawByVr) };
+      const row: Srv6RuntimeAttach = { privateBgp: bgpFromExpectations(exps, bgpRawByVr) };
       if (p.vrf != null && String(p.vrf).trim()) row.vrf = String(p.vrf).trim();
       const pfx = prefixReceivedFromExpectations(exps, bgpRawByVr);
       if (pfx != null) row.prefixReceived = pfx;
