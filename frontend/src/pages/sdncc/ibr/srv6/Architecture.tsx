@@ -58,7 +58,7 @@ import {
   TRAFFIC_TIP,
   hasBadTraffic,
   publicBgpText,
-  trafficSubLabel,
+  trafficDetailLabel,
 } from './lib/topology/runtimeTraffic';
 
 const emptyCatalog = (): { vrs: IbrVrRow[]; nameMap: Record<string, string> } => ({
@@ -711,7 +711,7 @@ const Srv6ArchitecturePage: React.FC = () => {
                     render: (_: unknown, r) => {
                       const tr = runtime?.tunnels?.[r.id];
                       const text =
-                        trafficSubLabel(tr, {
+                        trafficDetailLabel(tr, {
                           toTarget: vrLabel(r.targetUuid),
                           toSource: vrLabel(r.sourceUuid),
                         }) || '—';

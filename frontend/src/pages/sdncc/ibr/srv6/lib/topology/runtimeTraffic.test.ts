@@ -6,12 +6,14 @@ import {
   attachKey,
   attachLiveLabel,
   attachStroke,
+  directionBpsText,
   directionText,
   edgeTrafficTip,
   formatBps,
   formatPps,
   hasBadTraffic,
   runtimeStroke,
+  trafficDetailLabel,
   trafficSubLabel,
 } from './runtimeTraffic';
 
@@ -36,17 +38,24 @@ describe('runtimeTraffic', () => {
     expect(directionText({ state: 'hub_aggregate', bps: 8000, pps: 4 })).toBe('8.0 Kbps / 4 pps（共用）');
     expect(directionText({ state: 'unknown' })).toBe('未知');
     expect(directionText({ state: 'active', bps: 8000, pps: 100 })).toBe('8.0 Kbps / 100 pps');
+    expect(directionBpsText({ state: 'active', bps: 8000, pps: 100 })).toBe('8.0 Kbps');
+    expect(directionBpsText({ state: 'hub_aggregate', bps: 8000, pps: 4 })).toBe('8.0 Kbps（共用）');
+    expect(directionBpsText({ state: 'sampling' })).toBe('采样中');
   });
 
-  it('trafficSubLabel uses endpoint names instead of bare arrows', () => {
+  it('trafficSubLabel uses endpoint names and bps only', () => {
     const rt = {
       publicBgp: 'up' as const,
       directions: { aToB: dir({ bps: 1e6, pps: 10 }), bToA: { state: 'sampling' as const } },
     };
     expect(trafficSubLabel(rt, { toTarget: 'PE1', toSource: 'PE2' })).toBe(
+      '到PE1 1.00 Mbps · 到PE2 采样中',
+    );
+    expect(trafficDetailLabel(rt, { toTarget: 'PE1', toSource: 'PE2' })).toBe(
       '到PE1 1.00 Mbps / 10 pps · 到PE2 采样中',
     );
     expect(edgeTrafficTip(rt, { toTarget: 'PE1', toSource: 'PE2' })).toContain('到PE1');
+    expect(edgeTrafficTip(rt, { toTarget: 'PE1', toSource: 'PE2' })).not.toContain('pps');
     expect(edgeTrafficTip(rt)).toContain('复用 VRF');
   });
 

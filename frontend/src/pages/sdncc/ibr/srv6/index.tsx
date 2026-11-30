@@ -242,8 +242,8 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
 
   const getActionMenu = (_row: Srv6TunnelRow): MenuProps['items'] => {
     const items: MenuProps['items'] = [
-      { key: 'topology', label: '架构拓扑' },
-      ...(canWrite ? [{ key: 'update', label: '更新SRv6配置' }] : []),
+      ...(canWrite ? [{ key: 'update', label: '更新配置' }] : []),
+      { key: 'topology', label: '隧道拓扑' },
       { key: 'health', label: '健康巡检' },
     ];
     if (canWrite) {

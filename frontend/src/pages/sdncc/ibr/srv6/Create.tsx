@@ -2278,7 +2278,8 @@ const SRv6CreatePage: React.FC = () => {
   );
 
   const renderPeInnerIfField = (peKey: 'peA' | 'peB', field: 'peAInnerIf' | 'peBInnerIf', label: string) => {
-    if (inferredTopology === 'H' && inferredHubPeSlot === peKey) return null;
+    // Hub 槽位内网口只走「Hub 内网口」；Hub-first（对端 Spoke 未选）时同样隐藏，避免两套下拉
+    if (inferredHubPeSlot === peKey) return null;
     const cfg = peConfigs[peKey];
     return (
       <Form.Item

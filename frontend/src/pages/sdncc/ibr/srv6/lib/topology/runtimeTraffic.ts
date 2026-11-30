@@ -36,35 +36,59 @@ export function formatPps(pps?: number): string {
   return pps >= 1000 ? `${(pps / 1000).toFixed(1)}k pps` : `${Math.round(pps)} pps`;
 }
 
-/** 单方向简短文案；复用 VRF 共用 localsid 时仍展示合计速率并标注「共用」 */
-export function directionText(d?: Srv6DirectionTraffic): string {
-  switch (d?.state) {
-    case 'active':
-      return `${formatBps(d.bps)} / ${formatPps(d.pps)}`;
-    case 'sampling':
-      return '采样中';
-    case 'not_effective':
-      return '未生效';
-    case 'hub_aggregate': {
-      const hasRate = d.bps != null || d.pps != null;
-      return hasRate ? `${formatBps(d.bps)} / ${formatPps(d.pps)}（共用）` : '共用合计';
-    }
-    default:
-      return '未知';
+function directionStateFallback(d?: Srv6DirectionTraffic): string | undefined {
+  if (d?.state === 'sampling') return '采样中';
+  if (d?.state === 'not_effective') return '未生效';
+  return undefined;
+}
+
+/** 边浮动框：只保留 bps（pps 进抽屉） */
+export function directionBpsText(d?: Srv6DirectionTraffic): string {
+  const fallback = directionStateFallback(d);
+  if (fallback) return fallback;
+  if (d?.state === 'hub_aggregate') {
+    return d.bps != null ? `${formatBps(d.bps)}（共用）` : '共用合计';
   }
+  if (d?.state === 'active') return formatBps(d.bps);
+  return '未知';
+}
+
+/** 抽屉 / 列表：bps + pps */
+export function directionText(d?: Srv6DirectionTraffic): string {
+  const fallback = directionStateFallback(d);
+  if (fallback) return fallback;
+  if (d?.state === 'hub_aggregate') {
+    const hasRate = d.bps != null || d.pps != null;
+    return hasRate ? `${formatBps(d.bps)} / ${formatPps(d.pps)}（共用）` : '共用合计';
+  }
+  if (d?.state === 'active') return `${formatBps(d.bps)} / ${formatPps(d.pps)}`;
+  return '未知';
 }
 
 export type TrafficLabelNames = { toTarget: string; toSource: string };
 
-/**
- * 边副标题：用端点名标注方向，避免裸 ←/→。
- * aToB = source→target（到 target），bToA = target→source（到 source）。
- */
-export function trafficSubLabel(rt?: TunnelRuntime, names?: TrafficLabelNames): string | undefined {
+function trafficLabelWith(
+  formatDir: (d?: Srv6DirectionTraffic) => string,
+  rt?: TunnelRuntime,
+  names?: TrafficLabelNames,
+): string | undefined {
   if (!rt) return undefined;
   const toT = names?.toTarget?.trim() || '对端';
   const toS = names?.toSource?.trim() || '本端';
-  return `到${toT} ${directionText(rt.directions.aToB)} · 到${toS} ${directionText(rt.directions.bToA)}`;
+  return `到${toT} ${formatDir(rt.directions.aToB)} · 到${toS} ${formatDir(rt.directions.bToA)}`;
+}
+
+/**
+ * 边副标题：端点名 + bps；pps 见抽屉。
+ * aToB = source→target（到 target），bToA = target→source（到 source）。
+ */
+export function trafficSubLabel(rt?: TunnelRuntime, names?: TrafficLabelNames): string | undefined {
+  return trafficLabelWith(directionBpsText, rt, names);
+}
+
+/** 列表等宽位：bps + pps */
+export function trafficDetailLabel(rt?: TunnelRuntime, names?: TrafficLabelNames): string | undefined {
+  return trafficLabelWith(directionText, rt, names);
 }
 
 export function directionHasBad(d?: Srv6DirectionTraffic): boolean {

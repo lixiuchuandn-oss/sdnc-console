@@ -117,17 +117,30 @@ const mergeRoleVrfAndLanBgp = (
 
   const nextBgp = Array.isArray(incoming.bgp) ? (incoming.bgp as Record<string, unknown>[]) : [];
   const curBgp = Array.isArray(baseline.bgp) ? [...(baseline.bgp as Record<string, unknown>[])] : [];
-  const curKeys = new Set(curBgp.filter((b) => !isPublicBgp(b)).map(bgpVrfKey));
-  let added = false;
+  let changed = false;
   for (const b of nextBgp) {
     if (!b || typeof b !== 'object' || isPublicBgp(b)) continue;
     const k = bgpVrfKey(b);
-    if (!text(b.vrf) || curKeys.has(k)) continue;
-    curBgp.push(clone(b));
-    curKeys.add(k);
-    added = true;
+    if (!text(b.vrf)) continue;
+    const idx = curBgp.findIndex((x) => x && typeof x === 'object' && !isPublicBgp(x) && bgpVrfKey(x) === k);
+    if (idx < 0) {
+      curBgp.push(clone(b));
+      changed = true;
+      continue;
+    }
+    // 已有该 VRF：只回写向导拥有的身份字段，保留基线里的 neighbor（隧道贡献）
+    const cur = { ...curBgp[idx] };
+    if (b.asn != null && cur.asn !== b.asn) {
+      cur.asn = b.asn;
+      changed = true;
+    }
+    if (b.router_id != null && String(cur.router_id ?? '') !== String(b.router_id)) {
+      cur.router_id = b.router_id;
+      changed = true;
+    }
+    curBgp[idx] = cur;
   }
-  if (added) baseline.bgp = curBgp;
+  if (changed) baseline.bgp = curBgp;
 };
 
 const peLanConfigRows = (pe: Record<string, unknown> | undefined): Record<string, unknown>[] => {
