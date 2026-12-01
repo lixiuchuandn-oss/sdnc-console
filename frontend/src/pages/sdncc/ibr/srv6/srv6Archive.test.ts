@@ -1,5 +1,6 @@
 import {
   buildTunnelArchive,
+  extractInnerBgpAsn,
   inferTunnelTopologyFromRoles,
   resolveHubPeSlotForWizard,
   resolveHubPeSlotFromRoles,
@@ -91,6 +92,8 @@ describe('srv6Archive buildTunnelArchive', () => {
     expect(archive.injectedDelta?.peA?.neighborDisableConnectedCheck?.[0]?.bgpIndex).toBe(1);
     const ceNeighbor = archive.injectedDelta?.ceA?.neighbors?.find((n) => n.remote_ip);
     expect(ceNeighbor?.ebgp_multihop).toBeUndefined();
+    expect(ceNeighbor?.remote_as).toBe(65001);
+    expect(archive.endpointFingerprint?.peA?.innerBgpAsn).toBe(65001);
   });
 
   it('without peStorageCfgs falls back to raw cfg public index (legacy)', () => {
@@ -332,5 +335,140 @@ describe('srv6Archive buildTunnelArchive', () => {
       haGroupName: 'ha-2',
       backupVrUuid: 'ce3',
     });
+  });
+
+  it('CE remote-as uses selected LAN VRF BGP ASN not bgp[1]', () => {
+    const peA = {
+      bgp: [
+        { vrf: 0, asn: 65002 },
+        { vrf: 10001, asn: 65002 },
+        { vrf: 10002, asn: 65008 },
+      ],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/a/0', ipv6_static: '2600::100/64' },
+        { name: 'GigabitEthernet 0/b/0', ipv4_static: '26.1.1.2/24', vrf: 10002 },
+      ],
+      segment_routing_srv6: { prefix: '2200::aaaa' },
+    };
+    const peB = {
+      bgp: [{ vrf: 0, asn: 65555 }],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/0/0', ipv6_static: `${peerIp}/64` },
+        { name: 'GigabitEthernet 0/0/1', ipv4_static: '55.1.1.1/24', vrf: 4001 },
+      ],
+      segment_routing_srv6: { prefix: '2500::aaaa' },
+    };
+    const archive = buildTunnelArchive({
+      peAInnerIf: 'GigabitEthernet 0/b/0',
+      peBInnerIf: 'GigabitEthernet 0/0/1',
+      peConfigs: { peA, peB },
+      ceConfigs: { ceA: rawCeA, ceB: rawCeA },
+      rdRtMeta: { rtCommon: '200:100', rdMap: { peA: '200:101', peB: '200:102' } },
+      tunnelTopology: 'S',
+    });
+    const ceNeighbor = archive.injectedDelta?.ceA?.neighbors?.find((n) => n.remote_ip === '26.1.1.2');
+    expect(ceNeighbor?.remote_as).toBe(65008);
+    expect(archive.endpointFingerprint?.peA?.innerBgpAsn).toBe(65008);
+  });
+
+  it('Hub CE remote-as prefers inventory privateAsn over stale device VRF BGP', () => {
+    const hubPe = {
+      bgp: [
+        { vrf: 0, asn: 65002 },
+        { vrf: 10002, asn: 65006 },
+      ],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/a/0', ipv6_static: '2600::100/64' },
+        { name: 'GigabitEthernet 0/b/0', ipv4_static: '26.1.1.2/24', vrf: 10002 },
+      ],
+      segment_routing_srv6: { prefix: '2200::aaaa' },
+    };
+    const spokePe = {
+      bgp: [{ vrf: 0, asn: 65555 }],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/0/0', ipv6_static: `${peerIp}/64` },
+        { name: 'GigabitEthernet 0/0/1', ipv4_static: '55.1.1.1/24', vrf: 4001 },
+      ],
+      segment_routing_srv6: { prefix: '2500::aaaa' },
+    };
+    const archive = buildTunnelArchive({
+      peA: 'hub-uuid',
+      peB: 'spoke-uuid',
+      peAInnerIf: 'GigabitEthernet 0/b/0',
+      peBInnerIf: 'GigabitEthernet 0/0/1',
+      peConfigs: { peA: hubPe, peB: spokePe },
+      ceConfigs: { ceA: rawCeA, ceB: rawCeA },
+      rdRtMeta: { rtCommon: '200:100', rdMap: { peA: '200:101', peB: '200:102' } },
+      tunnelTopology: 'H',
+      hubPeSlot: 'peA',
+      hubVrfMode: 'DEDICATED_VRF',
+      hubWanIf: 'GigabitEthernet 0/a/0',
+      hubInventory: {
+        wan: [{ id: 'w1', ifName: 'GigabitEthernet 0/a/0', ipv6: '2600::100/64' }],
+        lan: [
+          {
+            id: 'l1',
+            ifName: 'GigabitEthernet 0/b/0',
+            vrf: 10002,
+            privateAsn: 65008,
+            routerId: '26.1.1.2',
+          },
+        ],
+      },
+    });
+    const ceNeighbor = archive.injectedDelta?.ceA?.neighbors?.find((n) => n.remote_ip === '26.1.1.2');
+    expect(ceNeighbor?.remote_as).toBe(65008);
+    expect(archive.endpointFingerprint?.peA?.innerBgpAsn).toBe(65008);
+  });
+});
+
+describe('extractInnerBgpAsn', () => {
+  it('reads dedicated VRF ASN when public BGP is at index 0', () => {
+    const cfg = {
+      bgp: [
+        { vrf: 0, asn: 65002 },
+        { vrf: 10001, asn: 65002 },
+        { vrf: 10002, asn: 65008 },
+      ],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/b/0', ipv4_static: '26.1.1.2/24', vrf: 10002 },
+      ],
+    };
+    expect(extractInnerBgpAsn(cfg, 'GigabitEthernet 0/b/0')).toBe(65008);
+  });
+
+  it('prefers hub inventory privateAsn over stale device VRF BGP asn', () => {
+    const cfg = {
+      bgp: [
+        { vrf: 0, asn: 65002 },
+        { vrf: 10002, asn: 65006 },
+      ],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/b/0', ipv4_static: '26.1.1.2/24', vrf: 10002 },
+      ],
+    };
+    expect(
+      extractInnerBgpAsn(cfg, 'GigabitEthernet 0/b/0', {
+        hubInventory: {
+          lan: [{ ifName: 'GigabitEthernet 0/b/0', privateAsn: 65008 }],
+        },
+      }),
+    ).toBe(65008);
+  });
+
+  it('falls back to hub inventory privateAsn when VRF BGP is missing', () => {
+    const cfg = {
+      bgp: [{ vrf: 0, asn: 65002 }],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/b/0', ipv4_static: '26.1.1.2/24', vrf: 10002 },
+      ],
+    };
+    expect(
+      extractInnerBgpAsn(cfg, 'GigabitEthernet 0/b/0', {
+        hubInventory: {
+          lan: [{ ifName: 'GigabitEthernet 0/b/0', privateAsn: 65008 }],
+        },
+      }),
+    ).toBe(65008);
   });
 });

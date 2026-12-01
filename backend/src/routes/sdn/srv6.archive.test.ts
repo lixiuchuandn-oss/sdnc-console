@@ -1,4 +1,4 @@
-import { extractCeLanIpv4, validateTunnelArchiveRequired } from './srv6.archive';
+import { extractCeLanIpv4, extractInnerBgpAsn, validateTunnelArchiveRequired } from './srv6.archive';
 
 const minimalArchive = () => ({
   peAInnerIf: 'GE0/0/1',
@@ -16,6 +16,51 @@ const minimalArchive = () => ({
     ceA: { publicIpv4: '1.1.1.1' },
     ceB: { publicIpv4: '2.2.2.2' },
   },
+});
+
+describe('extractInnerBgpAsn', () => {
+  it('uses the selected LAN VRF BGP ASN rather than bgp[1]', () => {
+    const cfg = {
+      bgp: [
+        { vrf: 0, asn: 65002 },
+        { vrf: 10001, asn: 65002 },
+        { vrf: 10002, asn: 65008 },
+      ],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/b/0', ipv4_static: '26.1.1.2/24', vrf: 10002 },
+      ],
+    };
+    expect(extractInnerBgpAsn(cfg, 'GigabitEthernet 0/b/0')).toBe(65008);
+  });
+
+  it('prefers _towerHubInventory privateAsn over stale device VRF BGP asn', () => {
+    const cfg = {
+      bgp: [
+        { vrf: 0, asn: 65002 },
+        { vrf: 10002, asn: 65006 },
+      ],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/b/0', ipv4_static: '26.1.1.2/24', vrf: 10002 },
+      ],
+      _towerHubInventory: {
+        lan: [{ ifName: 'GigabitEthernet 0/b/0', privateAsn: 65008 }],
+      },
+    };
+    expect(extractInnerBgpAsn(cfg, 'GigabitEthernet 0/b/0')).toBe(65008);
+  });
+
+  it('reads privateAsn from _towerHubInventory when VRF BGP is missing', () => {
+    const cfg = {
+      bgp: [{ vrf: 0, asn: 65002 }],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/b/0', ipv4_static: '26.1.1.2/24', vrf: 10002 },
+      ],
+      _towerHubInventory: {
+        lan: [{ ifName: 'GigabitEthernet 0/b/0', privateAsn: 65008 }],
+      },
+    };
+    expect(extractInnerBgpAsn(cfg, 'GigabitEthernet 0/b/0')).toBe(65008);
+  });
 });
 
 describe('extractCeLanIpv4', () => {

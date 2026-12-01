@@ -5,6 +5,8 @@ import { isSrv6PeRole, normalizeVrRole } from './srv6.roles';
 import {
   computeLiveFingerprintForSlot,
   diffFingerprintFields,
+  extractBgpAsnAt,
+  extractInnerBgpAsn,
   getStoredFingerprintForSlot,
 } from './srv6.archive';
 import type { Srv6EndpointSlot } from './srv6.archive.types';
@@ -224,6 +226,29 @@ export const assertSrv6VrConfigUpsertAllowed = async (
       expected as Record<string, unknown>,
       live as Record<string, unknown>,
     );
+    // 算法迁移：存档 innerBgpAsn 来自旧的 bgp[1] 兜底，现值按 VRF 解析 → 不视为用户改 ASN
+    if (
+      (ref.slot === 'peA' || ref.slot === 'peB') &&
+      fields.includes('innerBgpAsn')
+    ) {
+      const innerIf =
+        (ref.slot === 'peA' ? tunnel.peAInnerIf : tunnel.peBInnerIf) ||
+        (expected as { innerIf?: string }).innerIf;
+      const legacy = extractBgpAsnAt(nextCfg, 1);
+      const modern = extractInnerBgpAsn(nextCfg, innerIf || undefined);
+      const expectedAsn = (expected as { innerBgpAsn?: number }).innerBgpAsn;
+      const liveAsn = (live as { innerBgpAsn?: number }).innerBgpAsn;
+      if (
+        expectedAsn !== undefined &&
+        legacy !== undefined &&
+        modern !== undefined &&
+        expectedAsn === legacy &&
+        liveAsn === modern &&
+        legacy !== modern
+      ) {
+        fields = fields.filter((f) => f !== 'innerBgpAsn');
+      }
+    }
     const hubLock = hubPeLockedFingerprintFields(tunnel, ref.slot);
     if (hubLock) {
       fields = fields.filter((f) => hubLock.has(f));

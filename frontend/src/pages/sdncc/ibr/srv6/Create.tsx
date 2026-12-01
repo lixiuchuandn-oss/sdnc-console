@@ -26,6 +26,7 @@ import {
   type Srv6RdRtMeta,
 } from './srv6RdRt';
 import {
+  extractInnerBgpAsn,
   inferTunnelLinkTypeFromRoles,
   inferTunnelTopologyFromRoles,
   resolveHubPeSlotForWizard,
@@ -550,11 +551,16 @@ const SRv6CreatePage: React.FC = () => {
     }
   };
 
-  const injectConnectionsForCE = (selfCfg: any, peCfg: any): any => {
+  const injectConnectionsForCE = (
+    selfCfg: any,
+    peCfg: any,
+    peInnerIf?: string,
+    hubInventory?: { lan?: Array<{ ifName?: string; privateAsn?: number }> },
+  ): any => {
     try {
       const cloned = JSON.parse(JSON.stringify(selfCfg || {}));
       const peInnerIp = (peCfg as any)?._inner_ip_override || extractPortIp(peCfg, 1); // 内网口常为 IPv4
-      const peAsnInner = extractBgpAsnAt(peCfg, 1); // PE 第二个结构体 ASN
+      const peAsnInner = extractInnerBgpAsn(peCfg, peInnerIf, { hubInventory });
       if (!peInnerIp) return cloned;
       const bgpArr = Array.isArray((cloned as any)?.bgp) ? (cloned as any).bgp : [];
       const bgp0 = bgpArr[0]; // 明确仅在第一个结构体追加（与 ce2 专家一致：不写 neighbor_disable_connected_check）
@@ -1857,20 +1863,44 @@ const SRv6CreatePage: React.FC = () => {
     const peA = peConfigs.peA;
     const peAInnerIf: string | undefined = form.getFieldValue('peAInnerIf');
     const peAInnerIp = peAInnerIf ? extractInterfaceIp(peA, peAInnerIf) : extractPortIp(peA, 1);
-    const injected = ceA && peA ? injectConnectionsForCE(ceA, peAInnerIp ? { ...peA, _inner_ip_override: peAInnerIp } : peA) : ceA;
+    const hubInv =
+      inferredTopology === 'H' && inferredHubPeSlot === 'peA'
+        ? hubInventoryUi?.inventory
+        : undefined;
+    const injected =
+      ceA && peA
+        ? injectConnectionsForCE(
+            ceA,
+            peAInnerIp ? { ...peA, _inner_ip_override: peAInnerIp } : peA,
+            peAInnerIf,
+            hubInv,
+          )
+        : ceA;
     return injected ? sanitizeForDevice(injected) : null;
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ceConfigs, peConfigs, formValues]);
+  }, [ceConfigs, peConfigs, formValues, inferredTopology, inferredHubPeSlot, hubInventoryUi]);
 
   const ceBPreviewCfg = useMemo(() => {
     const ceB = ceConfigs.ceB;
     const peB = peConfigs.peB;
     const peBInnerIf: string | undefined = form.getFieldValue('peBInnerIf');
     const peBInnerIp = peBInnerIf ? extractInterfaceIp(peB, peBInnerIf) : extractPortIp(peB, 1);
-    const injected = ceB && peB ? injectConnectionsForCE(ceB, peBInnerIp ? { ...peB, _inner_ip_override: peBInnerIp } : peB) : ceB;
+    const hubInv =
+      inferredTopology === 'H' && inferredHubPeSlot === 'peB'
+        ? hubInventoryUi?.inventory
+        : undefined;
+    const injected =
+      ceB && peB
+        ? injectConnectionsForCE(
+            ceB,
+            peBInnerIp ? { ...peB, _inner_ip_override: peBInnerIp } : peB,
+            peBInnerIf,
+            hubInv,
+          )
+        : ceB;
     return injected ? sanitizeForDevice(injected) : null;
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ceConfigs, peConfigs, formValues]);
+  }, [ceConfigs, peConfigs, formValues, inferredTopology, inferredHubPeSlot, hubInventoryUi]);
 
   // 打开角色配置向导（新页面）
   const openRoleWizard = (target: 'peA' | 'peB' | 'ceA' | 'ceB') => {

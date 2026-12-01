@@ -31,7 +31,13 @@ import {
   stripTowerExtensionsFromDeviceConfig,
 } from '../hubPeInventory';
 import { planInventoryTabEdit } from '../peWizardTabEdit';
-import { routerIdFromIpv4, warnFormValidationFailure } from '../vrWizardFormUtils';
+import {
+  lanRowEligibleForAsnBackfill,
+  parseWizardAsn,
+  routerIdFromIpv4,
+  suggestedLanBgpAsn,
+  warnFormValidationFailure,
+} from '../vrWizardFormUtils';
 import { sortVrConfigJsonKeys } from '../vrConfigJsonSort';
 import {
   assertUniqueHubInventoryIfNames,
@@ -510,10 +516,12 @@ const PEWizard: React.FC = () => {
   const savedPublicRouterIdRef = useRef(false);
   const editedPublicRouterIdRef = useRef(false);
   const lanRouterIdDefaultsRef = useRef<string[]>([]);
+  const prevPublicAsnRef = useRef<number | undefined>(undefined);
 
   const watchWanDev = Form.useWatch('wanDev', form);
   const watchWanIpv4 = Form.useWatch('wanIpv4', form);
   const watchLanConfigs = Form.useWatch('lanConfigs', form);
+  const watchBgpAsn = Form.useWatch('bgpAsn', form);
   const watchHubWanInventory = Form.useWatch('hubWanInventory', form);
   const watchSidPrefix = Form.useWatch('sidPrefix', form);
   const watchWanNdProxy = Form.useWatch('wanNdProxy', form);
@@ -689,6 +697,7 @@ const PEWizard: React.FC = () => {
     savedPublicRouterIdRef.current = false;
     editedPublicRouterIdRef.current = false;
     lanRouterIdDefaultsRef.current = [];
+    prevPublicAsnRef.current = undefined;
     setActiveLanTabKey('0');
     setActiveWanTabKey('0');
   }, [uuid]);
@@ -1215,6 +1224,25 @@ const PEWizard: React.FC = () => {
     lanRouterIdDefaultsRef.current = rows.map((row: any) => routerIdFromIpv4(row?.ipv4) || '');
     if (changed) form.setFieldsValue({ lanConfigs: nextRows });
   }, [form, watchLanConfigs]);
+
+  useEffect(() => {
+    const rows = Array.isArray(watchLanConfigs) ? watchLanConfigs : [];
+    const publicAsn = parseWizardAsn(watchBgpAsn);
+    const prevPublic = prevPublicAsnRef.current;
+    let changed = false;
+    const nextRows = rows.map((row: any, index: number) => {
+      if (isLanBgpLocked(index) || !lanRowEligibleForAsnBackfill(row)) return row;
+      const current = parseWizardAsn(row?.asn);
+      const next = suggestedLanBgpAsn(publicAsn, current, prevPublic);
+      if (next === current) return row;
+      changed = true;
+      return { ...row, asn: next };
+    });
+    if (publicAsn !== undefined) prevPublicAsnRef.current = publicAsn;
+    if (changed) form.setFieldsValue({ lanConfigs: nextRows });
+    // isLanBgpLocked 读 watchLanConfigs / lockedLanVrfs / tunnelRefNames
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form, watchLanConfigs, watchBgpAsn, lockedLanVrfs, tunnelRefNames, isHubPe]);
 
   const buildConfigFromValues = (v: any): Record<string, unknown> => {
     const cfg: Record<string, unknown> = {};
@@ -2069,7 +2097,8 @@ const PEWizard: React.FC = () => {
                   return;
                 }
                 if (plan.action === 'add') {
-                  add({});
+                  const asn = parseWizardAsn(form.getFieldValue('bgpAsn'));
+                  add(asn !== undefined ? { asn } : {});
                   setActiveLanTabKey(plan.nextActiveKey);
                   return;
                 }
@@ -2155,6 +2184,7 @@ const PEWizard: React.FC = () => {
                         key={`${field.key}-asn`}
                         name={[field.name, 'asn']}
                         label="BGP ASN"
+                        extra="建议与公网 BGP ASN 一致（单进程多 VRF 实例）；可按需改为其它 ASN。"
                         rules={isHubPe ? [{ required: true, message: '请输入 BGP ASN' }] : undefined}
                       >
                         <InputNumber style={{ width: '100%' }} placeholder="例如 100" disabled={isLanBgpLocked(idx)} />

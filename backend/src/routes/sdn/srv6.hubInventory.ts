@@ -610,7 +610,22 @@ export const ensureBgpSegmentFromLanInventory = (
   if (!Array.isArray(cfg.bgp)) cfg.bgp = [];
   const bgpArr = cfg.bgp as Record<string, unknown>[];
   const vrfNum = Number(lan.vrf);
-  if (bgpArr.some((b) => Number(b.vrf) === vrfNum)) return;
+  const existingIdx = bgpArr.findIndex((b) => Number(b.vrf) === vrfNum);
+  if (existingIdx >= 0) {
+    const cur = { ...bgpArr[existingIdx] };
+    let changed = false;
+    if (lan.privateAsn != null && Number(cur.asn) !== Number(lan.privateAsn)) {
+      cur.asn = lan.privateAsn;
+      changed = true;
+    }
+    const rid = String(lan.routerId ?? '').trim();
+    if (rid && String(cur.router_id ?? '') !== rid) {
+      cur.router_id = rid;
+      changed = true;
+    }
+    if (changed) bgpArr[existingIdx] = cur;
+    return;
+  }
   const enableAutoSid = vrfNum >= 4001;
   bgpArr.push({
     vrf: vrfNum,

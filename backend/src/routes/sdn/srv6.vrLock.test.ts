@@ -254,6 +254,43 @@ describe('srv6.vrLock', () => {
         assertSrv6VrConfigUpsertAllowed('spoke-1', spokeCfg('2001::spoke-changed/64')),
       ).rejects.toMatchObject({ statusCode: 409 });
     });
+
+    it('allows Spoke upsert when only innerBgpAsn differs due to VRF-aware algorithm migration', async () => {
+      const cfg = {
+        role: 'SPOKE_PE',
+        segment_routing_srv6: { prefix: '2001:db8:1::/64' },
+        interfaces_GigabitEthernet: [
+          { name: 'wan0', ipv6_static: '2001::spoke/64' },
+          { name: 'lan0', ipv4_static: '10.0.0.1/24', vrf: 10002 },
+        ],
+        bgp: [
+          { vrf: 0, asn: 65100 },
+          { vrf: 10001, asn: 65001 },
+          { vrf: 10002, asn: 65008 },
+        ],
+      };
+      const spokeLegacyTunnel = {
+        id: 't-spoke-asn',
+        name: 'Spoke-ASN',
+        tunnelTopology: 'S',
+        peAInnerIf: 'lan0',
+        endpointFingerprint: {
+          peA: {
+            ...computePeFingerprint(cfg as Record<string, unknown>, 'lan0'),
+            // 旧档案按 bgp[1] 存的内网 ASN
+            innerBgpAsn: 65001,
+          },
+        },
+      } as unknown as SRv6Tunnel;
+      findSrv6TunnelsReferencingVr.mockResolvedValue([
+        { tunnelId: 't-spoke-asn', tunnelName: 'Spoke-ASN', slot: 'peA' },
+      ]);
+      mockTunnelFindOne(spokeLegacyTunnel);
+
+      await expect(
+        assertSrv6VrConfigUpsertAllowed('spoke-1', JSON.stringify(cfg)),
+      ).resolves.toBeUndefined();
+    });
   });
 
   describe('assertSrv6VrSetRoleAllowed (A11)', () => {

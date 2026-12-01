@@ -174,20 +174,112 @@ const extractInterfaceVrf = (
   return undefined;
 };
 
-const extractBgpAsnAt = (cfg: Record<string, unknown>, idx: number): number | undefined => {
+const pickBgpAsnAt = (cfg: Record<string, unknown>, idx: number): number | undefined => {
   const bgpArr = Array.isArray(cfg.bgp) ? cfg.bgp : [];
-  const pick = (i: number) => {
-    const asn = (bgpArr[i] as Record<string, unknown> | undefined)?.asn;
-    if (typeof asn === 'number' && Number.isFinite(asn)) return asn;
-    if (asn !== undefined && asn !== null && String(asn).trim() !== '') {
-      const n = Number(asn);
-      return Number.isFinite(n) ? n : undefined;
-    }
-    return undefined;
-  };
-  const at = pick(idx);
+  const asn = (bgpArr[idx] as Record<string, unknown> | undefined)?.asn;
+  if (typeof asn === 'number' && Number.isFinite(asn)) return asn;
+  if (asn !== undefined && asn !== null && String(asn).trim() !== '') {
+    const n = Number(asn);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+};
+
+/** 旧算法：优先 idx，否则 bgp[0]（指纹迁移比对用） */
+export const extractBgpAsnAt = (cfg: Record<string, unknown>, idx: number): number | undefined => {
+  const at = pickBgpAsnAt(cfg, idx);
   if (at !== undefined) return at;
-  return pick(0);
+  return pickBgpAsnAt(cfg, 0);
+};
+
+const findBgpIndexByVrf = (
+  cfg: Record<string, unknown>,
+  targetVrf: unknown,
+): number | undefined => {
+  if (targetVrf === undefined || targetVrf === null || String(targetVrf).trim() === '') {
+    return undefined;
+  }
+  const bgpArr = Array.isArray(cfg.bgp) ? cfg.bgp : [];
+  const idx = bgpArr.findIndex(
+    (b) =>
+      b &&
+      typeof b === 'object' &&
+      String((b as Record<string, unknown>).vrf) === String(targetVrf),
+  );
+  return idx >= 0 ? idx : undefined;
+};
+
+const asnFromUnknown = (raw: unknown): number | undefined => {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+};
+
+const lanIfNameOf = (row: Record<string, unknown>): string =>
+  normalizeText(row.ifName ?? row.lanName);
+
+const asnFromLanMetaRow = (row: unknown): number | undefined => {
+  if (!row || typeof row !== 'object') return undefined;
+  const r = row as Record<string, unknown>;
+  const lanBgp = r.lanBgp && typeof r.lanBgp === 'object' ? (r.lanBgp as Record<string, unknown>) : undefined;
+  return asnFromUnknown(lanBgp?.asn ?? r.privateAsn ?? r.asn);
+};
+
+export type InnerBgpAsnInventory = {
+  lan?: Array<{ ifName?: string; privateAsn?: number }>;
+};
+
+/**
+ * PE 内网（所选 LAN / VRF）BGP ASN。
+ * 不得固定取 bgp[1]：公网段可能在 [0] 或 [1]，Hub 多 LAN 时目标 VRF 可能在 [2+]。
+ * Hub inventory.privateAsn 优先于设备已有 VRF BGP：materialize 会把段 ASN 改成 inventory，
+ * CE remote-as / 指纹须与即将下发的 PE 本端 ASN 一致。
+ */
+export const extractInnerBgpAsn = (
+  cfg: Record<string, unknown>,
+  innerIf?: string,
+  opts?: { hubInventory?: InnerBgpAsnInventory },
+): number | undefined => {
+  const ifName = normalizeText(innerIf);
+  if (ifName) {
+    const optLan = opts?.hubInventory?.lan;
+    const towerInv = cfg._towerHubInventory;
+    const invObj = towerInv && typeof towerInv === 'object' ? (towerInv as Record<string, unknown>) : undefined;
+    const towerLan = Array.isArray(invObj?.lan) ? invObj.lan : [];
+    const inventoryLan = [
+      ...(Array.isArray(optLan) ? optLan : []),
+      ...towerLan,
+    ];
+    const invHit = inventoryLan.find(
+      (l) => l && typeof l === 'object' && normalizeText((l as Record<string, unknown>).ifName) === ifName,
+    ) as Record<string, unknown> | undefined;
+    const invAsn = asnFromUnknown(invHit?.privateAsn);
+    if (invAsn !== undefined) return invAsn;
+  }
+  const vrf = ifName ? extractInterfaceVrf(cfg, ifName) : undefined;
+  if (vrf !== undefined) {
+    const idx = findBgpIndexByVrf(cfg, vrf);
+    if (idx !== undefined) {
+      const asn = pickBgpAsnAt(cfg, idx);
+      if (asn !== undefined) return asn;
+    }
+  }
+  if (ifName) {
+    const pe = cfg.pe && typeof cfg.pe === 'object' ? (cfg.pe as Record<string, unknown>) : undefined;
+    const lanList = [
+      ...(Array.isArray(pe?.lanConfig) ? pe.lanConfig : []),
+      ...(Array.isArray(pe?.lanConfigs) ? pe.lanConfigs : []),
+    ];
+    const metaHit = lanList.find(
+      (r) => r && typeof r === 'object' && lanIfNameOf(r as Record<string, unknown>) === ifName,
+    );
+    const metaAsn = asnFromLanMetaRow(metaHit);
+    if (metaAsn !== undefined) return metaAsn;
+  }
+  return extractBgpAsnAt(cfg, 1);
 };
 
 const extractCeWanIpv4 = (cfg: Record<string, unknown>): string | undefined => {
@@ -289,7 +381,11 @@ const parseHubSlotBinding = (raw: unknown): Srv6HubSlotBinding | null | { error:
 export const computePeFingerprint = (
   cfg: Record<string, unknown>,
   innerIf?: string,
-  hubMeta?: { wanIf?: string; peerPublicNeighbor?: string },
+  hubMeta?: {
+    wanIf?: string;
+    peerPublicNeighbor?: string;
+    hubInventory?: InnerBgpAsnInventory;
+  },
 ): Srv6PeFingerprint => ({
   publicIpv6: hubMeta?.wanIf
     ? extractInterfaceIpv6(cfg, hubMeta.wanIf) ?? extractPortIpv6(cfg, 0)
@@ -299,7 +395,7 @@ export const computePeFingerprint = (
   innerIf: innerIf || undefined,
   innerIp: innerIf ? extractInterfaceIp(cfg, innerIf) : extractPortIpv4(cfg, 1),
   innerVrf: innerIf ? extractInterfaceVrf(cfg, innerIf) : undefined,
-  innerBgpAsn: extractBgpAsnAt(cfg, 1),
+  innerBgpAsn: extractInnerBgpAsn(cfg, innerIf, { hubInventory: hubMeta?.hubInventory }),
   wanIf: hubMeta?.wanIf,
   peerPublicNeighbor: hubMeta?.peerPublicNeighbor,
 });

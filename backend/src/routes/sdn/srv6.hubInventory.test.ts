@@ -254,6 +254,40 @@ describe('srv6.hubInventory', () => {
     expect(bgp[1].asn).toBe(65088);
   });
 
+  it('materializeHubInventoryForBinding updates existing LAN BGP asn/router_id', () => {
+    const inventory = emptyHubInventory();
+    inventory.lan.push({
+      id: 'l1',
+      ifName: 'GigabitEthernet 0/0/3',
+      vrf: 8888,
+      privateAsn: 65088,
+      routerId: '10.8.8.8',
+      source: 'role_wizard',
+      createdAt: '2026-01-01',
+    });
+    const cfg: Record<string, unknown> = {
+      bgp: [
+        { vrf: 0, asn: 430 },
+        {
+          vrf: 8888,
+          asn: 65006,
+          router_id: '10.0.0.1',
+          neighbor: [{ remote_ip: 'keep-me', remote_as: 65100 }],
+        },
+      ],
+    };
+    materializeHubInventoryForBinding(cfg, {
+      inventory,
+      binding: { lanIf: 'GigabitEthernet 0/0/3', lanInventoryId: 'l1' },
+      hubVrfMode: 'DEDICATED_VRF',
+    });
+    const bgp = cfg.bgp as Record<string, unknown>[];
+    expect(bgp).toHaveLength(2);
+    expect(bgp[1].asn).toBe(65088);
+    expect(bgp[1].router_id).toBe('10.8.8.8');
+    expect(bgp[1].neighbor).toEqual([{ remote_ip: 'keep-me', remote_as: 65100 }]);
+  });
+
   it('listMissingHubBindingInventoryIds reports ifName without id', () => {
     expect(
       listMissingHubBindingInventoryIds({

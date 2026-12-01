@@ -284,11 +284,86 @@ const extractInterfaceVrf = (cfg: any, ifName?: string): string | number | undef
   return undefined;
 };
 
-const extractBgpAsnAt = (cfg: any, idx: number): number | undefined => {
+const pickBgpAsnAt = (cfg: any, idx: number): number | undefined => {
   const arr = Array.isArray(cfg?.bgp) ? cfg.bgp : [];
-  let asn: any = arr[idx]?.asn;
-  if (asn === undefined && arr[0]) asn = arr[0]?.asn;
-  return typeof asn === 'number' ? asn : asn ? Number(asn) : undefined;
+  const asn = arr[idx]?.asn;
+  if (typeof asn === 'number' && Number.isFinite(asn)) return asn;
+  if (asn !== undefined && asn !== null && String(asn).trim() !== '') {
+    const n = Number(asn);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+};
+
+/** 提取 BGP ASN：优先第 idx 个结构体，其次第 0 个（公网兜底） */
+const extractBgpAsnAt = (cfg: any, idx: number): number | undefined => {
+  const at = pickBgpAsnAt(cfg, idx);
+  if (at !== undefined) return at;
+  return pickBgpAsnAt(cfg, 0);
+};
+
+const asnFromUnknown = (raw: unknown): number | undefined => {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+};
+
+const lanIfNameOf = (row: any): string => String(row?.ifName || row?.lanName || '').trim();
+
+const asnFromLanMetaRow = (row: any): number | undefined => {
+  if (!row || typeof row !== 'object') return undefined;
+  return asnFromUnknown(row.lanBgp?.asn ?? row.privateAsn ?? row.asn);
+};
+
+export type InnerBgpAsnInventory = {
+  lan?: Array<{ ifName?: string; privateAsn?: number }>;
+};
+
+/**
+ * PE 内网（所选 LAN / VRF）BGP ASN。
+ * 不得固定取 bgp[1]：公网段可能在 [0] 或 [1]，Hub 多 LAN 时目标 VRF 可能在 [2+]。
+ * Hub inventory.privateAsn 优先于设备已有 VRF BGP：materialize 会把段 ASN 改成 inventory，
+ * CE remote-as / 指纹须与即将下发的 PE 本端 ASN 一致，避免「PE 已改、CE 仍旧」。
+ */
+export const extractInnerBgpAsn = (
+  cfg: any,
+  innerIf?: string,
+  opts?: { hubInventory?: InnerBgpAsnInventory },
+): number | undefined => {
+  const ifName = String(innerIf || '').trim();
+  if (ifName) {
+    const optLan = opts?.hubInventory?.lan;
+    const towerLan = cfg?._towerHubInventory?.lan;
+    const inventoryLan = [
+      ...(Array.isArray(optLan) ? optLan : []),
+      ...(Array.isArray(towerLan) ? towerLan : []),
+    ];
+    const invHit = inventoryLan.find((l) => String(l?.ifName || '').trim() === ifName);
+    const invAsn = asnFromUnknown(invHit?.privateAsn);
+    if (invAsn !== undefined) return invAsn;
+  }
+  const vrf = ifName ? extractInterfaceVrf(cfg, ifName) : undefined;
+  if (vrf !== undefined) {
+    const idx = findBgpIndexByVrf(cfg, vrf);
+    if (idx !== undefined) {
+      const asn = pickBgpAsnAt(cfg, idx);
+      if (asn !== undefined) return asn;
+    }
+  }
+  if (ifName) {
+    const pe = cfg?.pe && typeof cfg.pe === 'object' ? cfg.pe : undefined;
+    const lanList = [
+      ...(Array.isArray(pe?.lanConfig) ? pe.lanConfig : []),
+      ...(Array.isArray(pe?.lanConfigs) ? pe.lanConfigs : []),
+    ];
+    const metaHit = lanList.find((r: any) => lanIfNameOf(r) === ifName);
+    const metaAsn = asnFromLanMetaRow(metaHit);
+    if (metaAsn !== undefined) return metaAsn;
+  }
+  return extractBgpAsnAt(cfg, 1);
 };
 
 const extractSrv6Prefix = (cfg: any): string | undefined => {
@@ -384,7 +459,11 @@ const extractCeLanIf = (cfg: any): string | undefined => {
 const buildPeFingerprint = (
   cfg: any,
   innerIf?: string,
-  hubMeta?: { wanIf?: string; peerPublicNeighbor?: string },
+  hubMeta?: {
+    wanIf?: string;
+    peerPublicNeighbor?: string;
+    hubInventory?: InnerBgpAsnInventory;
+  },
 ): Srv6PeFingerprint => ({
   publicIpv6: hubMeta?.wanIf
     ? extractInterfaceIpv6(cfg, hubMeta.wanIf) ?? extractPortIpv6(cfg, 0)
@@ -394,7 +473,7 @@ const buildPeFingerprint = (
   innerIf,
   innerIp: innerIf ? extractInterfaceIp(cfg, innerIf) : extractPortIp(cfg, 1),
   innerVrf: innerIf ? extractInterfaceVrf(cfg, innerIf) : undefined,
-  innerBgpAsn: extractBgpAsnAt(cfg, 1),
+  innerBgpAsn: extractInnerBgpAsn(cfg, innerIf, { hubInventory: hubMeta?.hubInventory }),
   wanIf: hubMeta?.wanIf,
   peerPublicNeighbor: hubMeta?.peerPublicNeighbor,
 });
@@ -608,10 +687,11 @@ const buildCeInjectedDelta = (
   ceCfg: any,
   peCfg: any,
   peInnerIf?: string,
+  hubInventory?: InnerBgpAsnInventory,
 ): Srv6EndpointInjectedDelta | undefined => {
   if (!ceCfg || !peCfg) return undefined;
   const peInnerIp = peInnerIf ? extractInterfaceIp(peCfg, peInnerIf) : extractPortIp(peCfg, 1);
-  const peAsnInner = extractBgpAsnAt(peCfg, 1);
+  const peAsnInner = extractInnerBgpAsn(peCfg, peInnerIf, { hubInventory });
   if (!peInnerIp) return undefined;
   return {
     neighbors: [{ bgpIndex: 0, remote_ip: peInnerIp, remote_as: peAsnInner ?? 0 }],
@@ -725,11 +805,13 @@ export const buildTunnelArchive = (input: BuildTunnelArchiveInput): Srv6TunnelAr
     cePreviewCfgs?.ceA ?? ceConfigs.ceA,
     peStorageCfgs?.peA ?? peConfigs.peA,
     peAInnerIf,
+    hubPeSlot === 'peA' ? hubInventory : undefined,
   );
   const ceBDelta = buildCeInjectedDelta(
     cePreviewCfgs?.ceB ?? ceConfigs.ceB,
     peStorageCfgs?.peB ?? peConfigs.peB,
     peBInnerIf,
+    hubPeSlot === 'peB' ? hubInventory : undefined,
   );
   if (ceADelta) injectedDelta.ceA = ceADelta;
   if (ceBDelta) injectedDelta.ceB = ceBDelta;
@@ -739,22 +821,30 @@ export const buildTunnelArchive = (input: BuildTunnelArchiveInput): Srv6TunnelAr
   const peBfp = peStorageCfgs?.peB ?? peConfigs.peB;
   const ceAfp = cePreviewCfgs?.ceA ?? ceConfigs.ceA;
   const ceBfp = cePreviewCfgs?.ceB ?? ceConfigs.ceB;
-  const hubFpMeta =
-    hubBindings && hubPeSlot
-      ? { wanIf: hubBindings.wanIf, peerPublicNeighbor: hubBindings.peerPublicNeighbor }
-      : undefined;
   if (peAfp) {
     endpointFingerprint.peA = buildPeFingerprint(
       peAfp,
       peAInnerIf,
-      hubPeSlot === 'peA' ? hubFpMeta : undefined,
+      hubPeSlot === 'peA' && hubBindings
+        ? {
+            wanIf: hubBindings.wanIf,
+            peerPublicNeighbor: hubBindings.peerPublicNeighbor,
+            hubInventory,
+          }
+        : { hubInventory: hubPeSlot === 'peA' ? hubInventory : undefined },
     );
   }
   if (peBfp) {
     endpointFingerprint.peB = buildPeFingerprint(
       peBfp,
       peBInnerIf,
-      hubPeSlot === 'peB' ? hubFpMeta : undefined,
+      hubPeSlot === 'peB' && hubBindings
+        ? {
+            wanIf: hubBindings.wanIf,
+            peerPublicNeighbor: hubBindings.peerPublicNeighbor,
+            hubInventory,
+          }
+        : { hubInventory: hubPeSlot === 'peB' ? hubInventory : undefined },
     );
   }
   const mergeCeFingerprint = (

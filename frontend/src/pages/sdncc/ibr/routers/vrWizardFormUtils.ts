@@ -8,6 +8,51 @@ export function routerIdFromIpv4(value: unknown): string | undefined {
   return address || undefined;
 }
 
+/** 向导 ASN 输入：空串 / 非数字视为未填 */
+export function parseWizardAsn(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * 私网 LAN 行是否适合回填公网 ASN。
+ * 空占位 `{}` 不回填，避免尚未选口时多写出一条无 VRF 的 BGP。
+ * 已有接口/VRF/RD/RT/Router-ID，或已填 ASN（含「新增 LAN」预填）则可回填/跟随。
+ */
+export function lanRowEligibleForAsnBackfill(row: unknown): boolean {
+  if (!row || typeof row !== 'object') return false;
+  const r = row as Record<string, unknown>;
+  if (parseWizardAsn(r.asn) !== undefined) return true;
+  if (r.vrf !== undefined && r.vrf !== null && String(r.vrf).trim() !== '') return true;
+  if (String(r.ifName ?? '').trim()) return true;
+  if (String(r.routeDistinguisher ?? '').trim()) return true;
+  if (String(r.routeTarget ?? '').trim()) return true;
+  if (String(r.routerId ?? '').trim()) return true;
+  return false;
+}
+
+/**
+ * 推荐单公网 BGP 进程 + 多 VRF 实例共用 ASN。
+ * - 当前为空：回填公网 ASN
+ * - 当前仍等于上一轮公网 ASN（用户未改）：跟随公网变更
+ * - 用户已改成其它值：不覆盖
+ * 公网 ASN 清空时不改 LAN。
+ */
+export function suggestedLanBgpAsn(
+  publicAsn: unknown,
+  currentAsn: unknown,
+  prevPublicAsn: unknown,
+): number | undefined {
+  const pub = parseWizardAsn(publicAsn);
+  const current = parseWizardAsn(currentAsn);
+  if (pub === undefined) return current;
+  if (current === undefined) return pub;
+  const prev = parseWizardAsn(prevPublicAsn);
+  if (prev !== undefined && current === prev) return pub;
+  return current;
+}
+
 /** 表单校验失败时给出首条字段错误提示（避免空 catch 无反馈） */
 export function warnFormValidationFailure(err: unknown, fallback = '请先完善当前步骤必填项') {
   const e = err as { errorFields?: { name: (string | number)[]; errors: string[] }[] };
