@@ -18,6 +18,8 @@
 | [srv6-testcases.md](./srv6-testcases.md) | SRv6 冒烟清单 |
 | [sdnc-tower-integration-api.md](./sdnc-tower-integration-api.md) | Tower ↔ SDNC 联部署（可选；独立 SDNC 可忽略） |
 | [sdnc-stack-integration.md](./sdnc-stack-integration.md) | **SDNC 全栈整合**（Tower + CSMCTL + Mongo，交付与数据边界） |
+| [sdnc-oneclick-offline-install.md](./sdnc-oneclick-offline-install.md) | **离线安装规范**（`01`/`02` 目录与镜像命名；操作入口 [`../tools/offline-pkg/README.md`](../tools/offline-pkg/README.md)；`03` 设备 agent 另包） |
+| [sdnc-business-config-guide.md](./sdnc-business-config-guide.md) | **IBR 业务配置简要指南**（装完之后：身份与网卡 → 注册 → 角色基线 → HA/SRv6 → 巡检与拓扑） |
 | [ibr-vr-config-deploy.md](./ibr-vr-config-deploy.md) | **IBR VR 配置下发**（分域 merge、漂移、NAT/ACL；初始化通道边界） |
 | [bgp-rr-design.md](./bgp-rr-design.md) | **BGP Route Reflector（RR）** 产品定义、与 SRv6 共存与 config_json 合并（设计；功能未实现）；RR 域导入模板见 [`templates/rr-domain-import-template.csv`](./templates/rr-domain-import-template.csv) |
 | [ibr-stack-components.md](./ibr-stack-components.md) | **IBR 全栈组件**（SDNC / CSMCTL / agent / 设备 Console 对照与联调） |

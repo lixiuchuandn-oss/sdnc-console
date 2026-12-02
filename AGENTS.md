@@ -39,7 +39,7 @@ Compute Tower **SDNC** 是 **IBR** 运维控制台（默认 `PRODUCT_FLAVOR=sdnc
 | **`AGENTS.md`**（本文件） | 项目总览、运行、API 索引、SDNC 开发规范摘要 |
 | **`frontend/src/STRUCTURE.md`** | 前端 `pages/sdncc/`、`pages/settings/` 目录与放置规则（**SDNC 权威**） |
 | **`backend/src/STRUCTURE.md`** | 后端 `backend/src/` 的分层与落点、**路由 ↔ 服务 ↔ 实体** 约定、与前端平台的心智对照；**API 清单不重复维护**（以本文件为准） |
-| **`docs/`**（Hub） | 索引见 **`docs/README.md`**：**`sdnc-stack-integration.md`**（全栈整合）、**`ibr-stack-components.md`**（SDNC/CSMCTL/agent/设备 Console）、**`ibr-vr-config-deploy.md`**（VR 分域下发与初始化边界）、**`ibr-instance-delete-lifecycle.md`**（删实例收口，设计已定；R1 删除必回退设备见该文档 §19；仅注册且 VR2 空可删见 §19.3；落地计划见 §18）、**`ibr-ha-vrrp-health-and-rollback.md`**（HA VRRP 健康/回退，H0–H3/H5 已落地；解散必回退设备见删除收口 §19.2）、**`internetwork-routing-domain.md`**、SRv6 系列、**`sdnc-tower-integration-api.md`**（Tower 联部署可选）、**`code-quality.md`**、**`frontend-layout.md`** |
+| **`docs/`**（Hub） | 索引见 **`docs/README.md`**：**`sdnc-stack-integration.md`**（全栈整合）、**`sdnc-oneclick-offline-install.md`**（离线安装规范：`01`/`02`，操作说明 `tools/offline-pkg/README.md`；`03` 设备 agent 另包）、**`sdnc-business-config-guide.md`**（装完后业务配置顺序）、**`ibr-stack-components.md`**（SDNC/CSMCTL/agent/设备 Console）、**`ibr-vr-config-deploy.md`**（VR 分域下发与初始化边界）、**`ibr-instance-delete-lifecycle.md`**（删实例收口，设计已定；R1 删除必回退设备见该文档 §19；仅注册且 VR2 空可删见 §19.3；落地计划见 §18）、**`ibr-ha-vrrp-health-and-rollback.md`**（HA VRRP 健康/回退，H0–H3/H5 已落地；解散必回退设备见删除收口 §19.2）、**`internetwork-routing-domain.md`**、SRv6 系列、**`sdnc-tower-integration-api.md`**（Tower 联部署可选）、**`code-quality.md`**、**`frontend-layout.md`** |
 | **`csm-controller/README.md`** | CSMCTL 构建、Docker、北向 API 与 Tower 联调 |
 | **`tests/E2E_COVERAGE.md`** | **SDNC E2E 覆盖索引**；终端一览 `cd tests && npm run e2e:status`；登记 `tests/e2e-manifest.cjs` |
 | **`deployment/`** | 本地设计/规格，**不入库**（见 `.gitignore`） |
@@ -170,7 +170,7 @@ Compute.Tower/
 ├── Dockerfile                  # SDNC 控制台镜像（前端 build + 后端 dist）
 ├── csm-controller/             # CSMCTL VR 控制面（Java/Maven）；北向 /V2/ctcontrol
 ├── tests/                      # E2E / 业务测试（tests/E2E_COVERAGE.md）
-├── tools/                      # 运维脚本：离线升级包构建、git 单文件恢复
+├── tools/                      # 运维脚本：离线升级包构建、git 单文件恢复；`offline-pkg/` 为 01/02 一键安装蓝本（现场 README）
 │   ├── build-offline-upgrade-bundle.ps1
 │   └── restore-file-from-git.mjs
 ├── docs/                       # 技术 Hub（docs/README.md）

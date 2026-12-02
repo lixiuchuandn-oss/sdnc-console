@@ -108,8 +108,8 @@ CSMCTL 除 CRUD 外还承担：
 | 项 | 动作 |
 |----|------|
 | 系统设置 | SDNC 构建隐藏无关集成项；`CSMCTL_ADDRESS` 带默认值与校验提示 |
-| 离线包 | `release/` 结构扩展：`server/`（Node）+ `csmctl/`（fat jar）+ `compose` 或安装脚本 |
-| 版本对齐 | `manifest.json` 增加 `csmctlVersion`；与 `backend/package.json` 同级标注 |
+| 离线包 | **以 [`sdnc-oneclick-offline-install.md`](./sdnc-oneclick-offline-install.md) 为准**：`01` 纯镜像（console/csmctl/mongo）+ compose；`02` 设备 PaaS 另交付；`03` IBR agent/ipoe 另交付。操作说明 [`../tools/offline-pkg/README.md`](../tools/offline-pkg/README.md)；装完后业务顺序 [`sdnc-business-config-guide.md`](./sdnc-business-config-guide.md) |
+| 版本对齐 | `01` 镜像 tag = `backend/package.json`；详见一键安装规范 §2 |
 | 日志 | 约定三进程日志目录（Tower / CSMCTL `logs/`） |
 
 ---
