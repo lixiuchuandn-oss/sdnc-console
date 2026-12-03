@@ -49,3 +49,24 @@ export const lockedIpv4Fill = (current: unknown, deviceV4: unknown): string | un
 
 /** 接口名比较：忽略所有空白与大小写（GigabitEthernet 0/7/0 == GigabitEthernet0/7/0） */
 export const normalizeIfaceNameLoose = (s: unknown): string => text(s).replace(/\s+/g, '').toLowerCase();
+
+export type Vr3AddressWrite = { action: 'keep' } | { action: 'set'; value: string };
+
+/**
+ * VR3 地址回填。设备有地址就写入。
+ * 设备地址为空时：还停在已保存的那块口上则保留表单值；换成另一块口才清空。
+ */
+export const vr3AddressWrite = (args: {
+  current: unknown;
+  deviceValue: unknown;
+  selectedIface: unknown;
+  savedIface: unknown;
+}): Vr3AddressWrite => {
+  const device = text(args.deviceValue);
+  if (device) return { action: 'set', value: device };
+  const selected = normalizeIfaceNameLoose(args.selectedIface);
+  const saved = normalizeIfaceNameLoose(args.savedIface);
+  const sameSaved = Boolean(selected) && Boolean(saved) && selected === saved;
+  if (sameSaved || !text(args.current)) return { action: 'keep' };
+  return { action: 'set', value: '' };
+};

@@ -5,6 +5,7 @@ import {
   lockedIpv4Fill,
   normalizeIfaceNameLoose,
   shouldClearIpOnMissingIface,
+  vr3AddressWrite,
   wanRowsForLockCheck,
 } from './wizardLockRules';
 
@@ -84,6 +85,42 @@ describe('wizardLockRules', () => {
       expect(lockedIpv4Fill(undefined, ' 34.1.1.3/24 ')).toBe('34.1.1.3/24');
       expect(lockedIpv4Fill('', '')).toBeUndefined();
     });
+  });
+
+  describe('VR3 空地址不覆盖已保存口', () => {
+    it('同一块已保存口、VR3 无地址时保留表单值', () => {
+      expect(
+        vr3AddressWrite({
+          current: '32.1.1.2/24',
+          deviceValue: null,
+          selectedIface: 'GigabitEthernet0/8/0',
+          savedIface: 'GigabitEthernet 0/8/0',
+        }),
+      ).toEqual({ action: 'keep' });
+    });
+
+    it('VR3 有地址时写入设备地址', () => {
+      expect(
+        vr3AddressWrite({
+          current: '32.1.1.2/24',
+          deviceValue: '32.1.1.9/24',
+          selectedIface: 'GigabitEthernet 0/8/0',
+          savedIface: 'GigabitEthernet 0/8/0',
+        }),
+      ).toEqual({ action: 'set', value: '32.1.1.9/24' });
+    });
+
+    it('换到另一块口且 VR3 无地址时清空，避免旧地址套到新口', () => {
+      expect(
+        vr3AddressWrite({
+          current: '32.1.1.2/24',
+          deviceValue: '',
+          selectedIface: 'GigabitEthernet 0/7/0',
+          savedIface: 'GigabitEthernet 0/8/0',
+        }),
+      ).toEqual({ action: 'set', value: '' });
+    });
+
     it('接口名忽略空格匹配（避免找不到口而清空）', () => {
       expect(normalizeIfaceNameLoose('GigabitEthernet 0/7/0')).toBe(normalizeIfaceNameLoose('gigabitethernet0/7/0'));
     });
