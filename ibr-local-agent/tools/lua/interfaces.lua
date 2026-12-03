@@ -251,6 +251,14 @@ function interfaces.sync_interface_v6addr(interface_name, desired, keep)
     end
 end
 
+-- 新配置要求 up 时，先 no shutdown 再写地址。konf 里已有该行也要发，
+-- 由 clish 动作把已存在的 no shutdown 重新落到 vsw/VPP。
+function interfaces.ensure_up_before_addr(interface_name, status)
+    if status == "up" and interface_name and not interfaces.is_legacy_loopback(interface_name) then
+        interfaces.set_interface_status(interface_name, "up")
+    end
+end
+
 function interfaces.add_interface_part(interface_table)
     if interface_table == nil then
         return
@@ -271,6 +279,7 @@ function interfaces.add_interface_part(interface_table)
         interfaces.add_interface_vrf(interface_table.name, interface_table.vrf)
         interfaces.set_interface_vrf_status(interface_table.name, "enable")
     end
+    interfaces.ensure_up_before_addr(interface_table.name, interface_table.status)
     -- 无论 VR2 是否带地址字段，都按意图同步，避免本地初始化残留 IPv4/IPv6
     local keep = interfaces.collect_vrrp_keep_addrs(interface_table.vrrp)
     interfaces.sync_interface_v4addr(interface_table.name, interface_table.ipv4_static, keep)
@@ -289,7 +298,7 @@ function interfaces.add_interface_part(interface_table)
     -- lo reaches this point (only Loopback0 returns early above).  Its admin status
     -- is never Agent-managed: a shutdown on lo would tear down every local socket
     -- on the box, including konfd and FRR.
-    if interface_table.status and not interfaces.is_legacy_loopback(interface_table.name) then
+    if interface_table.status and interface_table.status ~= "up" and not interfaces.is_legacy_loopback(interface_table.name) then
         interfaces.set_interface_status(interface_table.name, interface_table.status)
     end
 end
@@ -359,6 +368,7 @@ function interfaces.compare_interface_part(cur_table, new_table)
         --命令行删除vrf时会将一些配置一起删除
         interfaces.del_interface_vrf(cur_table.name)
         interfaces.add_interface_vrf(cur_table.name, new_table.vrf)
+        interfaces.ensure_up_before_addr(cur_table.name, new_table.status)
         local keep = interfaces.merge_keep_addrs(
             interfaces.collect_vrrp_keep_addrs(cur_table.vrrp),
             interfaces.collect_vrrp_keep_addrs(new_table.vrrp)
@@ -371,13 +381,16 @@ function interfaces.compare_interface_part(cur_table, new_table)
                 interfaces.add_interface_vrrp_part(cur_table.name, v)
             end
         end
-        interfaces.set_interface_status(cur_table.name, new_table.status)
+        if new_table.status ~= "up" then
+            interfaces.set_interface_status(cur_table.name, new_table.status)
+        end
     else
         -- 始终按 new（VR2 意图）同步地址，不依赖 bak 是否记录过本地残留地址。
         -- 解散 HA / 撕 VRRP 时 new.vrrp 为空，但 MASTER 上 VIP 仍在 live：
         -- 若用 no ip address 清 VIP，konfd 会连带丢掉同口 primary（VPP 仍保留）。
         -- 故 keep 须含 cur 的 VIP，交给后续 compare_interface_vrrp_part 用
         -- no vrrp vrid … virtual_ipaddress 正规拆除。
+        interfaces.ensure_up_before_addr(new_table.name, new_table.status)
         local keep = interfaces.merge_keep_addrs(
             interfaces.collect_vrrp_keep_addrs(cur_table.vrrp),
             interfaces.collect_vrrp_keep_addrs(new_table.vrrp)
@@ -387,7 +400,7 @@ function interfaces.compare_interface_part(cur_table, new_table)
         interfaces.sync_interface_nd_proxy(cur_table.name, cur_table.ipv6_nd_proxy, new_table.ipv6_nd_proxy)
         interfaces.compare_interface_vrrp_part(cur_table.name, cur_table.vrrp, new_table.vrrp)
         interfaces.compare_interface_acl_part(cur_table.name, cur_table.acl, new_table.acl)
-        if cur_table.status ~= new_table.status then
+        if new_table.status ~= "up" and cur_table.status ~= new_table.status then
             interfaces.set_interface_status(cur_table.name, new_table.status)
         end
     end
