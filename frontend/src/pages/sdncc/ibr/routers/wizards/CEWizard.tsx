@@ -30,6 +30,7 @@ import {
   tunnelRefLockTip,
 } from '../roleWizardReferencedMerge';
 import { lockedIpv4Fill, normalizeIfaceNameLoose, vr3AddressWrite } from '../wizardLockRules';
+import { formatVrConfigPushError } from '../vrPushError';
 import IbrWizardCard, { ibrWizardStepCardTitle } from '../../lib/IbrWizardCard';
 import IbrWizardPage from '../../lib/IbrWizardPage';
 import IbrWizardStepPane from '../../lib/IbrWizardStepPane';
@@ -618,6 +619,7 @@ const CEWizard: React.FC = () => {
       message.warning('请先完善表单必填项');
       return;
     }
+    let pushedCfg: Record<string, unknown> | undefined;
     try {
       const values = form.getFieldsValue(true);
       const selectedWan = String(values?.wanName || '').trim();
@@ -689,7 +691,8 @@ const CEWizard: React.FC = () => {
       const path = '/V2/ctcontrol/VR2/VRConfig';
       const method = 'POST';
       const other = `uuid=${uuid}`;
-      const data = await proxyApiRequest(path, method, other, tunnelReferenced ? finalCfg : cfg);
+      pushedCfg = tunnelReferenced ? finalCfg : cfg;
+      const data = await proxyApiRequest(path, method, other, pushedCfg);
       if (data && typeof data.code === 'number' && data.code !== 200) {
         throw new Error(data?.msg || `下发失败: ${JSON.stringify(data)}`);
       }
@@ -697,7 +700,7 @@ const CEWizard: React.FC = () => {
       message.success(tunnelReferenced ? TUNNEL_REF_OK_TOAST : data?.msg || '配置已下发');
       await refreshDeviceData(true);
     } catch (err: any) {
-      message.error(`下发失败：${err?.message || '未知错误'}`);
+      message.error(formatVrConfigPushError(err?.message, pushedCfg), 8);
     } finally {
       setLoading(false);
     }
