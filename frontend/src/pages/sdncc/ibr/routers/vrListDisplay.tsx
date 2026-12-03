@@ -1,7 +1,8 @@
 import React from 'react';
 import { Skeleton, Tag } from 'antd';
 import { ibrVrRowId, ibrVrRowRole } from '../lib/ibrVrCatalog';
-import { pickIfaceIpv6FromDevice } from './vrIpv6Utils';
+import { pickPrimaryIpv4Cidr } from './vrIpv4Utils';
+import { filterLinkLocalIpv6 } from './vrIpv6Utils';
 
 export function getVrHealthStatusKey(raw: unknown): 'running' | 'warning' | 'stopped' | 'unknown' {
   const v = String(raw || '').toLowerCase();
@@ -131,19 +132,30 @@ export function collectVrPhysicalInterfaces(row: Record<string, unknown>): Array
     );
 }
 
-function findPhysicalByName(
-  physical: Array<Record<string, unknown>>,
-  name: string,
-): Record<string, unknown> | undefined {
-  const key = physicalIfaceKey(name);
-  if (!key) return undefined;
-  return physical.find((iface) => physicalIfaceKey(String(iface.name || '')) === key);
-}
-
 function cleanEndpointAddr(raw: unknown): string {
   const s = String(raw ?? '').trim();
   if (!s || s === '-' || s.includes('未初始化')) return '';
   return s;
+}
+
+/** PaaS 遥测把一块口上的全部 L3 拼成一个 ip 字符串。按地址族拆开，IPv4 行不带 IPv6。 */
+function familiesFromTelemetry(raw: string): { ipv4: string; ipv6: string } {
+  const v4: string[] = [];
+  const v6: string[] = [];
+  for (const token of raw.split(/[\s,;]+/)) {
+    const item = token.trim();
+    if (!item) continue;
+    const v4hit = pickPrimaryIpv4Cidr(item);
+    if (v4hit) {
+      v4.push(v4hit);
+      continue;
+    }
+    if (item.includes(':')) {
+      const v6hit = filterLinkLocalIpv6(item);
+      if (v6hit) v6.push(v6hit);
+    }
+  }
+  return { ipv4: v4.join(', '), ipv6: v6.join(', ') };
 }
 
 /**
@@ -155,17 +167,11 @@ export function resolveVrWanEndpoint(row: Record<string, unknown>): { ipv4: stri
     | { wan?: { name?: string; ipv4?: string; ipv6?: string } }
     | null;
   const ov = (row.net_overview || null) as { wan?: { name?: string; ip?: string } } | null;
-  const wanName = String(identity?.wan?.name || ov?.wan?.name || '').trim();
-  const wanIpv4FromId = cleanEndpointAddr(identity?.wan?.ipv4 || ov?.wan?.ip);
-  const physical = collectVrPhysicalInterfaces(row);
-  const wanIface = wanName ? findPhysicalByName(physical, wanName) : undefined;
-  const ipv4 =
-    wanIpv4FromId ||
-    String(wanIface?.ipv4_static || wanIface?.ip_address || wanIface?.ipAddress || wanIface?.ip || '').trim();
-  const ipv6 =
-    cleanEndpointAddr(identity?.wan?.ipv6) || (wanIface ? pickIfaceIpv6FromDevice(wanIface) : '') || '';
-  if (!ipv4 && !ipv6) return null;
-  return { ipv4: ipv4 || '-', ipv6: ipv6 || '-' };
+  if (!identity?.wan && !ov?.wan) return null;
+  const tele = familiesFromTelemetry(cleanEndpointAddr(identity?.wan?.ipv4 || ov?.wan?.ip));
+  const ipv6Extra = familiesFromTelemetry(cleanEndpointAddr(identity?.wan?.ipv6)).ipv6;
+  // 遥测为 '-' 时保持空，不用 VR2/VR3 或已保存角色地址回填。
+  return { ipv4: tele.ipv4 || '-', ipv6: tele.ipv6 || ipv6Extra || '-' };
 }
 
 export function vrRowMatchesKeyword(row: Record<string, unknown>, keyword: string): boolean {

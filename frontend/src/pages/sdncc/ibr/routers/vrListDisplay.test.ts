@@ -77,4 +77,27 @@ describe('resolveVrWanEndpoint', () => {
       }),
     ).toEqual({ ipv4: '11.1.1.11/24', ipv6: '-' });
   });
+
+  it('splits a mixed telemetry string into IPv4 and IPv6 lines', () => {
+    expect(
+      resolveVrWanEndpoint({
+        paasNicIdentity: {
+          wan: { name: 'GigabitEthernet0/7/0', ipv4: '10.1.1.100/24, 2100::100/64', ipv6: '' },
+          lan: { name: 'GigabitEthernet0/8/0', ipv4: '11.1.1.1/24', ipv6: '' },
+        },
+      }),
+    ).toEqual({ ipv4: '10.1.1.100/24', ipv6: '2100::100/64' });
+  });
+
+  it('keeps a dash when PaaS telemetry has no L3 address', () => {
+    expect(
+      resolveVrWanEndpoint({
+        ...row,
+        paasNicIdentity: {
+          wan: { name: 'GigabitEthernet0/7/0', ipv4: '-', ipv6: '' },
+          lan: { name: 'GigabitEthernet0/8/0', ipv4: '-', ipv6: '' },
+        },
+      }),
+    ).toEqual({ ipv4: '-', ipv6: '-' });
+  });
 });
