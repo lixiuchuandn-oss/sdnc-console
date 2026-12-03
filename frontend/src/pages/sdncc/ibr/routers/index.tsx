@@ -30,6 +30,7 @@ import {
   ibrVrRowId,
   ibrVrRowRole,
 } from '../lib/ibrVrCatalog';
+import { attachPaasNicIdentityToVrRows } from '../lib/paasNicIdentity';
 import {
   buildVrRolesMapFromRows,
   getVrHealthStatusKey,
@@ -231,6 +232,22 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
       }
     } finally {
       if (gen === listLoadGenRef.current) setRolesLoading(false);
+    }
+
+    try {
+      const withNic = await attachPaasNicIdentityToVrRows(mergedList, { skipCache: true });
+      if (gen !== listLoadGenRef.current) return;
+      setVrs((prev) => {
+        const byId = new Map(withNic.map((row) => [ibrVrRowId(row), row]));
+        return prev.map((row) => {
+          const next = byId.get(ibrVrRowId(row));
+          if (!next?.paasNicIdentity) return row;
+          return { ...row, paasNicIdentity: next.paasNicIdentity };
+        });
+      });
+    } catch (error: unknown) {
+      if (gen !== listLoadGenRef.current) return;
+      console.warn('[VR] PaaS 网卡身份回读失败', error);
     }
   };
 

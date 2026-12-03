@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Button, Col, Descriptions, Form, Input, Radio, Row, Select, Space, Steps, Switch, message, Checkbox } from 'antd';
 import { useNavigate, useParams } from 'react-router-dom';
 import { fetchVrCachePageList } from '../../../../services/virtualRouterApi';
+import { attachPaasNicIdentityToVrRows, findPhysicalIfaceByName } from '../lib/paasNicIdentity';
 import { apiPost, apiRequest, createIPsecVPN, getApiErrorMessage, updateIPsecVPN } from '../../../../services/api';
 import { useAuth } from '../../../../contexts/AuthContext';
 import { hasPermissionForAction } from '../../../../utils/accessMapping';
@@ -204,7 +205,8 @@ const IPsecVPNWizard: React.FC = () => {
         : Array.isArray(data?.items)
         ? data.items
         : [];
-      setVrs(list);
+      const withNic = await attachPaasNicIdentityToVrRows(list, { skipCache: true });
+      setVrs(withNic);
       if (opts?.sync) message.success('IBR 列表已刷新');
     } catch (e) {
       console.error('Failed to fetch VR list from cache', e);
@@ -248,11 +250,38 @@ const IPsecVPNWizard: React.FC = () => {
     let wanIfObj: any = null;
     let lanIfObj: any = null;
 
-    // 1. 尝试从 deviceCfg.interfaces 中获取并排序
-    if (data?.interfaces && Array.isArray(data.interfaces)) {
+    const collectIfaces = (): any[] => {
+      if (Array.isArray(data?.interfaces) && data.interfaces.length > 0) return data.interfaces;
+      const all: any[] = [];
+      if (data) {
+        Object.keys(data).forEach((k) => {
+          if ((k.startsWith('interfaces_') || k.startsWith('subinterfaces_')) && Array.isArray(data[k])) {
+            all.push(...data[k]);
+          }
+        });
+      }
+      return all;
+    };
+    const ifaces = collectIfaces();
+    const identity = data?.paasNicIdentity as
+      | { wan?: { name?: string; ipv4?: string }; lan?: { name?: string; ipv4?: string } }
+      | undefined;
+    if (identity?.wan?.name || identity?.lan?.name) {
+      wanIfObj = identity.wan?.name ? findPhysicalIfaceByName(ifaces, identity.wan.name) : null;
+      lanIfObj = identity.lan?.name ? findPhysicalIfaceByName(ifaces, identity.lan.name) : null;
+      if (!wanIfObj && identity.wan?.ipv4) {
+        wanIfObj = { name: identity.wan.name, ipv4_static: identity.wan.ipv4 };
+      }
+      if (!lanIfObj && identity.lan?.ipv4) {
+        lanIfObj = { name: identity.lan.name, ipv4_static: identity.lan.ipv4 };
+      }
+    }
+
+    // 无 PaaS 身份时才按口名排序兜底（可能与初始化 WAN/LAN 不一致）
+    if (!wanIfObj && !lanIfObj && data?.interfaces && Array.isArray(data.interfaces)) {
       const sorted = getSortedPhysicalInterfaces(data.interfaces);
-      if (sorted.length > 0) wanIfObj = sorted[0]; // 第一块是 WAN
-      if (sorted.length > 1) lanIfObj = sorted[1]; // 第二块是 LAN
+      if (sorted.length > 0) wanIfObj = sorted[0];
+      if (sorted.length > 1) lanIfObj = sorted[1];
     } 
     
     // 如果 interfaces 为空，尝试从其他 keys 收集 (兜底)

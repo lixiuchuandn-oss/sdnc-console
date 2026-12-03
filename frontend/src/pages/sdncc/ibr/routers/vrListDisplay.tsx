@@ -131,13 +131,41 @@ export function collectVrPhysicalInterfaces(row: Record<string, unknown>): Array
     );
 }
 
+function findPhysicalByName(
+  physical: Array<Record<string, unknown>>,
+  name: string,
+): Record<string, unknown> | undefined {
+  const key = physicalIfaceKey(name);
+  if (!key) return undefined;
+  return physical.find((iface) => physicalIfaceKey(String(iface.name || '')) === key);
+}
+
+function cleanEndpointAddr(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s || s === '-' || s.includes('未初始化')) return '';
+  return s;
+}
+
+/**
+ * WAN 地址以设备 PaaS 身份为准（net_overview / wan_pci），不要用口名排序猜第一块 GE。
+ * 身份尚未拉到或未初始化时返回 null，列表显示「—」，避免把 LAN 画成 WAN。
+ */
 export function resolveVrWanEndpoint(row: Record<string, unknown>): { ipv4: string; ipv6: string } | null {
+  const identity = (row.paasNicIdentity || null) as
+    | { wan?: { name?: string; ipv4?: string; ipv6?: string } }
+    | null;
+  const ov = (row.net_overview || null) as { wan?: { name?: string; ip?: string } } | null;
+  const wanName = String(identity?.wan?.name || ov?.wan?.name || '').trim();
+  const wanIpv4FromId = cleanEndpointAddr(identity?.wan?.ipv4 || ov?.wan?.ip);
   const physical = collectVrPhysicalInterfaces(row);
-  if (physical.length === 0) return null;
-  const wan = physical[0]!;
-  const ipv4 = String(wan.ipv4_static || wan.ip_address || wan.ipAddress || wan.ip || '').trim() || '-';
-  const ipv6 = pickIfaceIpv6FromDevice(wan) || '-';
-  return { ipv4, ipv6 };
+  const wanIface = wanName ? findPhysicalByName(physical, wanName) : undefined;
+  const ipv4 =
+    wanIpv4FromId ||
+    String(wanIface?.ipv4_static || wanIface?.ip_address || wanIface?.ipAddress || wanIface?.ip || '').trim();
+  const ipv6 =
+    cleanEndpointAddr(identity?.wan?.ipv6) || (wanIface ? pickIfaceIpv6FromDevice(wanIface) : '') || '';
+  if (!ipv4 && !ipv6) return null;
+  return { ipv4: ipv4 || '-', ipv6: ipv6 || '-' };
 }
 
 export function vrRowMatchesKeyword(row: Record<string, unknown>, keyword: string): boolean {

@@ -1,4 +1,4 @@
-import { collectVrPhysicalInterfaces } from './vrListDisplay';
+import { collectVrPhysicalInterfaces, resolveVrWanEndpoint } from './vrListDisplay';
 
 describe('collectVrPhysicalInterfaces', () => {
   const ge70 = {
@@ -51,5 +51,30 @@ describe('collectVrPhysicalInterfaces', () => {
     expect(collectVrPhysicalInterfaces(row).map((iface) => iface.name)).toEqual([
       'GigabitEthernet 0/7/0',
     ]);
+  });
+});
+
+describe('resolveVrWanEndpoint', () => {
+  const row = {
+    interfaces: [
+      { name: 'GigabitEthernet 0/7/0', ipv4_static: '12.1.1.1/24' },
+      { name: 'GigabitEthernet 0/8/0', ipv4_static: '11.1.1.11/24' },
+    ],
+  };
+
+  it('does not treat the first GE by name as WAN', () => {
+    expect(resolveVrWanEndpoint(row)).toBeNull();
+  });
+
+  it('uses PaaS WAN identity even when that port sorts after LAN', () => {
+    expect(
+      resolveVrWanEndpoint({
+        ...row,
+        paasNicIdentity: {
+          wan: { name: 'GigabitEthernet0/8/0', ipv4: '11.1.1.11/24', ipv6: '' },
+          lan: { name: 'GigabitEthernet0/7/0', ipv4: '12.1.1.1/24', ipv6: '' },
+        },
+      }),
+    ).toEqual({ ipv4: '11.1.1.11/24', ipv6: '-' });
   });
 });
