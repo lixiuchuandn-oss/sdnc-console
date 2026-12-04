@@ -28,6 +28,37 @@ export const normalizePeWizardIpv6Cidr = (raw: unknown): string | undefined => {
   return IPV6_CIDR.test(t) ? t : undefined;
 };
 
+export type PeWizardCidrFamily = 'ipv4' | 'ipv6';
+
+/**
+ * 接口地址“地址/掩码”校验：返回错误文案，合法或（非必填时）为空返回 undefined。
+ * 仅用于必须带掩码的接口地址；Router-ID、SID 前缀不要使用。
+ */
+export function validatePeWizardInterfaceCidr(
+  raw: unknown,
+  family: PeWizardCidrFamily,
+  opts: { required?: boolean; label?: string } = {},
+): string | undefined {
+  const label = opts.label || (family === 'ipv4' ? 'IPv4 地址/掩码' : 'IPv6 地址/掩码');
+  const t = String(raw ?? '').trim();
+  if (!t) return opts.required ? `请输入${label}` : undefined;
+  const ok = family === 'ipv4' ? normalizePeWizardIpv4Cidr(t) : normalizePeWizardIpv6Cidr(t);
+  if (ok) return undefined;
+  if (!t.includes('/')) return `${label}须带掩码，例如 ${family === 'ipv4' ? '200.1.1.2/24' : '2408:3333:1002::1/64'}`;
+  return `${label}格式不正确，例如 ${family === 'ipv4' ? '200.1.1.2/24' : '2408:3333:1002::1/64'}`;
+}
+
+/** antd Form.Item rules 用：封装 validatePeWizardInterfaceCidr */
+export const peWizardCidrRule = (
+  family: PeWizardCidrFamily,
+  opts: { required?: boolean; label?: string } = {},
+) => ({
+  validator: (_: unknown, value: unknown) => {
+    const msg = validatePeWizardInterfaceCidr(value, family, opts);
+    return msg ? Promise.reject(new Error(msg)) : Promise.resolve();
+  },
+});
+
 export function normalizePeWizardIpv4RoutePriority(raw: unknown, fallback = 100): number {
   const n = typeof raw === 'number' ? raw : Number(raw);
   return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : fallback;

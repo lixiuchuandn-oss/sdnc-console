@@ -14,6 +14,7 @@ import { collectIfaceNamesForSelect, looksLikeIfaceName, pickDeviceBlobForLookup
 import { renderIfaceWizardSelectLabel } from '../vrWizardIfaceSelect';
 import { pickIfaceIpv4FromDevice, pickPrimaryIpv4Cidr } from '../vrIpv4Utils';
 import { pickIfaceIpv6FromDevice } from '../vrIpv6Utils';
+import { peWizardCidrRule } from '../peWizardWanRoutes';
 import {
   handleWizardStepsChange,
   routerIdFromIpv4,
@@ -742,10 +743,20 @@ const CEWizard: React.FC = () => {
             >
               {fingerprintLocked ? tunnelRefLockTip(tunnelRefNames) : ''}
             </div>
-            <Form.Item name="wanIpv4" label="WAN 侧 IPv4 地址/掩码" preserve>
+            <Form.Item
+              name="wanIpv4"
+              label="WAN 侧 IPv4 地址/掩码"
+              rules={[peWizardCidrRule('ipv4', { label: 'WAN 侧 IPv4 地址/掩码' })]}
+              preserve
+            >
               <Input placeholder="例如 200.1.1.2/24" disabled={fingerprintLocked} />
             </Form.Item>
-            <Form.Item name="wanIpv6" label="WAN 侧 IPv6 地址/掩码" preserve>
+            <Form.Item
+              name="wanIpv6"
+              label="WAN 侧 IPv6 地址/掩码"
+              rules={[peWizardCidrRule('ipv6', { label: 'WAN 侧 IPv6 地址/掩码' })]}
+              preserve
+            >
               <Input placeholder="例如 2408:3333:1002::1/64" />
             </Form.Item>
             <div style={{ height: 12 }} />
@@ -797,10 +808,20 @@ const CEWizard: React.FC = () => {
             >
               {fingerprintLocked ? tunnelRefLockTip(tunnelRefNames) : ''}
             </div>
-            <Form.Item name="lanIpv4" label="LAN 侧 IPv4 地址/掩码" preserve>
+            <Form.Item
+              name="lanIpv4"
+              label="LAN 侧 IPv4 地址/掩码"
+              rules={[peWizardCidrRule('ipv4', { label: 'LAN 侧 IPv4 地址/掩码' })]}
+              preserve
+            >
               <Input placeholder="例如 130.1.1.1/24" disabled={fingerprintLocked} />
             </Form.Item>
-            <Form.Item name="lanIpv6" label="LAN 侧 IPv6 地址/掩码" preserve>
+            <Form.Item
+              name="lanIpv6"
+              label="LAN 侧 IPv6 地址/掩码"
+              rules={[peWizardCidrRule('ipv6', { label: 'LAN 侧 IPv6 地址/掩码' })]}
+              preserve
+            >
               <Input placeholder="例如 2408:3333:1002::1/64" />
             </Form.Item>
           </div>

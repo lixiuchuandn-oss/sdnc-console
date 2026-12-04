@@ -43,6 +43,7 @@ import {
   assertUniqueHubInventoryIfNames,
   buildHubWanMirrorRowsFromDevice,
   buildWanStaticRoutesFromRows,
+  peWizardCidrRule,
   pickIpv4RouteForWan,
   resolveHubWanRowsForPeWizardForm,
   wanIfNamesMatch,
@@ -1833,6 +1834,7 @@ const PEWizard: React.FC = () => {
                         {...field}
                         name={[field.name, 'ipv4']}
                         label="WAN 侧 IPv4 地址/掩码"
+                        rules={[peWizardCidrRule('ipv4', { label: 'WAN 侧 IPv4 地址/掩码' })]}
                       >
                         <Input placeholder="例如 200.1.1.2/24" />
                       </Form.Item>
@@ -1840,13 +1842,7 @@ const PEWizard: React.FC = () => {
                         {...field}
                         name={[field.name, 'ipv6']}
                         label="WAN 侧 IPv6 地址/掩码"
-                        rules={[
-                          { required: true, message: '请输入 WAN 侧 IPv6 地址/掩码' },
-                          {
-                            pattern: /^[0-9a-fA-F:]+\/([0-9]|[1-9]\d|1[01]\d|12[0-8])$/,
-                            message: '格式示例：2408:3333:1002::1/64',
-                          },
-                        ]}
+                        rules={[peWizardCidrRule('ipv6', { required: true, label: 'WAN 侧 IPv6 地址/掩码' })]}
                       >
                         <Input placeholder="例如 2408:3333:1002::1/64" disabled={isWanLocked(idx)} />
                       </Form.Item>
@@ -1974,16 +1970,17 @@ const PEWizard: React.FC = () => {
           {spokeTunnelLocked ? (
             <div style={{ color: '#d46b08', fontSize: 12, margin: '-4px 0 8px 0' }}>{wanLockTip}</div>
           ) : null}
-          <Form.Item name="wanIpv4" label="WAN 侧 IPv4 地址/掩码">
+          <Form.Item
+            name="wanIpv4"
+            label="WAN 侧 IPv4 地址/掩码"
+            rules={[peWizardCidrRule('ipv4', { label: 'WAN 侧 IPv4 地址/掩码' })]}
+          >
             <Input placeholder="例如 200.1.1.2/24" />
           </Form.Item>
           <Form.Item
             name="wanIpv6"
             label="WAN 侧 IPv6 地址/掩码"
-            rules={[
-              { required: true, message: '请输入 WAN 侧 IPv6 地址/掩码' },
-              { pattern: /^[0-9a-fA-F:]+\/([0-9]|[1-9]\d|1[01]\d|12[0-8])$/, message: '格式示例：2408:3333:1002::1/64' },
-            ]}
+            rules={[peWizardCidrRule('ipv6', { required: true, label: 'WAN 侧 IPv6 地址/掩码' })]}
           >
             <Input placeholder="例如 2408:3333:1002::1/64" disabled={spokeTunnelLocked} />
           </Form.Item>
@@ -2149,7 +2146,12 @@ const PEWizard: React.FC = () => {
                         onChange={(val) => autoFillLanRow(idx, String(val || ''), { force: true })}
                       />
                     </Form.Item>
-                    <Form.Item {...field} name={[field.name, 'ipv4']} label="IPv4 地址/掩码">
+                    <Form.Item
+                      {...field}
+                      name={[field.name, 'ipv4']}
+                      label="IPv4 地址/掩码"
+                      rules={[peWizardCidrRule('ipv4', { label: 'IPv4 地址/掩码' })]}
+                    >
                       <Input placeholder="例如 130.1.1.1/24" disabled={isLanIfLocked(idx)} />
                     </Form.Item>
                     <div
@@ -2163,7 +2165,12 @@ const PEWizard: React.FC = () => {
                     >
                       {lanIfLockTip}
                     </div>
-                    <Form.Item {...field} name={[field.name, 'ipv6']} label="IPv6 地址/掩码">
+                    <Form.Item
+                      {...field}
+                      name={[field.name, 'ipv6']}
+                      label="IPv6 地址/掩码"
+                      rules={[peWizardCidrRule('ipv6', { label: 'IPv6 地址/掩码' })]}
+                    >
                       <Input placeholder="例如 2408:3333:1002::1/64" />
                     </Form.Item>
                     <>
