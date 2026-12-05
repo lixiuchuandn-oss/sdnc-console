@@ -28,6 +28,7 @@ export async function httpRequestJson(
 	headers: Record<string, string>,
 	body?: string,
 	insecureTls = true,
+	timeoutMs?: number,
 ): Promise<HttpJsonResult> {
 	const u = new URL(urlStr);
 	const isHttps = u.protocol === 'https:';
@@ -61,6 +62,11 @@ export async function httpRequestJson(
 				});
 			});
 		});
+		if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+			req.setTimeout(timeoutMs, () => {
+				req.destroy(new Error(`ETIMEDOUT after ${timeoutMs}ms`));
+			});
+		}
 		req.on('error', reject);
 		if (body != null && body !== '') req.write(body, 'utf8');
 		req.end();

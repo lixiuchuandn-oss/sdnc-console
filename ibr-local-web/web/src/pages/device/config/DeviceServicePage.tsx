@@ -40,6 +40,7 @@ type RegisterIdentityPayload = {
 	instance_key_changed?: boolean;
 	registration_invalidated?: boolean;
 	agent_poked?: boolean;
+	name_check_warning?: string;
 };
 
 export function DeviceServicePage() {
@@ -59,8 +60,9 @@ export function DeviceServicePage() {
 			return String(data.content ?? '');
 		},
 		save: async (content) => {
-			const { data } = await api.post<{ ok: boolean; error?: string }>('/sys/register', { content });
+			const { data } = await api.post<{ ok: boolean; error?: string; name_check_warning?: string }>('/sys/register', { content });
 			if (!data?.ok) throw new Error(data?.error || '保存失败');
+			if (data.name_check_warning) message.warning(data.name_check_warning);
 		},
 		onSaved: () => {
 			message.success('已保存 registervr.conf');
@@ -208,6 +210,9 @@ export function DeviceServicePage() {
 				version: id.version || undefined,
 			});
 			if (registerEditor.open) void registerEditor.reload();
+			if (data.name_check_warning) {
+				message.warning(data.name_check_warning);
+			}
 			if (data.instance_key_changed) {
 				message.warning('UUID 已变更，控制器将按新实例注册；原 UUID 上的角色/隧道不会自动迁移');
 			}

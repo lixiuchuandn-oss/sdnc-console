@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { checkVrNameWithCsmctl, parseRegisterVrIdentityText, type CsmctlNameCheckResult } from '../../lib/csmctlNameCheck.js';
 import { httpRequestJson } from '../../lib/httpsInsecure.js';
 import { kickManagementIpReport, reportManagementIpToSdnc } from '../../lib/managementIpReporter.js';
 import {
@@ -10,6 +11,8 @@ import {
 	writeSdncCsmctlAddress,
 } from '../../lib/sdncServiceConfig.js';
 import {
+	applyRegisterVrIdentityPatch,
+	assertRequiredIdentity,
 	getRegisterVrIdentityView,
 	identityInstanceKeyChanged,
 	identityPayloadChanged,
@@ -84,8 +87,23 @@ function extractAisocEventList(json: unknown): unknown[] {
 	return [];
 }
 
-export function createConfigSysRouter(): Router {
+export type ConfigSysRouterDeps = {
+	getPaths?: typeof getPaths;
+	checkVrName?: (params: {
+		paths: ReturnType<typeof getPaths>;
+		name: string;
+		uuid?: string;
+	}) => Promise<CsmctlNameCheckResult>;
+	refreshAgentRegistration?: typeof refreshAgentRegistrationAfterIdentitySave;
+	kickManagementIpReport?: typeof kickManagementIpReport;
+};
+
+export function createConfigSysRouter(customDeps?: ConfigSysRouterDeps): Router {
 	const r = Router();
+	const resolvePaths = customDeps?.getPaths ?? getPaths;
+	const checkVrName = customDeps?.checkVrName ?? checkVrNameWithCsmctl;
+	const refreshAgent = customDeps?.refreshAgentRegistration ?? refreshAgentRegistrationAfterIdentitySave;
+	const kickMgmtReport = customDeps?.kickManagementIpReport ?? kickManagementIpReport;
 
 	r.get('/sys/tower', (_req, res) => {
 		const paths = getPaths();
@@ -198,9 +216,9 @@ export function createConfigSysRouter(): Router {
 		}
 	});
 
-	r.post('/sys/register', (req, res) => {
+	r.post('/sys/register', async (req, res) => {
 		try {
-			const paths = getPaths();
+			const paths = resolvePaths();
 			const body = (req.body ?? {}) as Record<string, unknown>;
 
 			if (body.identity && typeof body.identity === 'object' && !Array.isArray(body.identity)) {
@@ -221,25 +239,60 @@ export function createConfigSysRouter(): Router {
 					name: Boolean(regenRaw.name),
 				};
 				const before = readRegisterVrIdentity(paths);
-				const { identity, content } = writeRegisterVrIdentity(paths, patch, regenerate);
-				const registration = refreshAgentRegistrationAfterIdentitySave(paths, before, identity);
-				if (identity.uuid) kickManagementIpReport('identity-save');
-				res.json({ ok: true, identity, content, path: paths.registerVrConf, ...registration });
+				const candidate = applyRegisterVrIdentityPatch(before as Record<string, unknown>, patch, regenerate);
+				assertRequiredIdentity(candidate);
+
+				const check = await checkVrName({ paths, name: candidate.name, uuid: candidate.uuid });
+				if (check.status === 'conflict') {
+					res.status(409).json({
+						ok: false,
+						error: check.message,
+						conflict_uuid: check.conflictUuid,
+						...(check.conflictHealthStatus ? { conflict_health_status: check.conflictHealthStatus } : {}),
+					});
+					return;
+				}
+
+				const { identity, content } = writeRegisterVrIdentity(paths, candidate);
+				const registration = refreshAgent(paths, before, identity);
+				if (identity.uuid) kickMgmtReport('identity-save');
+				res.json({
+					ok: true,
+					identity,
+					content,
+					path: paths.registerVrConf,
+					...registration,
+					...(check.status === 'unreachable' ? { name_check_warning: check.warning } : {}),
+				});
 				return;
 			}
 
 			if (typeof body.content === 'string') {
+				const rawContent = String(body.content);
+				const parsed = parseRegisterVrIdentityText(rawContent);
+				const check = await checkVrName({ paths, name: parsed.name, uuid: parsed.uuid });
+				if (check.status === 'conflict') {
+					res.status(409).json({
+						ok: false,
+						error: check.message,
+						conflict_uuid: check.conflictUuid,
+						...(check.conflictHealthStatus ? { conflict_health_status: check.conflictHealthStatus } : {}),
+					});
+					return;
+				}
+
 				const before = readRegisterVrIdentity(paths);
-				writeRegisterVrConfText(paths, String(body.content));
+				writeRegisterVrConfText(paths, rawContent);
 				const view = getRegisterVrIdentityView(paths);
-				const registration = refreshAgentRegistrationAfterIdentitySave(paths, before, view.identity);
-				if (view.identity.uuid) kickManagementIpReport('identity-save');
+				const registration = refreshAgent(paths, before, view.identity);
+				if (view.identity.uuid) kickMgmtReport('identity-save');
 				res.json({
 					ok: true,
 					identity: view.identity,
 					content: view.content,
 					path: view.path,
 					...registration,
+					...(check.status === 'unreachable' ? { name_check_warning: check.warning } : {}),
 				});
 				return;
 			}
