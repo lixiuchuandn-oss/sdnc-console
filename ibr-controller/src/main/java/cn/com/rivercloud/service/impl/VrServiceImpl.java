@@ -547,10 +547,141 @@ public class VrServiceImpl implements VrService {
         return jsonObject.containsKey("segment_routing_srv6");
     }
 
+    private static final int SRV6_SID_PREFIX_PLEN_MIN = 40;
+    private static final int SRV6_SID_PREFIX_PLEN_MAX = 88;
+    private static final int SRV6_SID_DEFAULT_PLEN = 64;
+    private static final int SRV6_SID_FUNCTION_BITS = 16;
+    private static final Pattern IPV6_HEX_GROUP_PATTERN = Pattern.compile("^[0-9a-fA-F]{1,4}$");
+
+    /** 解析标准 IPv6 地址（不含掩码/zone）为 8 段 16-bit 整数；非法返回 null */
+    public static int[] parseIpv6ToHextets(String raw) {
+        String s = StringUtils.trimToEmpty(raw);
+        if (s.isEmpty() || s.indexOf(' ') >= 0 || s.indexOf('\t') >= 0 || s.contains(":::")) {
+            return null;
+        }
+        int dblIdx = s.indexOf("::");
+        if (dblIdx >= 0) {
+            if (s.indexOf("::", dblIdx + 2) >= 0) {
+                return null;
+            }
+            String leftRaw = s.substring(0, dblIdx);
+            String rightRaw = s.substring(dblIdx + 2);
+            String[] left = leftRaw.isEmpty() ? new String[0] : leftRaw.split(":", -1);
+            String[] right = rightRaw.isEmpty() ? new String[0] : rightRaw.split(":", -1);
+            int total = left.length + right.length;
+            if (total >= 8) {
+                return null;
+            }
+            int[] out = new int[8];
+            int pos = 0;
+            for (String g : left) {
+                if (!IPV6_HEX_GROUP_PATTERN.matcher(g).matches()) {
+                    return null;
+                }
+                out[pos++] = Integer.parseInt(g, 16);
+            }
+            pos += (8 - total);
+            for (String g : right) {
+                if (!IPV6_HEX_GROUP_PATTERN.matcher(g).matches()) {
+                    return null;
+                }
+                out[pos++] = Integer.parseInt(g, 16);
+            }
+            return out;
+        }
+        String[] groups = s.split(":", -1);
+        if (groups.length != 8) {
+            return null;
+        }
+        int[] out = new int[8];
+        for (int i = 0; i < 8; i++) {
+            if (!IPV6_HEX_GROUP_PATTERN.matcher(groups[i]).matches()) {
+                return null;
+            }
+            out[i] = Integer.parseInt(groups[i], 16);
+        }
+        return out;
+    }
+
+    /** 提取从 MSB 第 effectivePlen 位起连续 16 bit 的 SRv6 function 字段值 */
+    public static int extractSrv6FunctionBits16(int[] hextets, int effectivePlen) {
+        int value = 0;
+        for (int i = 0; i < SRV6_SID_FUNCTION_BITS; i++) {
+            int bitPos = effectivePlen + i;
+            int wordIdx = bitPos >> 4;
+            int bitInWord = 15 - (bitPos & 15);
+            int bit = (wordIdx >= 0 && wordIdx < hextets.length)
+                    ? ((hextets[wordIdx] >> bitInWord) & 1)
+                    : 0;
+            value = (value << 1) | bit;
+        }
+        return value;
+    }
+
+    /**
+     * 校验 segment_routing_srv6.prefix（一阶段）：
+     * - 无掩码（默认 /64）或 /40–/88
+     * - 紧跟前缀后的 16 bit function 字段必须全为 0
+     */
+    public static void validateSrv6LocatorPrefix(String rawPrefix) {
+        if (StringUtils.isBlank(rawPrefix)) {
+            return;
+        }
+        String prefix = rawPrefix.trim();
+        if (prefix.contains(" ") || prefix.contains("\t")) {
+            throw new ServiceException(
+                    String.valueOf(ApiResultCode.VM19000.code()),
+                    "segment_routing_srv6中prefix请勿包含空格或附加参数（block-len等暂不支持）");
+        }
+        String host = prefix;
+        int effectivePlen = SRV6_SID_DEFAULT_PLEN;
+        if (prefix.contains("/")) {
+            String[] parts = prefix.split("/", 2);
+            if (parts.length != 2 || StringUtils.isBlank(parts[0]) || StringUtils.isBlank(parts[1])) {
+                throw new ServiceException(
+                        String.valueOf(ApiResultCode.VM19000.code()),
+                        "segment_routing_srv6中prefix掩码格式无效");
+            }
+            host = parts[0].trim();
+            int plen;
+            try {
+                plen = Integer.parseInt(parts[1].trim());
+            } catch (NumberFormatException e) {
+                throw new ServiceException(
+                        String.valueOf(ApiResultCode.VM19000.code()),
+                        "segment_routing_srv6中prefix掩码长度无效");
+            }
+            if (plen < SRV6_SID_PREFIX_PLEN_MIN || plen > SRV6_SID_PREFIX_PLEN_MAX) {
+                throw new ServiceException(
+                        String.valueOf(ApiResultCode.VM19000.code()),
+                        "segment_routing_srv6中prefix掩码长度须为 40–88（当前 /" + plen
+                                + "）；其它长度需 block-len/node-len，一阶段暂不支持");
+            }
+            effectivePlen = plen;
+        }
+        int[] hextets = parseIpv6ToHextets(host);
+        if (hextets == null) {
+            throw new ServiceException(
+                    String.valueOf(ApiResultCode.VM19000.code()),
+                    "segment_routing_srv6中prefix须为合法 IPv6 地址（无掩码）或 IPv6/40–88");
+        }
+        int funcBits = extractSrv6FunctionBits16(hextets, effectivePlen);
+        if (funcBits != 0) {
+            throw new ServiceException(
+                    String.valueOf(ApiResultCode.VM19000.code()),
+                    String.format(
+                            "segment_routing_srv6中prefix第 %d–%d 位（16 bit function 字段）必须全为 0，当前为 0x%04x",
+                            effectivePlen,
+                            effectivePlen + SRV6_SID_FUNCTION_BITS - 1,
+                            funcBits));
+        }
+    }
+
     /**
      * segment_routing_srv6.prefix 一阶段：
      * - 无掩码 IPv6（设备默认 /64）
      * - 或 IPv6/plen 且 plen ∈ [40,88]（设备可省略 block-len/node-len）
+     * - 紧跟前缀后的 16 bit function 字段必须全为 0
      * block-len / node-len / func-bits 及超范围 plen 暂不开放
      */
     private void checkOutSegmentRoutingSrv6(JSONObject jsonObject) {
@@ -561,7 +692,6 @@ public class VrServiceImpl implements VrService {
         if (segmentRoutingSrv6 == null) {
             return;
         }
-        // 一阶段拒绝高级字段，避免静默忽略或设备侧半配置
         if (segmentRoutingSrv6.containsKey("block_len")
                 || segmentRoutingSrv6.containsKey("block-len")
                 || segmentRoutingSrv6.containsKey("node_len")
@@ -575,50 +705,7 @@ public class VrServiceImpl implements VrService {
         if (!segmentRoutingSrv6.containsKey("prefix")) {
             return;
         }
-        String prefix = segmentRoutingSrv6.getString("prefix");
-        if (StringUtils.isBlank(prefix)) {
-            return;
-        }
-        prefix = prefix.trim();
-        if (prefix.contains(" ")) {
-            throw new ServiceException(
-                    String.valueOf(ApiResultCode.VM19000.code()),
-                    "segment_routing_srv6中prefix请勿包含空格或附加参数（block-len等暂不支持）");
-        }
-        // 无掩码：沿用原 IPv6 主机校验
-        if (!prefix.contains("/")) {
-            if (checkIpv4OrIpv6NoMask(prefix, 6)) {
-                throw new ServiceException(
-                        String.valueOf(ApiResultCode.VM19000.code()),
-                        "segment_routing_srv6中prefix须为合法 IPv6 地址（无掩码）或 IPv6/40–88");
-            }
-            return;
-        }
-        String[] parts = prefix.split("/", 2);
-        if (parts.length != 2 || StringUtils.isBlank(parts[0]) || StringUtils.isBlank(parts[1])) {
-            throw new ServiceException(
-                    String.valueOf(ApiResultCode.VM19000.code()),
-                    "segment_routing_srv6中prefix掩码格式无效");
-        }
-        if (checkIpv4OrIpv6NoMask(parts[0], 6)) {
-            throw new ServiceException(
-                    String.valueOf(ApiResultCode.VM19000.code()),
-                    "segment_routing_srv6中prefix主机部分须为合法 IPv6 地址");
-        }
-        int plen;
-        try {
-            plen = Integer.parseInt(parts[1]);
-        } catch (NumberFormatException e) {
-            throw new ServiceException(
-                    String.valueOf(ApiResultCode.VM19000.code()),
-                    "segment_routing_srv6中prefix掩码长度无效");
-        }
-        if (plen < 40 || plen > 88) {
-            throw new ServiceException(
-                    String.valueOf(ApiResultCode.VM19000.code()),
-                    "segment_routing_srv6中prefix掩码长度须为 40–88（当前 /" + plen
-                            + "）；其它长度需 block-len/node-len，一阶段暂不支持");
-        }
+        validateSrv6LocatorPrefix(segmentRoutingSrv6.getString("prefix"));
     }
 
     /**
