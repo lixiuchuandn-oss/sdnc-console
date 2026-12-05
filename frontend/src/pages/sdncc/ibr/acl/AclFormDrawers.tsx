@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Button, Col, Drawer, Form, Input, InputNumber, Row, Select } from 'antd';
 import type { FormInstance } from 'antd';
 import type { ACLGroup, ACLGroupBinding } from './useAclManagement';
+import { ibrVrRowId } from '../lib/ibrVrCatalog';
+import { buildIbrVrSelectOptions } from '../lib/ibrVrSelector';
 
 const { Option } = Select;
 
@@ -94,6 +96,37 @@ export const AclFormDrawers: React.FC<Props> = ({
 	bindingSubmitting,
 	onSubmitBind,
 }) => {
+	const ruleVrId = Form.useWatch('vrId', createRuleForm) as string | undefined;
+
+	const groupVrOptions = useMemo(
+		() =>
+			buildIbrVrSelectOptions(vrList, {
+				preserveUuids: scopedVr ? [scopedVr] : [],
+			}),
+		[scopedVr, vrList],
+	);
+
+	const ruleVrOptions = useMemo(
+		() =>
+			buildIbrVrSelectOptions(vrList, {
+				preserveUuids: [targetGroup?.vrId, scopedVr, ruleVrId],
+			}),
+		[ruleVrId, scopedVr, targetGroup?.vrId, vrList],
+	);
+
+	const bindVrOptions = useMemo(() => {
+		const available = (vrList || []).filter((v) => {
+			const vid = ibrVrRowId(v);
+			if (!vid) return false;
+			if (currentBindingGroup?.vrId === vid) return false;
+			if (currentBindingGroup?.bindings?.some((b: ACLGroupBinding) => b.vrId === vid)) {
+				return false;
+			}
+			return true;
+		});
+		return buildIbrVrSelectOptions(available);
+	}, [currentBindingGroup, vrList]);
+
 	return (
 		<>
 			<AclDrawerShell
@@ -110,17 +143,13 @@ export const AclFormDrawers: React.FC<Props> = ({
 						<Input placeholder="输入 ACL 组名称" />
 					</Form.Item>
 					<Form.Item name="vrId" label="所属 IBR" rules={[{ required: true }]}>
-						<Select placeholder="选择 IBR 实例" disabled={Boolean(scopedVr)}>
-							{vrList.map((v) => {
-								const id = v.uuid || v.id || v.vm_id;
-								const name = v.name || id;
-								return id ? (
-									<Option key={id} value={id}>
-										{name}
-									</Option>
-								) : null;
-							})}
-						</Select>
+						<Select
+							placeholder="选择 IBR 实例"
+							disabled={Boolean(scopedVr)}
+							showSearch
+							optionFilterProp="label"
+							options={groupVrOptions}
+						/>
 					</Form.Item>
 					<Form.Item
 						name="aclId"
@@ -190,17 +219,10 @@ export const AclFormDrawers: React.FC<Props> = ({
 								<Select
 									placeholder="选择 IBR 实例"
 									disabled={Boolean(targetGroup || scopedVr)}
-								>
-									{vrList.map((v) => {
-										const id = v.uuid || v.id || v.vm_id;
-										const name = v.name || id;
-										return id ? (
-											<Option key={id} value={id}>
-												{name}
-											</Option>
-										) : null;
-									})}
-								</Select>
+									showSearch
+									optionFilterProp="label"
+									options={ruleVrOptions}
+								/>
 							</Form.Item>
 						</Col>
 					</Row>
@@ -287,30 +309,12 @@ export const AclFormDrawers: React.FC<Props> = ({
 			>
 				<Form form={bindForm} layout="vertical">
 					<Form.Item name="vrId" label="选择 IBR" rules={[{ required: true }]}>
-						<Select placeholder="选择 IBR 实例">
-							{vrList
-								.filter((v) => {
-									const vid = v.uuid || v.id || v.vm_id;
-									if (currentBindingGroup?.vrId === vid) return false;
-									if (
-										currentBindingGroup?.bindings?.some(
-											(b: ACLGroupBinding) => b.vrId === vid,
-										)
-									) {
-										return false;
-									}
-									return true;
-								})
-								.map((v) => {
-									const id = v.uuid || v.id || v.vm_id;
-									const name = v.name || id;
-									return id ? (
-										<Option key={id} value={id}>
-											{name}
-										</Option>
-									) : null;
-								})}
-						</Select>
+						<Select
+							placeholder="选择 IBR 实例"
+							showSearch
+							optionFilterProp="label"
+							options={bindVrOptions}
+						/>
 					</Form.Item>
 				</Form>
 			</AclDrawerShell>

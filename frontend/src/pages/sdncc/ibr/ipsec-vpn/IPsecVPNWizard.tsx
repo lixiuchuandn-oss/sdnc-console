@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Col, Descriptions, Form, Input, Radio, Row, Select, Space, Steps, Switch, message, Checkbox } from 'antd';
 import { useNavigate, useParams } from 'react-router-dom';
 import { fetchVrCachePageList } from '../../../../services/virtualRouterApi';
 import { attachPaasNicIdentityToVrRows, findPhysicalIfaceByName } from '../lib/paasNicIdentity';
+import { buildIbrVrSelectOptions } from '../lib/ibrVrSelector';
 import { apiPost, apiRequest, createIPsecVPN, getApiErrorMessage, updateIPsecVPN } from '../../../../services/api';
 import { useAuth } from '../../../../contexts/AuthContext';
 import { hasPermissionForAction } from '../../../../utils/accessMapping';
@@ -40,6 +41,7 @@ const IPsecVPNWizard: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [vrLoading, setVrLoading] = useState(false);
   const [vrs, setVrs] = useState<any[]>([]);
+  const [editBoundVrIds, setEditBoundVrIds] = useState<{ localVrId?: string; peerVrId?: string }>({});
   const [peerPresetAvailable, setPeerPresetAvailable] = useState<boolean>(false);
   const [usePeerPreset, setUsePeerPreset] = useState<boolean>(false);
   const [localPreset, setLocalPreset] = useState<any>(null);
@@ -87,6 +89,24 @@ const IPsecVPNWizard: React.FC = () => {
   const remoteIkeAny = Form.useWatch('remoteIkeRemoteIpAny', form);
   const enableLocalEip = Form.useWatch('enableLocalEip', form);
   const enableRemoteEip = Form.useWatch('enableRemoteEip', form);
+  const watchedLocalVrId = Form.useWatch('localVrId', form);
+  const watchedPeerVrId = Form.useWatch('peerVrId', form);
+
+  const localVrOptions = useMemo(
+    () =>
+      buildIbrVrSelectOptions(vrs, {
+        preserveUuids: id ? [editBoundVrIds.localVrId, watchedLocalVrId] : [],
+      }),
+    [editBoundVrIds.localVrId, id, vrs, watchedLocalVrId],
+  );
+
+  const peerVrOptions = useMemo(
+    () =>
+      buildIbrVrSelectOptions(vrs, {
+        preserveUuids: id ? [editBoundVrIds.peerVrId, watchedPeerVrId] : [],
+      }),
+    [editBoundVrIds.peerVrId, id, vrs, watchedPeerVrId],
+  );
 
 
   const ipv4ToInt = (ip: string): number => {
@@ -122,7 +142,9 @@ const IPsecVPNWizard: React.FC = () => {
       const res = await apiRequest(`/api/networks/ipsec/${vpnId}`);
       if (res.error) throw new Error(res.error);
       if (!res.id) throw new Error('VPN not found');
-      
+
+      setEditBoundVrIds({ localVrId: res.localVrId, peerVrId: res.peerVrId });
+
       // Populate form
       form.setFieldsValue({
         name: res.name,
@@ -172,6 +194,7 @@ const IPsecVPNWizard: React.FC = () => {
     (async () => {
       await fetchVRs();
       if (!id) {
+        setEditBoundVrIds({});
         form.setFieldsValue({
           ikeVersion: 'v2',
           encryption: 'aes-256',
@@ -719,18 +742,10 @@ const IPsecVPNWizard: React.FC = () => {
                         placeholder="选择IBR实例"
                         loading={vrLoading}
                         showSearch
+                        optionFilterProp="label"
+                        options={localVrOptions}
                         onChange={(val: string) => prefillFromVrPreset('local', val)}
-                        filterOption={(input, option) => (option?.children as unknown as string).toLowerCase().includes(input.toLowerCase())}
-                      >
-                        {vrs.map(vr => {
-                          const vid = String(vr.uuid || vr.id || '').trim();
-                          return (
-                            <Option key={vid} value={vid}>
-                              {vr.name || vid}
-                            </Option>
-                          );
-                        })}
-                      </Select>
+                      />
                     </Form.Item>
                   </Col>
                   <Col span={12}>
@@ -798,18 +813,10 @@ const IPsecVPNWizard: React.FC = () => {
                         placeholder="选择对端 IBR（可选）"
                         loading={vrLoading}
                         showSearch
+                        optionFilterProp="label"
+                        options={peerVrOptions}
                         onChange={(val: string) => prefillFromVrPreset('remote', val)}
-                        filterOption={(input, option) => (option?.children as unknown as string).toLowerCase().includes(input.toLowerCase())}
-                      >
-                        {vrs.map(vr => {
-                          const vid = String(vr.uuid || vr.id || '').trim();
-                          return (
-                            <Option key={vid} value={vid}>
-                              {vr.name || vid}
-                            </Option>
-                          );
-                        })}
-                      </Select>
+                      />
                     </Form.Item>
                   </Col>
                   <Col span={12}>

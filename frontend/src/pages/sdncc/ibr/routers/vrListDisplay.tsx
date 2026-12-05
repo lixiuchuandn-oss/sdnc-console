@@ -1,28 +1,21 @@
 import React from 'react';
 import { Skeleton, Tag } from 'antd';
-import { ibrVrRowId, ibrVrRowRole } from '../lib/ibrVrCatalog';
+import {
+  getVrHealthStatusKey,
+  ibrVrRowId,
+  ibrVrRowRole,
+  normalizeVrRoleLabel,
+} from '../lib/ibrVrCatalog';
 import { pickPrimaryIpv4Cidr } from './vrIpv4Utils';
 import { filterLinkLocalIpv6 } from './vrIpv6Utils';
 
-export function getVrHealthStatusKey(raw: unknown): 'running' | 'warning' | 'stopped' | 'unknown' {
-  const v = String(raw || '').toLowerCase();
-  if (['healthy', 'running', 'ok', 'online', 'active'].includes(v)) return 'running';
-  if (['warning', 'degraded'].includes(v)) return 'warning';
-  if (['error', 'failed', 'unhealthy', 'offline', 'stopped'].includes(v)) return 'stopped';
-  return 'unknown';
-}
+export { getVrHealthStatusKey, normalizeVrRoleLabel };
 
 export function matchVrListRoleFilter(role: string | undefined, filter: string): boolean {
   const r = String(role || '').trim();
   if (filter === '未设置') return !r;
   if (filter === 'PE') return r === 'PE' || r === 'SPOKE_PE' || r === 'HUB_PE';
   return r === filter;
-}
-
-export function normalizeVrRoleLabel(role: string): string {
-  if (role === 'SPOKE_PE') return 'Spoke PE';
-  if (role === 'HUB_PE') return 'Hub PE';
-  return role || '未设置';
 }
 
 export function vrRoleTagColor(role: string): string | undefined {

@@ -7,6 +7,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useAuth } from '../../../../contexts/AuthContext';
 import { hasPermissionForAction } from '../../../../utils/accessMapping';
 import type { IbrSectionEmbedProps } from '../lib/embedProps';
+import { buildIbrVrSelectOptions } from '../lib/ibrVrSelector';
 import { AclFormDrawers } from './AclFormDrawers';
 import {
 	type ACLGroup,
@@ -52,6 +53,11 @@ const ACLPage: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUui
 		setActionFilter,
 		setProtocolFilter,
 	} = acl;
+
+	const vrFilterOptions = useMemo(
+		() => buildIbrVrSelectOptions(vrList, { includeStopped: true }),
+		[vrList],
+	);
 
 	const groupColumns: ColumnsType<ACLGroup> = useMemo(() => {
 		const cols: ColumnsType<ACLGroup> = [
@@ -221,17 +227,14 @@ const ACLPage: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUui
 						</Form.Item>
 						{!scopedVr && (
 							<Form.Item name="vrId" style={{ marginBottom: 0 }}>
-								<Select allowClear placeholder="所属 IBR" className="toolbar-filter-sm">
-									{vrList.map((v) => {
-										const id = v.uuid || v.id || v.vm_id;
-										const name = v.name || id;
-										return id ? (
-											<Option key={id} value={id}>
-												{name}
-											</Option>
-										) : null;
-									})}
-								</Select>
+								<Select
+									allowClear
+									showSearch
+									optionFilterProp="label"
+									placeholder="所属 IBR"
+									className="toolbar-filter-sm"
+									options={vrFilterOptions}
+								/>
 							</Form.Item>
 						)}
 						<button type="button" className="toolbar-reset-btn" onClick={resetGroupFilters}>
@@ -262,17 +265,14 @@ const ACLPage: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUui
 						</Form.Item>
 						{!scopedVr && (
 							<Form.Item name="vrId" style={{ marginBottom: 0 }}>
-								<Select allowClear placeholder="所属 IBR" className="toolbar-filter-sm">
-									{vrList.map((v) => {
-										const id = v.uuid || v.id || v.vm_id;
-										const name = v.name || id;
-										return id ? (
-											<Option key={id} value={id}>
-												{name}
-											</Option>
-										) : null;
-									})}
-								</Select>
+								<Select
+									allowClear
+									showSearch
+									optionFilterProp="label"
+									placeholder="所属 IBR"
+									className="toolbar-filter-sm"
+									options={vrFilterOptions}
+								/>
 							</Form.Item>
 						)}
 						<Form.Item name="action" style={{ marginBottom: 0 }}>

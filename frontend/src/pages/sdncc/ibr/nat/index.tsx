@@ -30,10 +30,7 @@ import { useAuth } from '../../../../contexts/AuthContext';
 import { hasPermissionForAction } from '../../../../utils/accessMapping';
 
 import type { IbrSectionEmbedProps } from '../lib/embedProps';
-
-
-
-const { Option } = Select;
+import { buildIbrVrSelectOptions } from '../lib/ibrVrSelector';
 
 const { Text } = Typography;
 
@@ -134,25 +131,16 @@ const NATPage: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUui
 
 
   const vrOptions = useMemo(
-
     () =>
+      buildIbrVrSelectOptions(vrList, {
+        preserveUuids: scopedVr ? [scopedVr] : [],
+      }),
+    [scopedVr, vrList],
+  );
 
-      (vrList || [])
-
-        .map((v: any) => {
-
-          const id = v.uuid || v.id || v.vm_id;
-
-          const name = v.name || id;
-
-          return id ? { value: String(id), label: String(name) } : null;
-
-        })
-
-        .filter(Boolean) as Array<{ value: string; label: string }>,
-
+  const vrFilterOptions = useMemo(
+    () => buildIbrVrSelectOptions(vrList, { includeStopped: true }),
     [vrList],
-
   );
 
 
@@ -586,21 +574,14 @@ const NATPage: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUui
           {!scopedVr && (
 
             <Form.Item name="vrId" style={{ marginBottom: 0 }}>
-
-              <Select allowClear placeholder="所属 IBR" className="toolbar-filter">
-
-                {vrList.map((v) => (
-
-                  <Option key={v.uuid} value={v.uuid}>
-
-                    {v.name}
-
-                  </Option>
-
-                ))}
-
-              </Select>
-
+              <Select
+                allowClear
+                showSearch
+                optionFilterProp="label"
+                placeholder="所属 IBR"
+                className="toolbar-filter"
+                options={vrFilterOptions}
+              />
             </Form.Item>
 
           )}

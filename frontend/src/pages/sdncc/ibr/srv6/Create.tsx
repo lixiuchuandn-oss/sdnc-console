@@ -71,6 +71,7 @@ import {
   sharedHaGroupOppositeCesMessage,
   srv6CeSlotLabel,
 } from './srv6CeHaGroupLib';
+import { buildIbrVrSelectOptions } from '../lib/ibrVrSelector';
 
 // 安全 JSON 解析：字符串尝试解析为对象，失败则原样返回
 const safeJsonParse = (text: string): any => {
@@ -134,6 +135,12 @@ const SRv6CreatePage: React.FC = () => {
   const deployAutoStartedRef = React.useRef(false);
   const [peHubStatus, setPeHubStatus] = useState<{ peA?: Srv6HubVrStatus; peB?: Srv6HubVrStatus }>({});
   const [previewTabKey, setPreviewTabKey] = useState<string>('peA');
+  const [editBoundEndpoints, setEditBoundEndpoints] = useState<{
+    peA?: string;
+    peB?: string;
+    ceA?: string;
+    ceB?: string;
+  }>({});
 
   const resolveSrv6DeployEndpoints = useCallback(
     () => [
@@ -198,7 +205,10 @@ const SRv6CreatePage: React.FC = () => {
   const prefillGenRef = useRef(0);
   useEffect(() => {
     const prefill = async () => {
-      if (!editId) return;
+      if (!editId) {
+        setEditBoundEndpoints({});
+        return;
+      }
       const gen = ++prefillGenRef.current;
       const reqEditId = editId;
       try {
@@ -206,6 +216,12 @@ const SRv6CreatePage: React.FC = () => {
         const item = await fetchSrv6Tunnel(reqEditId);
         if (gen !== prefillGenRef.current || reqEditId !== editId) return;
         if (item && item.id) {
+          setEditBoundEndpoints({
+            peA: item.peA,
+            peB: item.peB,
+            ceA: item.ceA,
+            ceB: item.ceB,
+          });
           form.setFieldsValue({
             tunnelName: item.name,
             peA: item.peA,
@@ -870,7 +886,7 @@ const SRv6CreatePage: React.FC = () => {
   const rolesMapRef = React.useRef<Record<string, string>>({});
 
   // 统一提取展示名称：兼容不同字段名（name/vrName/vr_name/instance_name/InstanceName/displayName/hostname/title/label）
-  const getVRLabel = (r: any): string => {
+  const getVRLabel = useCallback((r: any): string => {
     const uuid = r?.uuid;
     const candidates = [
       r?.name,
@@ -885,7 +901,7 @@ const SRv6CreatePage: React.FC = () => {
     ];
     const firstName = candidates.find((x) => typeof x === 'string' && x.trim().length > 0);
     return firstName || uuid || '';
-  };
+  }, []);
 
   const fetchVRsAndRoles = async (pageSize: number = 100, pageNum: number = 1) => {
     try {
@@ -990,6 +1006,16 @@ const SRv6CreatePage: React.FC = () => {
     [rrDomains],
   );
 
+  const resolveSrv6VrRole = useCallback(
+    (r: any): string => {
+      const uuid = String(r?.uuid || '').trim();
+      const roleFromMap = uuid ? rolesMap[uuid] : undefined;
+      const roleFromItem = String(r?.role || r?.vrRole || r?.vr_role || '').toUpperCase();
+      return String(roleFromMap || roleFromItem || '').toUpperCase();
+    },
+    [rolesMap],
+  );
+
   const peOptions = useMemo(() => {
     const allowedRoles =
       tunnelLinkType === 'spoke_spoke'
@@ -997,36 +1023,49 @@ const SRv6CreatePage: React.FC = () => {
         : tunnelLinkType === 'hub_hub'
           ? new Set(['HUB_PE'])
           : new Set(['SPOKE_PE', 'HUB_PE']);
-    const items = (vrs || []).map((r: any) => {
-      const uuid = r?.uuid;
-      const label = getVRLabel(r);
-      const roleFromMap = uuid ? rolesMap[uuid] : undefined;
-      const roleFromItem = String(r?.role || r?.vrRole || r?.vr_role || '').toUpperCase();
-      const role = roleFromMap || (roleFromItem || undefined);
-      return { uuid, label, role };
+    const preservePeUuids = editId
+      ? [editBoundEndpoints.peA, editBoundEndpoints.peB, formValues?.peA, formValues?.peB]
+      : [];
+    const preservePeSet = new Set(
+      preservePeUuids.map((v) => String(v || '').trim()).filter(Boolean),
+    );
+    const eligibleRows = (vrs || []).filter((r: any) => {
+      const uuid = String(r?.uuid || '').trim();
+      if (!uuid) return false;
+      const role = resolveSrv6VrRole(r);
+      return (role && allowedRoles.has(role)) || (Boolean(editId) && preservePeSet.has(uuid));
     });
-    const filtered = items.filter((x) => !!x.uuid && x.role && allowedRoles.has(x.role));
-    return filtered.map((x) => ({
-      value: x.uuid,
-      label: `${x.label}${x.role === 'HUB_PE' ? ' · Hub' : x.role === 'SPOKE_PE' ? ' · Spoke' : ''}`,
-    }));
-  }, [vrs, rolesMap, tunnelLinkType]);
+    return buildIbrVrSelectOptions(eligibleRows, {
+      preserveUuids: preservePeUuids,
+      getName: getVRLabel,
+      getRole: resolveSrv6VrRole,
+      baseLabelAlreadyHasRole: true,
+      formatBaseLabel: ({ name, role }) =>
+        `${name}${role === 'HUB_PE' ? ' · Hub' : role === 'SPOKE_PE' ? ' · Spoke' : ''}`,
+    });
+  }, [vrs, tunnelLinkType, editId, editBoundEndpoints.peA, editBoundEndpoints.peB, formValues?.peA, formValues?.peB, getVRLabel, resolveSrv6VrRole]);
 
   const ceOptions = useMemo(() => {
-    const items = (vrs || []).map((r: any) => {
-      const uuid = r?.uuid;
-      const label = getVRLabel(r);
-      const roleFromMap = uuid ? rolesMap[uuid] : undefined;
-      const roleFromItem = String(r?.role || r?.vrRole || r?.vr_role || '').toUpperCase();
-      const role = roleFromMap || (roleFromItem || undefined);
-      return { uuid, label, role };
+    const preserveCeUuids = editId
+      ? [editBoundEndpoints.ceA, editBoundEndpoints.ceB, formValues?.ceA, formValues?.ceB]
+      : [];
+    const preserveCeSet = new Set(
+      preserveCeUuids.map((v) => String(v || '').trim()).filter(Boolean),
+    );
+    const eligibleRows = (vrs || []).filter((r: any) => {
+      const uuid = String(r?.uuid || '').trim();
+      if (!uuid) return false;
+      const role = resolveSrv6VrRole(r);
+      return role === 'CE' || (Boolean(editId) && preserveCeSet.has(uuid));
     });
-    const filtered = items.filter((x) => !!x.uuid && x.role === 'CE');
-    return filtered.map((x) => ({
-      value: x.uuid,
-      label: decorateCeOptionLabelWithHa(x.label, haGroups, x.uuid),
-    }));
-  }, [vrs, rolesMap, haGroups]);
+    return buildIbrVrSelectOptions(eligibleRows, {
+      preserveUuids: preserveCeUuids,
+      getName: getVRLabel,
+      getRole: resolveSrv6VrRole,
+      baseLabelAlreadyHasRole: true,
+      formatBaseLabel: ({ name, uuid }) => decorateCeOptionLabelWithHa(name, haGroups, uuid),
+    });
+  }, [vrs, haGroups, editId, editBoundEndpoints.ceA, editBoundEndpoints.ceB, formValues?.ceA, formValues?.ceB, getVRLabel, resolveSrv6VrRole]);
 
   const getPeRole = (uuid?: string) =>
     String(uuid ? rolesMapRef.current[uuid] || rolesMap[uuid] || '' : '').toUpperCase();

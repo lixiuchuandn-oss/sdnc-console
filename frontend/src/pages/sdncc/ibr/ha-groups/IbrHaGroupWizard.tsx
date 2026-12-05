@@ -40,8 +40,12 @@ import {
 	buildIbrVrRolesMapFromVr2,
 	ibrVrRowId,
 	ibrVrRowName,
+	ibrVrRowRole,
+	isIbrVrStopped,
 	loadIbrVrCatalog,
+	type IbrVrRow,
 } from '../lib/ibrVrCatalog';
+import { buildIbrVrSelectOptions } from '../lib/ibrVrSelector';
 import IbrDeployWizardPanel from '../lib/IbrDeployWizardPanel';
 import IbrWizardCard, { ibrWizardStepCardTitle } from '../lib/IbrWizardCard';
 import IbrWizardPage from '../lib/IbrWizardPage';
@@ -80,13 +84,6 @@ import {
 const { Text } = Typography;
 
 const STEP_TITLES = ['基础信息', '节点业务配置', '确认并保存', '策略下发'] as const;
-
-type HaGroupVrOption = {
-	label: string;
-	value: string;
-	role: string;
-	managementIp?: string | null;
-};
 
 function memberByRole(group: IbrHaGroup | null, role: 'primary' | 'backup') {
 	return group?.members?.find((m) => m.role === role);
@@ -149,7 +146,7 @@ const IbrHaGroupWizard: React.FC = () => {
 	const [current, setCurrent] = useState(0);
 	const [loading, setLoading] = useState(false);
 	const [vrLoading, setVrLoading] = useState(false);
-	const [vrOptions, setVrOptions] = useState<HaGroupVrOption[]>([]);
+	const [catalogVrs, setCatalogVrs] = useState<IbrVrRow[]>([]);
 	const [vrMgmtMap, setVrMgmtMap] = useState<Record<string, string>>({});
 	const [vrNameMap, setVrNameMap] = useState<Record<string, string>>({});
 	const [vrRoleMap, setVrRoleMap] = useState<Record<string, string>>({});
@@ -182,27 +179,62 @@ const IbrHaGroupWizard: React.FC = () => {
 		[editId, haGroupList],
 	);
 
+	const boundPrimaryUuid = useMemo(
+		() => (isEdit ? String(memberByRole(savedGroup, 'primary')?.vrUuid || primaryUuid || '').trim() : ''),
+		[isEdit, primaryUuid, savedGroup],
+	);
+
+	const boundBackupUuid = useMemo(
+		() => (isEdit ? String(memberByRole(savedGroup, 'backup')?.vrUuid || backupUuid || '').trim() : ''),
+		[backupUuid, isEdit, savedGroup],
+	);
+
+	const eligibleActiveVrs = useMemo(
+		() =>
+			catalogVrs.filter((vr) => {
+				const uuid = ibrVrRowId(vr);
+				const role = vrRoleMap[uuid] || ibrVrRowRole(vr);
+				return Boolean(uuid) && isHaGroupEligibleIbrRole(role) && !isIbrVrStopped(vr);
+			}),
+		[catalogVrs, vrRoleMap],
+	);
+
 	const freeVrCount = useMemo(
-		() => vrOptions.filter((opt) => !occupiedMembers.has(opt.value)).length,
-		[occupiedMembers, vrOptions],
+		() => eligibleActiveVrs.filter((vr) => !occupiedMembers.has(ibrVrRowId(vr))).length,
+		[eligibleActiveVrs, occupiedMembers],
+	);
+
+	const buildHaSlotVrOptions = useCallback(
+		(excludeUuid: string | undefined, preserveUuid: string) => {
+			const ex = String(excludeUuid || '').trim();
+			const rows = catalogVrs.filter((vr) => {
+				const uuid = ibrVrRowId(vr);
+				if (!uuid || uuid === ex) return false;
+				const role = vrRoleMap[uuid] || ibrVrRowRole(vr);
+				return isHaGroupEligibleIbrRole(role) || (Boolean(preserveUuid) && uuid === preserveUuid);
+			});
+			const baseOptions = buildIbrVrSelectOptions(rows, {
+				preserveUuids: preserveUuid ? [preserveUuid] : [],
+				getName: (vr) => vrNameMap[ibrVrRowId(vr)] || ibrVrRowName(vr),
+				getRole: (vr) => vrRoleMap[ibrVrRowId(vr)] || ibrVrRowRole(vr),
+				baseLabelAlreadyHasRole: true,
+				baseLabelAlreadyHasMgmtIp: true,
+				formatBaseLabel: ({ name, role, managementIp }) =>
+					`${name} [${haGroupEligibleRoleLabel(role)}]${managementIp ? ` · ${managementIp}` : ''}`,
+			});
+			return decorateOccupiedHaVrOptions(baseOptions, occupiedMembers);
+		},
+		[catalogVrs, occupiedMembers, vrNameMap, vrRoleMap],
 	);
 
 	const primaryVrOptions = useMemo(
-		() =>
-			decorateOccupiedHaVrOptions(
-				vrOptions.filter((opt) => opt.value !== backupUuid),
-				occupiedMembers,
-			),
-		[backupUuid, occupiedMembers, vrOptions],
+		() => buildHaSlotVrOptions(backupUuid, boundPrimaryUuid),
+		[backupUuid, boundPrimaryUuid, buildHaSlotVrOptions],
 	);
 
 	const backupVrOptions = useMemo(
-		() =>
-			decorateOccupiedHaVrOptions(
-				vrOptions.filter((opt) => opt.value !== primaryUuid),
-				occupiedMembers,
-			),
-		[occupiedMembers, primaryUuid, vrOptions],
+		() => buildHaSlotVrOptions(primaryUuid, boundBackupUuid),
+		[boundBackupUuid, buildHaSlotVrOptions, primaryUuid],
 	);
 
 	const resolveHaDeployEndpoints = useCallback(() => {
@@ -290,22 +322,7 @@ const IbrHaGroupWizard: React.FC = () => {
 				if (uuid && ip) mgmtMap[uuid] = ip;
 			});
 			setVrMgmtMap(mgmtMap);
-			setVrOptions(
-				enrichedVrs.flatMap((vr): HaGroupVrOption[] => {
-					const uuid = ibrVrRowId(vr);
-					const role = roleMap[uuid] || '';
-					if (!uuid || !isHaGroupEligibleIbrRole(role)) return [];
-					const mgmt = mgmtMap[uuid];
-					return [
-						{
-							value: uuid,
-							role,
-							managementIp: mgmt ?? null,
-							label: `${catalog.nameMap[uuid] || ibrVrRowName(vr) || uuid} [${haGroupEligibleRoleLabel(role)}]${mgmt ? ` · ${mgmt}` : ''}`,
-						},
-					];
-				}),
-			);
+			setCatalogVrs(enrichedVrs);
 		} catch (e) {
 			if (gen !== catalogLoadGenRef.current) return;
 			message.error(getApiErrorMessage(e, '加载 IBR 实例目录失败'));
@@ -633,8 +650,8 @@ const IbrHaGroupWizard: React.FC = () => {
 					style={{ marginBottom: 16 }}
 					message="可选实例不足"
 					description={
-						vrOptions.length < 2
-							? '至少需要 2 台 CE 或标准模式 IBR。请确认 CSMCTL 可达且 VR2 配置中已写入 role 字段。'
+						eligibleActiveVrs.length < 2
+							? '至少需要 2 台运行中的 CE 或标准模式 IBR。请确认 CSMCTL 可达且 VR2 配置中已写入 role 字段。'
 							: '至少需要 2 台尚未编入其它高可用组的 CE 或标准模式 IBR。已占用的设备会在下拉中禁用。'
 					}
 				/>

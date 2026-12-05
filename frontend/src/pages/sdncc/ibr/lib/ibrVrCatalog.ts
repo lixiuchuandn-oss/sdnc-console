@@ -32,6 +32,51 @@ export const ibrVrRowName = (row: IbrVrRow): string => {
 export const ibrVrRowRole = (row: IbrVrRow): string =>
   String(row.role ?? '').trim();
 
+export type IbrVrHealthStatusKey = 'running' | 'warning' | 'stopped' | 'unknown';
+
+/** 归一化 IBR 运行健康状态 */
+export function getVrHealthStatusKey(raw: unknown): IbrVrHealthStatusKey {
+  const v = String(raw || '').toLowerCase();
+  if (['healthy', 'running', 'ok', 'online', 'active'].includes(v)) return 'running';
+  if (['warning', 'degraded'].includes(v)) return 'warning';
+  if (['error', 'failed', 'unhealthy', 'offline', 'stopped'].includes(v)) return 'stopped';
+  return 'unknown';
+}
+
+/** 提取单行 IBR 的健康状态（优先顶层字段，缺失时回退 `_raw_csmctl_info`） */
+export function ibrVrRowHealthStatusKey(row: IbrVrRow): IbrVrHealthStatusKey {
+  const topRaw = row.health_status ?? row.healthStatus ?? row.status;
+  if (topRaw != null && String(topRaw).trim() !== '') {
+    return getVrHealthStatusKey(topRaw);
+  }
+  const rawCsm = (row as Record<string, unknown>)._raw_csmctl_info;
+  if (rawCsm && typeof rawCsm === 'object' && !Array.isArray(rawCsm)) {
+    const rec = rawCsm as Record<string, unknown>;
+    return getVrHealthStatusKey(rec.health_status ?? rec.healthStatus ?? rec.status);
+  }
+  return 'unknown';
+}
+
+export function isIbrVrStopped(row: IbrVrRow): boolean {
+  return ibrVrRowHealthStatusKey(row) === 'stopped';
+}
+
+export function ibrVrRowManagementIp(row: IbrVrRow): string {
+  return String(row.management_ip ?? row.managementIp ?? '').trim();
+}
+
+export function formatIbrVrShortUuid(uuid: string, length = 6): string {
+  const s = String(uuid || '').trim();
+  if (!s || s.length <= length) return s;
+  return s.slice(-length);
+}
+
+export function normalizeVrRoleLabel(role: string): string {
+  if (role === 'SPOKE_PE') return 'Spoke PE';
+  if (role === 'HUB_PE') return 'Hub PE';
+  return role || '未设置';
+}
+
 /**
  * 批量回读 IBR 角色：VR2 实时优先，缺失时回退平台 vr_config / VR1 缓存（与 HA 组校验同源）。
  */
