@@ -3,6 +3,7 @@ import {
   hasSrv6EndpointConflict,
   hasSrv6NameConflict,
   normalizeSrv6TunnelPayload,
+  validateSrv6SidPrefixPhase1,
   validateSrv6VrEndpointsForCreate,
   validateSrv6TunnelTopology,
   type VrConfigRow,
@@ -10,7 +11,7 @@ import {
 
 const peConfigJson = () =>
   JSON.stringify({
-    segment_routing_srv6: { locator: 'loc-a', prefix: '2001:db8:1' },
+    segment_routing_srv6: { locator: 'loc-a', prefix: '2001:db8:1::' },
     bgp: [{ asn: 65001, vrf: 0 }],
     interfaces_eth0: [
       { name: 'eth0', ipv6_static: '2001:db8::1/64' },
@@ -123,6 +124,35 @@ describe('srv6.validation', () => {
     );
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.message).toMatch(/40|88|掩码/);
+  });
+
+  it('validateSrv6SidPrefixPhase1 & endpoints reject non-zero 16-bit function field', () => {
+    expect(validateSrv6SidPrefixPhase1('2100::100').ok).toBe(true);
+    expect(validateSrv6SidPrefixPhase1('2100:0:1::100/48').ok).toBe(true);
+    expect(validateSrv6SidPrefixPhase1('2400:0:ff00::/40').ok).toBe(true);
+
+    const badDefault = validateSrv6SidPrefixPhase1('2100:0:0:0:1::100');
+    expect(badDefault.ok).toBe(false);
+    if (!badDefault.ok) expect(badDefault.message).toContain('0x0001');
+
+    expect(validateSrv6SidPrefixPhase1('2100:0:0:1::/48').ok).toBe(false);
+    expect(validateSrv6SidPrefixPhase1('2400:0:0001::/40').ok).toBe(false);
+    expect(validateSrv6SidPrefixPhase1('2001:db8:1').ok).toBe(false);
+
+    const peNonZeroFunc = JSON.stringify({
+      segment_routing_srv6: { locator: 'loc', prefix: '2100:0:0:0:1::100' },
+      bgp: [{ asn: 1, vrf: 0 }],
+      interfaces_eth0: [
+        { ipv6_static: '2100::1/64' },
+        { vrf: 1, name: 'in' },
+      ],
+    });
+    const ep = validateSrv6VrEndpointsForCreate(
+      { name: 't', peA: 'pe-a', peB: 'pe-b', ceA: 'ce-a', ceB: 'ce-b' },
+      [{ uuid: 'pe-a', role: 'SPOKE_PE', config_json: peNonZeroFunc }],
+    );
+    expect(ep.ok).toBe(false);
+    if (!ep.ok) expect(ep.message).toContain('function');
   });
 
   it('validateSrv6VrEndpointsForCreate reports missing VR row', () => {

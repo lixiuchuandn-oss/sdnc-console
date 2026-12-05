@@ -29,9 +29,60 @@ type NormalizeResult = { ok: true; value: Srv6TunnelPayload } | { ok: false; mes
 
 const normalizeText = (value: unknown) => String(value ?? '').trim();
 
-/** 一阶段 SID 前缀：无掩码，或 plen ∈ [40,88] */
+/** 一阶段 SID 前缀：无掩码（默认 /64），或 plen ∈ [40,88]，紧跟前缀后的 16 bit function 须全为 0 */
 export const SRV6_SID_PREFIX_PLEN_MIN = 40;
 export const SRV6_SID_PREFIX_PLEN_MAX = 88;
+export const SRV6_SID_DEFAULT_PLEN = 64;
+export const SRV6_SID_FUNCTION_BITS = 16;
+
+const IPV6_HEX_GROUP_RE = /^[0-9a-fA-F]{1,4}$/;
+const IPV6_CIDR_RE = /^([^/\s]+)\/([0-9]|[1-9]\d|1[01]\d|12[0-8])$/;
+
+export const parseIpv6ToHextets = (raw: string): number[] | null => {
+  const s = String(raw ?? '').trim();
+  if (!s || /\s/.test(s) || s.includes(':::')) return null;
+
+  const dblIdx = s.indexOf('::');
+  if (dblIdx !== -1) {
+    if (s.indexOf('::', dblIdx + 2) !== -1) return null;
+    const leftRaw = s.slice(0, dblIdx);
+    const rightRaw = s.slice(dblIdx + 2);
+    const left = leftRaw ? leftRaw.split(':') : [];
+    const right = rightRaw ? rightRaw.split(':') : [];
+    const total = left.length + right.length;
+    if (total >= 8) return null;
+    if (!left.every((g) => IPV6_HEX_GROUP_RE.test(g)) || !right.every((g) => IPV6_HEX_GROUP_RE.test(g))) {
+      return null;
+    }
+    const zeros = new Array<number>(8 - total).fill(0);
+    return [
+      ...left.map((g) => Number.parseInt(g, 16)),
+      ...zeros,
+      ...right.map((g) => Number.parseInt(g, 16)),
+    ];
+  }
+
+  const groups = s.split(':');
+  if (groups.length !== 8 || !groups.every((g) => IPV6_HEX_GROUP_RE.test(g))) {
+    return null;
+  }
+  return groups.map((g) => Number.parseInt(g, 16));
+};
+
+export const extractSrv6FunctionBits16 = (
+  hextets: readonly number[],
+  effectivePlen: number,
+): number => {
+  let value = 0;
+  for (let i = 0; i < SRV6_SID_FUNCTION_BITS; i += 1) {
+    const bitPos = effectivePlen + i;
+    const wordIdx = bitPos >> 4;
+    const bitInWord = 15 - (bitPos & 15);
+    const bit = ((hextets[wordIdx] ?? 0) >> bitInWord) & 1;
+    value = (value << 1) | bit;
+  }
+  return value;
+};
 
 export const validateSrv6SidPrefixPhase1 = (
   raw: unknown,
@@ -41,28 +92,42 @@ export const validateSrv6SidPrefixPhase1 = (
   if (/\s/.test(s)) {
     return { ok: false, message: 'SRv6 SID 前缀请勿包含空格或附加参数（block-len 等暂不支持）' };
   }
-  const cidr = s.match(/^([0-9a-fA-F:]+)\/([0-9]|[1-9]\d|1[01]\d|12[0-8])$/);
-  if (cidr) {
-    const host = cidr[1];
-    const plen = Number(cidr[2]);
-    if (!host.includes(':')) {
-      return { ok: false, message: 'SRv6 SID 前缀须为合法 IPv6' };
+
+  let host = s;
+  let plen: number | undefined;
+  if (s.includes('/')) {
+    const cidr = s.match(IPV6_CIDR_RE);
+    if (!cidr) {
+      return {
+        ok: false,
+        message: `SRv6 SID 前缀格式无效（无掩码默认 /${SRV6_SID_DEFAULT_PLEN}，或 /${SRV6_SID_PREFIX_PLEN_MIN}–/${SRV6_SID_PREFIX_PLEN_MAX}）`,
+      };
     }
+    host = cidr[1];
+    plen = Number(cidr[2]);
     if (plen < SRV6_SID_PREFIX_PLEN_MIN || plen > SRV6_SID_PREFIX_PLEN_MAX) {
       return {
         ok: false,
         message: `SRv6 SID 前缀掩码须为 ${SRV6_SID_PREFIX_PLEN_MIN}–${SRV6_SID_PREFIX_PLEN_MAX}（当前 /${plen}）；其它长度需 block-len/node-len，一阶段暂不支持`,
       };
     }
-    return { ok: true };
   }
-  if (/^[0-9a-fA-F:]+$/.test(s) && s.includes(':') && !s.includes('/')) {
-    return { ok: true };
+
+  const hextets = parseIpv6ToHextets(host);
+  if (!hextets) {
+    return { ok: false, message: 'SRv6 SID 前缀须为合法 IPv6 地址' };
   }
-  return {
-    ok: false,
-    message: `SRv6 SID 前缀格式无效（无掩码或 /${SRV6_SID_PREFIX_PLEN_MIN}–/${SRV6_SID_PREFIX_PLEN_MAX}）`,
-  };
+
+  const effectivePlen = plen ?? SRV6_SID_DEFAULT_PLEN;
+  const funcBits = extractSrv6FunctionBits16(hextets, effectivePlen);
+  if (funcBits !== 0) {
+    return {
+      ok: false,
+      message: `SRv6 SID 前缀第 ${effectivePlen}–${effectivePlen + SRV6_SID_FUNCTION_BITS - 1} 位（16 bit function 字段）必须全为 0，当前为 0x${funcBits.toString(16).padStart(4, '0')}`,
+    };
+  }
+
+  return { ok: true };
 };
 
 const sameId = (a: unknown, b: unknown) => String(a ?? '') === String(b ?? '');

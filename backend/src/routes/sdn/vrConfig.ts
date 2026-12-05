@@ -393,6 +393,26 @@ vrConfigRoutes.post('/upsert', async (req, res) => {
       throw lockErr;
     }
 
+    try {
+      const parsedCfg = JSON.parse(jsonStr);
+      if (parsedCfg && typeof parsedCfg === 'object' && !Array.isArray(parsedCfg)) {
+        const { extractSrv6PrefixFromConfig, validateSrv6SidPrefixPhase1 } = await import('./srv6.validation');
+        const sidPrefix = extractSrv6PrefixFromConfig(parsedCfg as Record<string, unknown>);
+        if (sidPrefix) {
+          const prefixCheck = validateSrv6SidPrefixPhase1(sidPrefix);
+          if (!prefixCheck.ok) {
+            return res.status(400).json({
+              code: 400,
+              msg: prefixCheck.message,
+              message: prefixCheck.message,
+            });
+          }
+        }
+      }
+    } catch {
+      /* 非 JSON 时保持原有处理逻辑 */
+    }
+
     const { captureRolePreSnapshotIfEmpty, RolePreSnapshotError } = await import(
       '../../services/vrouter/rolePreSnapshot'
     );
