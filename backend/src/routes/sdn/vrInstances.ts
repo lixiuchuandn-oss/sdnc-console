@@ -13,6 +13,7 @@ import {
 import { checkPermission } from '../../permissions';
 import { extractRows } from '../../utils/apiUtils';
 import { logger } from '../../utils/logger';
+import { logOperation } from '../../utils/audit';
 import { registerVrDeviceOpsRoutes } from './vrDeviceOps';
 
 const vrInstHttpLog = logger.child('VR-Instances-HTTP');
@@ -264,13 +265,51 @@ vrInstancesRoutes.get('/:uuid/delete-preview', async (req, res) => {
 });
 
 vrInstancesRoutes.delete('/:uuid', async (req, res) => {
+  const uuid = String(req.params.uuid || '').trim();
+  const acknowledgeDrift = Boolean(req.body?.acknowledgeDrift);
+  const forceOfflineRemove = Boolean(req.body?.forceOfflineRemove);
   try {
-    const uuid = String(req.params.uuid || '').trim();
-    const acknowledgeDrift = Boolean(req.body?.acknowledgeDrift);
     const { deleteVrInstance } = await import('../../services/vrouter/vrInstanceDeleteService');
-    const data = await deleteVrInstance(uuid, { acknowledgeDrift });
+    const data = await deleteVrInstance(uuid, { acknowledgeDrift, forceOfflineRemove });
+    if (forceOfflineRemove && data.offlineReason) {
+      await logOperation(
+        req,
+        'IBR Offline Instance Removed',
+        JSON.stringify({
+          uuid,
+          offlineReason: data.offlineReason,
+          deviceIdentityCheck: data.deviceIdentityCheck ?? null,
+          vr3UpdateDate: data.vr3UpdateDate ?? null,
+          quietMinutes: data.quietMinutes ?? null,
+          thresholdMinutes: data.thresholdMinutes ?? null,
+          forceOfflineRemove: true,
+        }),
+        true,
+        'vr_instance',
+        uuid,
+      );
+    }
     return res.json({ code: 200, msg: 'ok', data });
   } catch (err: any) {
+    if (forceOfflineRemove && err?.reason === 'not_offline_removable') {
+      const v = err?.offlineVerdict;
+      await logOperation(
+        req,
+        'IBR Offline Instance Remove Rejected',
+        JSON.stringify({
+          uuid,
+          reason: err.reason,
+          deviceIdentityCheck: v?.deviceIdentityCheck ?? null,
+          vr3UpdateDate: v?.vr3UpdateDate ?? null,
+          quietMinutes: v?.quietMinutes ?? null,
+          thresholdMinutes: v?.thresholdMinutes ?? null,
+          forceOfflineRemove: true,
+        }),
+        false,
+        'vr_instance',
+        uuid,
+      );
+    }
     if (sendVrInstanceDeleteErr(res, err)) return;
     vrInstHttpLog.error('delete instance error', err instanceof Error ? err.message : String(err));
     return res.status(500).json({ code: 500, msg: err?.message || 'internal error' });

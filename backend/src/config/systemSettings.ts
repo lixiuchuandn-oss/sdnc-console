@@ -31,6 +31,8 @@ const DEFAULT_SYSTEM_SETTINGS_BASE: Record<string, string> = {
   'ui.loginButtonHoverColor': '#40a9ff',
   /** 操作审计日志默认保留天数 */
   'audit.logs.retention_days': '180',
+  /** IBR 失联实例强制摘除：无上报静默老化分钟阈值（见 docs/ibr-orphan-instance-removal.md） */
+  'ibr.offline_remove.quiet_minutes': '30',
   /** 管理员密码策略 JSON（仅平台 User，不含租户） */
   'auth.admin_password_policy': JSON.stringify({
     passwordComplexityEnabled: false,

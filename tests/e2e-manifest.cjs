@@ -61,7 +61,7 @@ const ENTRIES = [
     browser: null,
     smoke: null,
     status: 'deferred',
-    notes: '方案 docs/ibr-instance-delete-lifecycle.md §18.8 / §19。仅注册且 VR2 空可删；已有角色或 VR2 非空无快照 409 no_snapshot。须用 C0 之后向导过的实例做设备闭环。',
+    notes: '方案 docs/ibr-instance-delete-lifecycle.md §18.8 / §19。仅注册且 VR2 空可删；已有角色或 VR2 非空无快照 409 no_snapshot。须用 C0 之后向导过的实例做设备闭环。R1.2（docs/ibr-orphan-instance-removal.md）：常规删除联动清设备身份；失联实例统一摘除（实时 VR1/VR3 + 设备核验 0 等待快速通道 identity_replaced / 静默 >=30m quiet_timeout，不满足 409 not_offline_removable）；源头防重名（CSMCTL check-name/register + Paas-VRv2）；业务选择器防选错兜底（SRv6/HA/IPsec/ACL/NAT 新建屏蔽 stopped、编辑保留已绑旧项、同名补短 UUID）；Jest/selftest 已覆盖，实验室闭环待补。',
   },
 ];
 

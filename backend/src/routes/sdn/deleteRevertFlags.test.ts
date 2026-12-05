@@ -63,8 +63,26 @@ describe('delete revert flags (R1)', () => {
     const modal = readRepo('frontend', 'src', 'pages', 'sdncc', 'ibr', 'routers', 'DeleteVrInstanceModal.tsx');
     expect(modal).toMatch(/preview\.neverConfigured/);
     expect(modal).toMatch(/无法删除该 IBR 实例/);
-    expect(modal).toMatch(/okText="确定"/);
+    // 默认按钮仍是「确定」；孤儿 / 长期失联（docs/ibr-orphan-instance-removal.md）两步确认用「继续 / 确认移除」
+    expect(modal).toMatch(/:\s*'确定'\s*\}/);
+    expect(modal).toMatch(/'继续'/);
+    expect(modal).toMatch(/'确认移除'/);
     expect(modal).not.toMatch(/知道了/);
     expect(modal).not.toMatch(/注销平台/);
+  });
+
+  it('offline removal is a backend-judged exception, not a generic platform-only switch', () => {
+    const svc = readRepo('backend', 'src', 'services', 'vrouter', 'vrInstanceDeleteService.ts');
+    expect(svc).toMatch(/reason: 'not_offline_removable'/);
+    expect(svc).toMatch(/detectOfflineRemovableInstance/);
+    expect(svc).not.toMatch(/revertDevice|skipRevert|onlyPlatform/);
+
+    const route = readHere('vrInstances.ts');
+    expect(route).toMatch(/forceOfflineRemove/);
+    expect(route).not.toMatch(/revertDevice|skipRevert|onlyPlatform/);
+
+    const api = readRepo('frontend', 'src', 'services', 'vrInstanceDeleteApi.ts');
+    expect(api).toMatch(/forceOfflineRemove/);
+    expect(api).not.toMatch(/revertDevice|skipRevert|onlyPlatform/);
   });
 });

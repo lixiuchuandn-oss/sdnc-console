@@ -479,25 +479,77 @@ export const ibrLocalWebClient = {
   },
 
   /**
-   * 删除实例后回写：只清设备 `.registration_finish`。
+   * 失联摘除快速通道：只读核验设备 `registervr.conf` 中的 `uuid` 与注册态。
+   */
+  async getRegistrationIdentityStatus(
+    managementIp: string,
+    timeoutMs = 2_000,
+  ): Promise<{ ok: boolean; uuid: string; name: string; registration_status?: string }> {
+    const data = await ibrLocalWebPublicRequest<{
+      ok?: boolean;
+      uuid?: string;
+      name?: string;
+      registration_status?: string;
+      error?: string;
+    }>({
+      managementIp,
+      method: 'GET',
+      path: '/registration/identity-status',
+      timeoutMs,
+    });
+    if (!data || data.ok !== true) {
+      throw new IbrLocalWebError(data?.error?.trim() || '读取设备注册身份失败', 502);
+    }
+    return {
+      ok: true,
+      uuid: String(data.uuid ?? '').trim(),
+      name: String(data.name ?? '').trim(),
+      registration_status: data.registration_status,
+    };
+  },
+
+  /**
+   * 常规删除实例后联动清除设备本地注册身份（先写空 registervr.conf，再清 `.registration_finish` 与缓存）。
    * 必须打 `/api/public/...`：北向 `/api/north/v1` 走 SSO，生产无 Bearer 会 401 且不会回落到 public。
    */
-  async clearRegistrationFinish(managementIp: string, uuid: string): Promise<{ ok?: boolean; cleared?: boolean }> {
+  async resetRegistrationIdentity(
+    managementIp: string,
+    uuid: string,
+  ): Promise<{
+    ok?: boolean;
+    identity_cleared?: boolean;
+    finish_cleared?: boolean;
+    cleared?: boolean;
+    error?: string;
+  }> {
     const u = String(uuid || '').trim();
     if (!u) {
       throw new IbrLocalWebError('缺少 uuid', 400);
     }
-    const data = await ibrLocalWebPublicRequest<{ ok?: boolean; cleared?: boolean; error?: string }>({
+    const data = await ibrLocalWebPublicRequest<{
+      ok?: boolean;
+      identity_cleared?: boolean;
+      finish_cleared?: boolean;
+      cleared?: boolean;
+      error?: string;
+    }>({
       managementIp,
       method: 'POST',
-      path: '/registration/clear-finish',
+      path: '/registration/reset-identity',
       body: { uuid: u },
       timeoutMs: 15_000,
     });
     if (!data || data.ok !== true) {
-      throw new IbrLocalWebError(data?.error?.trim() || '设备未清掉 .registration_finish', 502);
+      throw new IbrLocalWebError(data?.error?.trim() || '设备未清除注册身份', 502);
     }
     return data;
+  },
+
+  /**
+   * 兼容旧名：实际与 `resetRegistrationIdentity` 同源。
+   */
+  async clearRegistrationFinish(managementIp: string, uuid: string): Promise<{ ok?: boolean; cleared?: boolean }> {
+    return this.resetRegistrationIdentity(managementIp, uuid);
   },
 
   async status(managementIp: string): Promise<Record<string, unknown>> {

@@ -256,9 +256,11 @@ Hub 上 `device_baseline` 口地址属于本机原有，Layer −1 应保留它�
 
 uuid 变了 = 新设备，旧行不会自动迁移；那是身份问题，见 [`ibr-identity-registration.md`](./ibr-identity-registration.md)，不在删除收口里做搬家。
 
-### 7.1 删后 agent 再注册：预期行为，用「控制器登记时间」区分
+### 7.1 删后 agent 再注册：预期行为（R1.2 起常规删除改为联动清身份）
 
-删实例后同一 uuid 再出现在列表，是 **Paas / vrctl-agent 注册机制的正常结果**（文件里还有 uuid 就会 `POST VR1/register`），不是回退没做完。不要和「恢复初始配置」绑成一个勾选，也不要在一期停 agent。
+> **R1.2 更新（2026-12-04 正式方案）**：常规删除（R1/R1.1）已决定由 `clear-finish` 升级为 `POST /api/public/registration/reset-identity`（先写空 `registervr.conf` 再清 `.registration_finish`，不再自动重报；详见 [`ibr-orphan-instance-removal.md`](./ibr-orphan-instance-removal.md) 模块 B）。在 R1.2 代码落地前或设备不可达未能清身份的兜底场景下，仍沿用下述「控制器登记时间」区分方法。
+
+删实例后同一 uuid 再出现在列表，是旧口径（仅清 `.registration_finish`、文件仍保留 uuid）下 **Paas / vrctl-agent 注册机制的正常结果**，不是回退没做完。不要和「恢复初始配置」绑成一个勾选，也不要在一期停 agent。
 
 要在列表上看出「老设备一直在」还是「刚被注销后又报上来的空行」，应看 **控制器本条 VR1 记录的出生时间**，不是设备 OS 运行时长。
 
@@ -508,6 +510,7 @@ IBR 实例列表的「状态」（运行中/已停止）来自 VR3 健康，与�
 | 2026-11-17 | **基线**：捕获只在「尚无角色」时发生，禁止补录；回退改走 `updateVRConfig` 并等到 `applied` 再注销；去掉回退勾选与 `pushVRConfig` |
 | 2026-11-18 | **R1**：SRv6 / HA / 删实例取消「仅删除平台」；删除必回退设备。无 Layer −1 改为拒绝删除。见 **§19**。不处理 R1 之前已留下的设备残留 |
 | 2026-11-24 | 建组方向补 `attachSrv6TunnelsToHaGroup`，与解散 detach 对称；SRv6 列表按现网 HA 成员展示组名 |
+| 2026-12-04 | **R1.2**：正式定稿失联实例统一摘除（实时 VR1/VR3 + 设备核验 0 等待快速通道 + 30 分钟静默老化，取消孤儿/长期失联区分）、常规删除联动清除设备身份，以及 CSMCTL/Paas 源头防重名与业务选择器兜底。见 [`ibr-orphan-instance-removal.md`](./ibr-orphan-instance-removal.md) |
 
 ---
 
@@ -606,6 +609,10 @@ HA 解散同样 **不等** `applied`（与现网 H1 一致）；R1 不新增轮�
 
 无快照且 **不能**走 R1.1 的包括：历史向导未捕获、平台或 VR2 已有 role、VR2 已有业务配置。再跑一次向导 **不会**补快照（§6.1）。这些实例仍 **删不掉**，直到将来另做强制删除。这是刻意的：没有合法回退目标，就不要把设备上的配置留成孤儿。
 
+> **R1.2 演进（2026-12-04 正式设计方案）**：  
+> 1. 常规删除（有快照 R1 / 从未配置 R1.1）在注销后联动清除设备本地身份（`POST /api/public/registration/reset-identity`：写空 `registervr.conf` 并清 `.registration_finish`，不再自动重报，覆盖 §7 原先“保留身份以便重登”的口径）。  
+> 2. 失联/出厂残留实例不再区分「孤儿」与「长期失联」，统一由后端实时查 CSMCTL VR1/VR3 并结合设备口身份核验（0 等待快速通道）或 30 分钟静默老化兜底判定后允许**只摘平台记录**，且不回写设备清身份。完整设计见 [`ibr-orphan-instance-removal.md`](./ibr-orphan-instance-removal.md)。除上述规则外，本节其余 R1 约束不变。
+
 漂移确认（设备现网 ≠ 快照）仍要用户点一次。那是覆盖前确认，**不是**「只删平台」勾选。
 
 界面只提示删除后设备可能再次出现在列表中，用登记时间区分。不讲快照 / applied / 注销平台等内部词。
@@ -664,7 +671,7 @@ HA 解散同样 **不等** `applied`（与现网 H1 一致）；R1 不新增轮�
 ### 19.6 明确不要（R1）
 
 - 给删隧道 / 解散 HA / 删实例再留「仅平台」勾选或等价 query
-- 已有角色或 VR2 非空、无快照时 unregister；空骨架 POST、拿 `srv6BaselineJson` 当 Layer −1
+- 已有角色或 VR2 非空、无快照时 unregister；空骨架 POST、拿 `srv6BaselineJson` 当 Layer −1（**R1.2 失联实例摘除例外除外**，见 [`ibr-orphan-instance-removal.md`](./ibr-orphan-instance-removal.md)，且必须由后端实时判定，前端不得自行声明「仅删平台」）
 - 为事后补救再建一条「按账本下发」独立入口（R1 用删除本身完成下发；日常建隧道下发入口保留）
 - 用「待清设备」长期挂着已删业务的档案（HA 不要改成软删状态机）
 - 把四端 SRv6 / 双端 HA 的删除改成等 `applied` 才删库
