@@ -10,11 +10,14 @@ import com.mongodb.DBObject;
 import com.mongodb.QueryBuilder;
 import org.bson.types.ObjectId;
 import org.jongo.MongoCollection;
+import org.jongo.MongoCursor;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * @author LiYutao
@@ -35,6 +38,40 @@ public class VrDao {
     }
     public VrDeviceBean findByUuid(String uuid) {
         return VR_CONTROLLER_DEVICE.findOne("{uuid:#}", uuid).as(VrDeviceBean.class);
+    }
+
+    private static final Pattern MONGO_REGEX_META = Pattern.compile("([\\\\^$.|?*+()\\[\\]{}])");
+
+    /** 转义 MongoDB PCRE 正则元字符，避免名称含 []().+ 等符号时误匹配或抛异常 */
+    public static String escapeMongoRegex(String literal) {
+        if (literal == null) {
+            return "";
+        }
+        return MONGO_REGEX_META.matcher(literal).replaceAll("\\\\$1");
+    }
+
+    /** 构造按设备名称 trim + 忽略大小写精确匹配的正则 */
+    public static String buildExactNameRegex(String name) {
+        String trimmed = name == null ? "" : name.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        return "^\\s*" + escapeMongoRegex(trimmed) + "\\s*$";
+    }
+
+    /** 按设备名称做 trim + 忽略大小写精确匹配（用于源头防重名与 check-name 预检） */
+    public List<VrDeviceBean> findByNameIgnoreCase(String name) {
+        String pattern = buildExactNameRegex(name);
+        if (pattern.isEmpty()) {
+            return Lists.newArrayList();
+        }
+        try (MongoCursor<VrDeviceBean> cursor = VR_CONTROLLER_DEVICE
+                .find("{name: {$regex: #, $options: 'i'}}", pattern)
+                .as(VrDeviceBean.class)) {
+            return Lists.newArrayList((Iterator<VrDeviceBean>) cursor);
+        } catch (IOException e) {
+            throw new IllegalStateException("关闭 VR 名称查询游标失败", e);
+        }
     }
 
     public void updateVrDevice(VrDeviceBean bean) {

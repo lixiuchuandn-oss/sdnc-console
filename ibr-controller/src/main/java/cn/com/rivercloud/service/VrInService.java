@@ -24,6 +24,15 @@ public interface VrInService {
     JSONObject register(ApiPageModeResult result,  VrDeviceBean vrDeviceBean);
 
     /**
+     * 校验设备名称是否可用（源头防重名预检）
+     * @param result
+     * @param name
+     * @param uuid
+     * @return
+     */
+    JSONObject checkName(ApiPageModeResult result, String name, String uuid);
+
+    /**
      * 注销VR虚机
      * @param result
      * @param uuid

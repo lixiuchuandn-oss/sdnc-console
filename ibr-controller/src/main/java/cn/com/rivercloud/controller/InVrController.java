@@ -39,6 +39,21 @@ public class InVrController {
     }
 
     /**
+     * 校验VR名称是否可用（防重名预检）
+     * @param request
+     * @param name
+     * @param uuid
+     * @return
+     */
+    @GetMapping("/VR1/check-name")
+    public JSONObject checkName(HttpServletRequest request,
+                                @RequestParam(value = "name") String name,
+                                @RequestParam(value = "uuid", required = false) String uuid) {
+        ApiPageModeResult result = RequestUtil.requestId(request);
+        return vrInService.checkName(result, name, uuid);
+    }
+
+    /**
      * 注销VR虚机
      * @param request
      * @param uuid

@@ -53,8 +53,79 @@ public class VrInServiceImpl implements VrInService {
     @Value("${vr.control.path:/usr/local/src/csm-controller/download/}")
     private String downloadPath;
 
+    public static VrDeviceBean findNameConflict(List<VrDeviceBean> candidates, String name, String selfUuid) {
+        String targetName = StringUtils.trimToEmpty(name);
+        if (targetName.isEmpty() || candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+        String normalizedSelfUuid = StringUtils.trimToEmpty(selfUuid);
+        for (VrDeviceBean candidate : candidates) {
+            if (candidate == null) {
+                continue;
+            }
+            String candidateName = StringUtils.trimToEmpty(candidate.getName());
+            if (!candidateName.equalsIgnoreCase(targetName)) {
+                continue;
+            }
+            String candidateUuid = StringUtils.trimToEmpty(candidate.getUuid());
+            if (!normalizedSelfUuid.isEmpty() && normalizedSelfUuid.equals(candidateUuid)) {
+                continue;
+            }
+            return candidate;
+        }
+        return null;
+    }
+
+    public static String buildNameConflictMessage(String name, VrDeviceBean conflict) {
+        String conflictUuid = conflict == null ? "" : StringUtils.trimToEmpty(conflict.getUuid());
+        return "设备名称「" + StringUtils.trimToEmpty(name) + "」已被实例（" + conflictUuid + "）占用，请先在 SDN Console 删除旧实例或更换名称";
+    }
+
+    public static JSONObject buildCheckNameResult(ApiPageModeResult result,
+                                                  List<VrDeviceBean> candidates,
+                                                  String name,
+                                                  String uuid) {
+        String trimmedName = StringUtils.trimToEmpty(name);
+        if (trimmedName.isEmpty()) {
+            throw new ServiceException(String.valueOf(ApiResultCode.VM19000.code()), "name不能为空");
+        }
+        VrDeviceBean conflict = findNameConflict(candidates, trimmedName, uuid);
+        JSONObject data = new JSONObject();
+        if (conflict == null) {
+            data.put("available", true);
+            return result.data(data).msg("名称可用").build();
+        }
+        data.put("available", false);
+        data.put("conflictUuid", conflict.getUuid());
+        data.put("conflictName", conflict.getName());
+        data.put("conflictHealthStatus", conflict.getHealthStatus());
+        return result.data(data).msg(buildNameConflictMessage(trimmedName, conflict)).build();
+    }
+
     @Override
     public JSONObject register(ApiPageModeResult result, VrDeviceBean vrDeviceBean) {
+        String trimmedUuid = StringUtils.trimToEmpty(vrDeviceBean.getUuid());
+        if (trimmedUuid.isEmpty()) {
+            throw new ServiceException(String.valueOf(ApiResultCode.VM19000.code()), "uuid不能为空");
+        }
+        vrDeviceBean.setUuid(trimmedUuid);
+
+        String trimmedName = StringUtils.trimToEmpty(vrDeviceBean.getName());
+        if (trimmedName.isEmpty()) {
+            throw new ServiceException(String.valueOf(ApiResultCode.VM19000.code()), "name不能为空");
+        }
+        vrDeviceBean.setName(trimmedName);
+
+        VrDeviceBean conflict = findNameConflict(
+                vrDao.findByNameIgnoreCase(trimmedName),
+                trimmedName,
+                vrDeviceBean.getUuid());
+        if (conflict != null) {
+            throw new ServiceException(
+                    String.valueOf(ApiResultCode.CONFLICT.code()),
+                    buildNameConflictMessage(trimmedName, conflict));
+        }
+
         VrDeviceBean dbVrDeviceBean = vrDao.findByUuid(vrDeviceBean.getUuid());
         String msg;
         if (PubMethod.isEmpty(dbVrDeviceBean)) {
@@ -66,6 +137,15 @@ public class VrInServiceImpl implements VrInService {
             msg = "设备已注册, 仅更新该设备";
         }
         return result.data(new JSONObject().put("uuid", vrDeviceBean.getUuid())).msg(msg).build();
+    }
+
+    @Override
+    public JSONObject checkName(ApiPageModeResult result, String name, String uuid) {
+        String trimmedName = StringUtils.trimToEmpty(name);
+        List<VrDeviceBean> candidates = trimmedName.isEmpty()
+                ? Collections.emptyList()
+                : vrDao.findByNameIgnoreCase(trimmedName);
+        return buildCheckNameResult(result, candidates, trimmedName, uuid);
     }
 
     @Override
