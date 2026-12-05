@@ -1732,6 +1732,17 @@ const PEWizard: React.FC = () => {
           >
             <Input placeholder="例如 2400:1234::1 或 2400:1234::/48" disabled={Boolean(tunnelRefNames)} />
           </Form.Item>
+          {(() => {
+            if (!tunnelRefNames || !String(watchSidPrefix || '').trim()) return null;
+            const sidCheck = validateSrv6SidPrefixPhase1(watchSidPrefix);
+            if (sidCheck.ok) return null;
+            const refText = tunnelRefNames.length ? `「${tunnelRefNames.join('、')}」` : '';
+            return (
+              <div style={{ color: '#cf1322', fontSize: 12, marginTop: -12, marginBottom: 12 }}>
+                {sidCheck.message}（当前已被隧道{refText}引用锁定，如需修正请先删除关联隧道）
+              </div>
+            );
+          })()}
           {isHubPe ? (
             <>
               <div style={{ color: '#1677ff', margin: '4px 0 12px 0', borderBottom: '1px solid #e8e8e8', paddingBottom: 6 }}>
