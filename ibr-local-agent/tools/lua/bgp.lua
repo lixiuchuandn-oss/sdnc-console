@@ -78,7 +78,7 @@ local meta = {
                     end
                     if as1 == as2 then
                         found = true
-                        self.update(p2, p, new_table.segment_routing_srv6, cur_table.bgp)
+                        self.update(p2, p, new_table.segment_routing_srv6, cur_table.bgp, cur_table.segment_routing_srv6)
                     end
                 end
                 if not found then
@@ -232,7 +232,28 @@ function bgp.del_address_family_part(as, af)
 end
 
 
-function bgp.update(cur_bgp, new_bgp, segment_routing_srv6, cur_table)
+local function trim_str(v)
+    if type(v) ~= "string" then
+        return ""
+    end
+    return (v:match("^%s*(.-)%s*$")) or ""
+end
+
+local function srv6_locator_or_prefix_changed(cur_sr, new_sr, cur_bgp_sr, new_bgp_sr)
+    local cur_loc = trim_str(cur_bgp_sr and cur_bgp_sr.locator)
+    if cur_loc == "" then
+        cur_loc = trim_str(cur_sr and cur_sr.locator)
+    end
+    local new_loc = trim_str(new_bgp_sr and new_bgp_sr.locator)
+    if new_loc == "" then
+        new_loc = trim_str(new_sr and new_sr.locator)
+    end
+    local cur_prefix = trim_str(cur_sr and cur_sr.prefix)
+    local new_prefix = trim_str(new_sr and new_sr.prefix)
+    return cur_loc ~= new_loc or cur_prefix ~= new_prefix
+end
+
+function bgp.update(cur_bgp, new_bgp, segment_routing_srv6, cur_table, cur_segment_routing_srv6)
     if cur_bgp == nil and new_bgp == nil then
         return
     end
@@ -305,54 +326,41 @@ function bgp.update(cur_bgp, new_bgp, segment_routing_srv6, cur_table)
     -- address_family
     bgp.update_address_family(bgp_as, cur_bgp.address_family, new_bgp.address_family)
     -- segment_routing_srv6
-    if cur_bgp.segment_routing_srv6 and new_bgp.segment_routing_srv6 and cur_bgp.segment_routing_srv6.locator ~= new_bgp.segment_routing_srv6.locator then
-        for _, p in pairs(cur_table) do
-            local as = ""
-            if p.asn ~= nil then
-                as = string.format("%i", p.asn) 
+    if cur_bgp.segment_routing_srv6 and new_bgp.segment_routing_srv6 then
+        if srv6_locator_or_prefix_changed(cur_segment_routing_srv6, segment_routing_srv6, cur_bgp.segment_routing_srv6, new_bgp.segment_routing_srv6) then
+            bgp.del_bgp_segment_routing(bgp_as)
+            bgp.segment_routing.del_segment_routing("srv6")
+            if segment_routing_srv6 then
+                bgp.segment_routing.add_segment_routing("srv6")
+                bgp.segment_routing.add_segment_routing_locator("srv6", segment_routing_srv6.locator)
+                bgp.segment_routing.add_segment_routing_locator_prefix("srv6", segment_routing_srv6.locator, segment_routing_srv6.prefix)
             end
-            if p.vrf ~= nil then
-                as = string.format("%i vrf %i", as, p.vrf)
-            end
-            for _, af in pairs(p.address_family) do
-                bgp.set_bgp_address_family_auto_assign_sid_status(as, af.address_family, af.modifiler, "disable")
-            end
+            bgp.add_bgp_segment_routing(bgp_as)
+            bgp.add_bgp_segment_routing_locator(bgp_as, new_bgp.segment_routing_srv6.locator)
         end
-        bgp.del_bgp_segment_routing(bgp_as)
-        bgp.segment_routing.del_segment_routing("srv6")
-        bgp.segment_routing.add_segment_routing_locator("srv6", segment_routing_srv6.locator)
-        bgp.segment_routing.add_segment_routing_locator_prefix("srv6", segment_routing_srv6.locator, segment_routing_srv6.prefix)
-        bgp.add_bgp_segment_routing(bgp_as)
-        bgp.add_bgp_segment_routing_locator(bgp_as, new_bgp.segment_routing_srv6.locator)
     elseif not cur_bgp.segment_routing_srv6 and new_bgp.segment_routing_srv6 then
         bgp.segment_routing.del_segment_routing("srv6")
-        bgp.segment_routing.add_segment_routing_locator("srv6", segment_routing_srv6.locator)
-        bgp.segment_routing.add_segment_routing_locator_prefix("srv6", segment_routing_srv6.locator, segment_routing_srv6.prefix)
+        if segment_routing_srv6 then
+            bgp.segment_routing.add_segment_routing("srv6")
+            bgp.segment_routing.add_segment_routing_locator("srv6", segment_routing_srv6.locator)
+            bgp.segment_routing.add_segment_routing_locator_prefix("srv6", segment_routing_srv6.locator, segment_routing_srv6.prefix)
+        end
         bgp.add_bgp_segment_routing(bgp_as)
         bgp.add_bgp_segment_routing_locator(bgp_as, new_bgp.segment_routing_srv6.locator)
     elseif cur_bgp.segment_routing_srv6 and not new_bgp.segment_routing_srv6 then
-        for _, p in pairs(cur_table) do
-            local as = ""
-            if p.asn ~= nil then
-                as = string.format("%i", p.asn) 
-            end
-            if p.vrf ~= nil then
-                as = string.format("%i vrf %i", as, p.vrf)
-            end
-            for _, af in pairs(p.address_family) do
-                bgp.set_bgp_address_family_auto_assign_sid_status(as, af.address_family, af.modifiler, "disable")
-            end
-        end
         bgp.del_bgp_segment_routing(bgp_as)
-    end
-    --更新 外层segment_routing_srv6
-    if not segment_routing_srv6 then
-        bgp.segment_routing.del_segment_routing("srv6")
-    end
-    if segment_routing_srv6 then
-        bgp.segment_routing.add_segment_routing("srv6")
-        bgp.segment_routing.add_segment_routing_locator("srv6", segment_routing_srv6.locator)
-        bgp.segment_routing.add_segment_routing_locator_prefix("srv6", segment_routing_srv6.locator, segment_routing_srv6.prefix)
+        if not segment_routing_srv6 then
+            bgp.segment_routing.del_segment_routing("srv6")
+        end
+    elseif not new_bgp.vrf then
+        if not segment_routing_srv6 and cur_segment_routing_srv6 then
+            bgp.segment_routing.del_segment_routing("srv6")
+        elseif segment_routing_srv6 and srv6_locator_or_prefix_changed(cur_segment_routing_srv6, segment_routing_srv6, nil, nil) then
+            bgp.segment_routing.del_segment_routing("srv6")
+            bgp.segment_routing.add_segment_routing("srv6")
+            bgp.segment_routing.add_segment_routing_locator("srv6", segment_routing_srv6.locator)
+            bgp.segment_routing.add_segment_routing_locator_prefix("srv6", segment_routing_srv6.locator, segment_routing_srv6.prefix)
+        end
     end
 end
 
