@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Descriptions, Divider, Form, Input, InputNumber, Steps, message, Select, Tabs, Spin, Modal, Checkbox } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import {
+  hasSrv6LocatorOrPrefixChanged,
   srv6SidPrefixPhase1Extra,
   validateSrv6SidPrefixPhase1,
 } from '../../srv6/srv6SidPrefix';
@@ -524,6 +525,7 @@ const PEWizard: React.FC = () => {
   const watchLanConfigs = Form.useWatch('lanConfigs', form);
   const watchBgpAsn = Form.useWatch('bgpAsn', form);
   const watchHubWanInventory = Form.useWatch('hubWanInventory', form);
+  const watchLocatorName = Form.useWatch('locatorName', form);
   const watchSidPrefix = Form.useWatch('sidPrefix', form);
   const watchWanNdProxy = Form.useWatch('wanNdProxy', form);
   const ndProxySidHost = ndProxySidHostFromPrefix(watchSidPrefix);
@@ -1733,13 +1735,32 @@ const PEWizard: React.FC = () => {
             <Input placeholder="例如 2400:1234::1 或 2400:1234::/48" disabled={Boolean(tunnelRefNames)} />
           </Form.Item>
           {(() => {
-            if (!tunnelRefNames || !String(watchSidPrefix || '').trim()) return null;
+            if (tunnelRefNames) {
+              if (!String(watchSidPrefix || '').trim()) return null;
+              const sidCheck = validateSrv6SidPrefixPhase1(watchSidPrefix);
+              if (sidCheck.ok) return null;
+              const refText = tunnelRefNames.length ? `「${tunnelRefNames.join('、')}」` : '';
+              return (
+                <div style={{ color: '#cf1322', fontSize: 12, marginTop: -12, marginBottom: 12 }}>
+                  {sidCheck.message}（当前已被隧道{refText}引用锁定，如需修正请先删除关联隧道）
+                </div>
+              );
+            }
+            const existingSr =
+              (csmctlCfg as any)?.segment_routing_srv6 || (existingCfg as any)?.segment_routing_srv6;
             const sidCheck = validateSrv6SidPrefixPhase1(watchSidPrefix);
-            if (sidCheck.ok) return null;
-            const refText = tunnelRefNames.length ? `「${tunnelRefNames.join('、')}」` : '';
+            if (!sidCheck.ok) return null;
+            if (
+              !hasSrv6LocatorOrPrefixChanged(existingSr, {
+                locator: watchLocatorName,
+                prefix: watchSidPrefix,
+              })
+            ) {
+              return null;
+            }
             return (
-              <div style={{ color: '#cf1322', fontSize: 12, marginTop: -12, marginBottom: 12 }}>
-                {sidCheck.message}（当前已被隧道{refText}引用锁定，如需修正请先删除关联隧道）
+              <div style={{ color: '#d46b08', fontSize: 12, marginTop: -12, marginBottom: 12 }}>
+                检测到变更已有 Locator 名称或 SID 前缀：下发时将先解除再重建公网 BGP 的 SRv6 Locator 引用（无需关闭 VRF 自动分配），设备将基于新前缀重新分配动态 SID。
               </div>
             );
           })()}

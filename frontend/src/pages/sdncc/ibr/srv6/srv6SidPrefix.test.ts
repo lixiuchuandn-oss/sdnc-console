@@ -2,6 +2,7 @@ import {
   deriveSrv6DynamicSidFromPrefix,
   extractSrv6FunctionBits16,
   formatIpv6FromHextets,
+  hasSrv6LocatorOrPrefixChanged,
   parseIpv6ToHextets,
   SRV6_SID_PREFIX_PLEN_MAX,
   SRV6_SID_PREFIX_PLEN_MIN,
@@ -139,5 +140,36 @@ describe('formatIpv6FromHextets & deriveSrv6DynamicSidFromPrefix', () => {
     expect(deriveSrv6DynamicSidFromPrefix('2100:0:0:0:1::100')).toBe('');
     expect(deriveSrv6DynamicSidFromPrefix('2100::100', -1)).toBe('');
     expect(deriveSrv6DynamicSidFromPrefix('2100::100', 0x10000)).toBe('');
+  });
+});
+
+describe('hasSrv6LocatorOrPrefixChanged', () => {
+  it('returns false when no prior locator or prefix exists', () => {
+    expect(hasSrv6LocatorOrPrefixChanged(null, { locator: 'pe1', prefix: '2100::100' })).toBe(false);
+    expect(hasSrv6LocatorOrPrefixChanged({}, { locator: 'pe1', prefix: '2100::100' })).toBe(false);
+  });
+
+  it('returns false when both locator and prefix remain unchanged', () => {
+    expect(
+      hasSrv6LocatorOrPrefixChanged(
+        { locator: 'pe1', prefix: '2100::100' },
+        { locator: ' pe1 ', prefix: '2100::100' },
+      ),
+    ).toBe(false);
+  });
+
+  it('returns true when either locator name or SID prefix changes', () => {
+    expect(
+      hasSrv6LocatorOrPrefixChanged(
+        { locator: 'pe1', prefix: '2100:0:0:0:1::100' },
+        { locator: 'pe1', prefix: '2100::100' },
+      ),
+    ).toBe(true);
+    expect(
+      hasSrv6LocatorOrPrefixChanged(
+        { locator: 'pe1', prefix: '2100::100' },
+        { locator: 'pe1-v2', prefix: '2100::100' },
+      ),
+    ).toBe(true);
   });
 });

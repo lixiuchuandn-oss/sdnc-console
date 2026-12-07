@@ -183,6 +183,19 @@ export function deriveSrv6DynamicSidFromPrefix(sidPrefix: unknown, functionIndex
   return formatIpv6FromHextets(next);
 }
 
+const normTrim = (v: unknown): string => String(v ?? '').trim();
+
+/** 判断是否正在修改设备已有的 SRv6 Locator 名称或 SID 前缀（首次新增无存量时返回 false） */
+export function hasSrv6LocatorOrPrefixChanged(
+  prev: { locator?: unknown; prefix?: unknown } | null | undefined,
+  next: { locator?: unknown; prefix?: unknown },
+): boolean {
+  const prevLoc = normTrim(prev?.locator);
+  const prevPrefix = normTrim(prev?.prefix);
+  if (!prevLoc && !prevPrefix) return false;
+  return prevLoc !== normTrim(next.locator) || prevPrefix !== normTrim(next.prefix);
+}
+
 export function srv6SidPrefixPhase1Extra(): string {
   return `一阶段：无掩码（默认 /${SRV6_SID_DEFAULT_PLEN}）或 /${SRV6_SID_PREFIX_PLEN_MIN}–/${SRV6_SID_PREFIX_PLEN_MAX}，紧跟前缀后的 ${SRV6_SID_FUNCTION_BITS} bit function 字段须全为 0；自定义 block-len/node-len/func-bits 暂不开放`;
 }
