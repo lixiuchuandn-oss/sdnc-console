@@ -624,6 +624,10 @@ html, body, #root {
   border-color: #1677ff;
   color: #1677ff;
 }
+.srv6-topo-port--lan.is-focus {
+  border-color: #52c41a;
+  color: #389e0d;
+}
 .srv6-topo-ce {
   display: inline-flex;
   flex-direction: column;

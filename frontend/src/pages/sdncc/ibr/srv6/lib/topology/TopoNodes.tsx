@@ -49,6 +49,8 @@ export type PeNodeData = {
   wanPorts?: Array<{ ifName: string; fullName: string; count?: number; focus: boolean }>;
   /** PE 私网接入口 */
   lanPorts?: Array<{ ifName: string; fullName: string; focus: boolean }>;
+  /** 点对点左侧 PE（CE 在左、隧道在右）优先展示 LAN 再 WAN，使接口与连线方向一致 */
+  lanFirst?: boolean;
   vbras?: Srv6VbrasState;
   vrrpRole?: Srv6VrrpRole;
   hubInbound?: Srv6DirectionTraffic;
@@ -124,56 +126,70 @@ const ROLE_LABEL: Record<TopoNode['role'], string> = {
   ce: 'CE',
 };
 
-export const PeTopoNode = memo(({ data, selected }: NodeProps<PeNodeData>) => (
-  <div
-    className={`srv6-arch-node srv6-arch-node--${data.role === 'hub' ? 'hub' : 'spoke'}${
-      data.focus ? ' is-focus' : ''
-    }${data.dim ? ' is-dim' : ''}${selected ? ' is-selected' : ''}${
-      data.status === 'issue' ? ' is-issue' : ''
-    }${isStopped(data.runtime) ? ' is-stopped' : ''}${data.runtime === 'warning' ? ' is-runtime-warn' : ''}`}
-  >
-    <NodeAnchors />
-    <div className="srv6-arch-node-role">
-      {ROLE_LABEL[data.role]}
-      {data.focus && data.role !== 'hub' ? <span className="srv6-arch-node-badge">当前</span> : null}
-      <LiveBadges vbras={data.vbras} vrrpRole={data.vrrpRole} />
-      <RuntimeBadge runtime={data.runtime} />
-      <StatusDot status={data.status} />
-    </div>
-    <div className="srv6-arch-node-name" title={data.uuid}>
-      {data.name}
-    </div>
-    <div className="srv6-arch-node-meta">
-      {data.tunnelCount} 条隧道
-      {data.hubInbound ? ` · 入向合计 ${directionText(data.hubInbound)}` : ''}
-    </div>
-    {(data.wanPorts && data.wanPorts.length) || (data.lanPorts && data.lanPorts.length) ? (
-      <div className="srv6-topo-ports">
-        {(data.wanPorts || []).map((p) => (
-          <span
-            key={`wan:${p.ifName}`}
-            className={`srv6-topo-port srv6-topo-port--wan${p.focus ? ' is-focus' : ''}`}
-            title={`公网口 ${p.fullName}${data.role === 'hub' && p.count ? ` · ${p.count} 条隧道` : ''}`}
-          >
-            <span className="srv6-topo-port-tag">WAN</span>
-            {p.ifName}
-            {data.role === 'hub' && p.count ? <b>{p.count}</b> : null}
-          </span>
-        ))}
-        {(data.lanPorts || []).map((p) => (
-          <span
-            key={`lan:${p.ifName}`}
-            className={`srv6-topo-port srv6-topo-port--lan${p.focus ? ' is-focus' : ''}`}
-            title={`内网口 ${p.fullName}`}
-          >
-            <span className="srv6-topo-port-tag">LAN</span>
-            {p.ifName}
-          </span>
-        ))}
+export const PeTopoNode = memo(({ data, selected }: NodeProps<PeNodeData>) => {
+  const wanChips = (data.wanPorts || []).map((p) => (
+    <span
+      key={`wan:${p.ifName}`}
+      className={`srv6-topo-port srv6-topo-port--wan${p.focus ? ' is-focus' : ''}`}
+      title={`公网口 ${p.fullName}${data.role === 'hub' && p.count ? ` · ${p.count} 条隧道` : ''}`}
+    >
+      <span className="srv6-topo-port-tag">WAN</span>
+      {p.ifName}
+      {data.role === 'hub' && p.count ? <b>{p.count}</b> : null}
+    </span>
+  ));
+  const lanChips = (data.lanPorts || []).map((p) => (
+    <span
+      key={`lan:${p.ifName}`}
+      className={`srv6-topo-port srv6-topo-port--lan${p.focus ? ' is-focus' : ''}`}
+      title={`内网口 ${p.fullName}`}
+    >
+      <span className="srv6-topo-port-tag">LAN</span>
+      {p.ifName}
+    </span>
+  ));
+
+  return (
+    <div
+      className={`srv6-arch-node srv6-arch-node--${data.role === 'hub' ? 'hub' : 'spoke'}${
+        data.focus ? ' is-focus' : ''
+      }${data.dim ? ' is-dim' : ''}${selected ? ' is-selected' : ''}${
+        data.status === 'issue' ? ' is-issue' : ''
+      }${isStopped(data.runtime) ? ' is-stopped' : ''}${data.runtime === 'warning' ? ' is-runtime-warn' : ''}`}
+    >
+      <NodeAnchors />
+      <div className="srv6-arch-node-role">
+        {ROLE_LABEL[data.role]}
+        {data.focus && data.role !== 'hub' ? <span className="srv6-arch-node-badge">当前</span> : null}
+        <LiveBadges vbras={data.vbras} vrrpRole={data.vrrpRole} />
+        <RuntimeBadge runtime={data.runtime} />
+        <StatusDot status={data.status} />
       </div>
-    ) : null}
-  </div>
-));
+      <div className="srv6-arch-node-name" title={data.uuid}>
+        {data.name}
+      </div>
+      <div className="srv6-arch-node-meta">
+        {data.tunnelCount} 条隧道
+        {data.hubInbound ? ` · 入向合计 ${directionText(data.hubInbound)}` : ''}
+      </div>
+      {wanChips.length || lanChips.length ? (
+        <div className="srv6-topo-ports">
+          {data.lanFirst ? (
+            <>
+              {lanChips}
+              {wanChips}
+            </>
+          ) : (
+            <>
+              {wanChips}
+              {lanChips}
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+});
 PeTopoNode.displayName = 'PeTopoNode';
 
 export const CeTopoNode = memo(({ data, selected }: NodeProps<CeNodeData>) => (
@@ -318,6 +334,7 @@ export function toFlowElements(
         dim: dim(n.id),
         wanPorts: wans ? Array.from(wans.entries()).map(([ifName, v]) => ({ ifName, ...v })) : undefined,
         lanPorts: lans ? Array.from(lans.entries()).map(([ifName, v]) => ({ ifName, ...v })) : undefined,
+        lanFirst: topo.mode === 'p2p' && n.side === 'a',
         vbras: opts.nodeLive?.[n.uuid]?.vbras,
         vrrpRole: opts.nodeLive?.[n.uuid]?.vrrpRole,
         hubInbound: n.role === 'hub' ? opts.hubAggregates?.[n.uuid] : undefined,

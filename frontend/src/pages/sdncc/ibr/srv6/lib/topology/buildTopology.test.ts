@@ -64,9 +64,12 @@ describe('buildTopology', () => {
       },
     });
     const peANode = nodes.find((n) => n.id === 'pe:A')!.data as PeNodeData;
+    const peBNode = nodes.find((n) => n.id === 'pe:B')!.data as PeNodeData;
     const ceANode = nodes.find((n) => n.id === 'ce:CA')!.data as CeNodeData;
     expect(peANode.wanPorts?.[0]?.ifName).toBe('GE 0/7/0');
     expect(peANode.lanPorts?.[0]?.ifName).toBe('GE 0/8/0');
+    expect(peANode.lanFirst).toBe(true);
+    expect(peBNode.lanFirst).toBe(false);
     expect(ceANode.wanPorts?.[0]?.ifName).toBe('GE 0/7/0');
 
     const attEdgeA = edges.find((e) => e.id === 'att:pe:A|ce:CA')!;
