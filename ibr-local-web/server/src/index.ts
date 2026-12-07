@@ -7,6 +7,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { northApiAuthMiddleware } from './middleware/northAuth.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
 import { ssoAuthMiddleware } from './middleware/sso.js';
 import { apiRouter } from './routes/api.js';
@@ -35,7 +36,17 @@ async function main() {
 	publicRouter.use('/registration', createPublicRegistrationRouter());
 	app.use('/api/public', publicRouter);
 
-	app.use('/api', requestIdMiddleware, ssoAuthMiddleware, apiRouter());
+	const sharedApiRouter = apiRouter();
+	app.use(
+		'/api/north/v1',
+		requestIdMiddleware,
+		northApiAuthMiddleware,
+		sharedApiRouter,
+		(_req, res) => {
+			res.status(404).json({ error: 'Not Found' });
+		},
+	);
+	app.use('/api', requestIdMiddleware, ssoAuthMiddleware, sharedApiRouter);
 
 	const webDist = process.env.WEB_DIST
 		? path.resolve(process.cwd(), process.env.WEB_DIST)
