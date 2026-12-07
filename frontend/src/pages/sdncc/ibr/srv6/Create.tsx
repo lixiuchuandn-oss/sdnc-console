@@ -903,6 +903,19 @@ const SRv6CreatePage: React.FC = () => {
     return firstName || uuid || '';
   }, []);
 
+  const vrNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const r of vrs || []) {
+      const uuid = String(r?.uuid || '').trim();
+      if (!uuid) continue;
+      const label = String(getVRLabel(r) || '').trim();
+      if (label && label !== uuid) {
+        map[uuid] = label;
+      }
+    }
+    return map;
+  }, [vrs, getVRLabel]);
+
   const fetchVRsAndRoles = async (pageSize: number = 100, pageNum: number = 1) => {
     try {
       const json = await fetchVrCachePageList(pageSize, pageNum);
@@ -2592,6 +2605,27 @@ const SRv6CreatePage: React.FC = () => {
           ? `RR 反射域 · ${d.displayName}（${d.name}）· AS${d.remoteAs} · ${d.nodes.length} RR`
           : 'RR 反射域（未选域）';
       };
+      const renderEndpointDisplay = (rawId: unknown, includeHa: boolean): React.ReactNode => {
+        const id = String(rawId || '').trim();
+        if (!id) return '-';
+        const ann = includeHa ? lookupHaAnnotationByVrUuid(haGroups, id) : null;
+        const name =
+          vrNameMap[id] ||
+          (ann?.memberName ? String(ann.memberName).trim() : '');
+        const haSuffix = ann
+          ? ` · HA ${ann.haGroupName}（${ann.memberRole === 'primary' ? '主' : '备'}）`
+          : '';
+        if (name && name !== id) {
+          return (
+            <>
+              <span>{name}</span>
+              <span style={{ color: 'rgba(0, 0, 0, 0.45)', marginLeft: 6 }}>({id})</span>
+              {haSuffix ? <span>{haSuffix}</span> : null}
+            </>
+          );
+        }
+        return `${id}${haSuffix}`;
+      };
       return wizardStepShell(
         <>
           {editId && !tunnelFormTouched ? (
@@ -2610,28 +2644,18 @@ const SRv6CreatePage: React.FC = () => {
               {selectedTopology === 'H' ? 'Hub–Spoke (H)' : '点对点 (S)'}
             </Descriptions.Item>
             <Descriptions.Item label="CE-A">
-              {(() => {
-                const id = String(form.getFieldValue('ceA') || '').trim();
-                const ann = lookupHaAnnotationByVrUuid(haGroups, id);
-                if (!id) return '-';
-                return ann
-                  ? `${id} · HA ${ann.haGroupName}（${ann.memberRole === 'primary' ? '主' : '备'}）`
-                  : id;
-              })()}
+              {renderEndpointDisplay(form.getFieldValue('ceA'), true)}
             </Descriptions.Item>
             <Descriptions.Item label="CE-B">
-              {(() => {
-                const id = String(form.getFieldValue('ceB') || '').trim();
-                const ann = lookupHaAnnotationByVrUuid(haGroups, id);
-                if (!id) return '-';
-                return ann
-                  ? `${id} · HA ${ann.haGroupName}（${ann.memberRole === 'primary' ? '主' : '备'}）`
-                  : id;
-              })()}
+              {renderEndpointDisplay(form.getFieldValue('ceB'), true)}
             </Descriptions.Item>
-            <Descriptions.Item label="PE-A">{form.getFieldValue('peA') || '-'}</Descriptions.Item>
+            <Descriptions.Item label="PE-A">
+              {renderEndpointDisplay(form.getFieldValue('peA'), false)}
+            </Descriptions.Item>
             <Descriptions.Item label="PE-A 公网邻居">{neighborLabel('peA')}</Descriptions.Item>
-            <Descriptions.Item label="PE-B">{form.getFieldValue('peB') || '-'}</Descriptions.Item>
+            <Descriptions.Item label="PE-B">
+              {renderEndpointDisplay(form.getFieldValue('peB'), false)}
+            </Descriptions.Item>
             <Descriptions.Item label="PE-B 公网邻居">{neighborLabel('peB')}</Descriptions.Item>
             {selectedTopology === 'H' ? (
               <>

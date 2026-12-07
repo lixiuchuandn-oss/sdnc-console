@@ -311,6 +311,10 @@ html, body, #root {
   animation: scale-in 0.5s ease-out;
 }
 
+.react-flow__attribution {
+  display: none !important;
+}
+
 .react-flow__controls {
   background: rgba(255, 255, 255, 0.9) !important;
   border: 1px solid #e8e8e8 !important;
