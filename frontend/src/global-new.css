@@ -384,6 +384,9 @@ html, body, #root {
 }
 
 /* SRv6 架构拓扑：自定义节点 / 连线 / 图例 */
+.srv6-arch-flow-card .react-flow__nodes {
+  z-index: 3;
+}
 .srv6-arch-flow-card .react-flow__node {
   animation: none;
   padding: 0;
@@ -411,7 +414,7 @@ html, body, #root {
   pointer-events: none !important;
 }
 .srv6-arch-node {
-  width: 176px;
+  width: 200px;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid #e5e6eb;
@@ -421,7 +424,7 @@ html, body, #root {
   line-height: 1.35;
 }
 .srv6-arch-node--hub {
-  width: 192px;
+  width: 200px;
   border-color: #d3adf7;
   background: linear-gradient(180deg, #f9f0ff 0%, #fff 56%);
   box-shadow: 0 2px 8px rgba(114, 46, 209, 0.12);
@@ -585,11 +588,26 @@ html, body, #root {
   height: 20px;
   padding: 0 6px;
   border-radius: 4px;
-  border: 1px solid #d3adf7;
-  background: #fff;
-  color: #531dab;
+  border: 1px solid #adc6ff;
+  background: #f0f5ff;
+  color: #1d39c4;
   font-size: 10px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.srv6-arch-node--hub .srv6-topo-port--wan {
+  border-color: #d3adf7;
+  background: #fff;
+  color: #531dab;
+}
+.srv6-topo-port--lan {
+  border-color: #b7eb8f;
+  background: #f6ffed;
+  color: #389e0d;
+}
+.srv6-topo-port-tag {
+  font-size: 9px;
+  font-weight: 600;
+  opacity: 0.8;
 }
 .srv6-topo-port b {
   min-width: 14px;
@@ -611,7 +629,7 @@ html, body, #root {
   flex-direction: column;
   justify-content: center;
   gap: 2px;
-  width: 148px;
+  width: 156px;
   min-height: 44px;
   height: auto;
   padding: 6px 10px;
@@ -621,6 +639,11 @@ html, body, #root {
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
   font-size: 12px;
   box-sizing: border-box;
+}
+.srv6-topo-ce .srv6-topo-ports {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top-color: #d9f7be;
 }
 .srv6-topo-ce.has-live {
   min-height: 52px;

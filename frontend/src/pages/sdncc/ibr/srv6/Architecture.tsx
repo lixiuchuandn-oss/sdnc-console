@@ -347,6 +347,10 @@ function toTunnelLite(it: any): TunnelLite {
     hubPeSlot: it?.hubPeSlot,
     peAInnerIf: it?.peAInnerIf ?? null,
     peBInnerIf: it?.peBInnerIf ?? null,
+    peAWanIf: it?.peAWanIf ?? null,
+    peBWanIf: it?.peBWanIf ?? null,
+    ceAWanIf: it?.ceAWanIf ?? null,
+    ceBWanIf: it?.ceBWanIf ?? null,
   };
 }
 

@@ -575,6 +575,10 @@ export type Srv6TopologyTunnelRow = {
   hubPeSlot: 'peA' | 'peB' | null;
   peAInnerIf: string | null;
   peBInnerIf: string | null;
+  peAWanIf?: string | null;
+  peBWanIf?: string | null;
+  ceAWanIf?: string | null;
+  ceBWanIf?: string | null;
 };
 
 export type Srv6TopologyResp = {

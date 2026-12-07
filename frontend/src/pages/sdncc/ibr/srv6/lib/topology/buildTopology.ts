@@ -17,6 +17,10 @@ export type TunnelLite = {
   hubPeSlot?: 'peA' | 'peB' | null;
   peAInnerIf?: string | null;
   peBInnerIf?: string | null;
+  peAWanIf?: string | null;
+  peBWanIf?: string | null;
+  ceAWanIf?: string | null;
+  ceBWanIf?: string | null;
 };
 
 export type TopoNodeRole = 'hub' | 'spoke' | 'pe' | 'ce';
@@ -43,6 +47,8 @@ export type TopoTunnel = {
   sourceUuid: string;
   targetUuid: string;
   hubWanIf?: string;
+  sourceWanIf?: string;
+  targetWanIf?: string;
   lanIf?: string;
   peerPublicNeighbor?: string;
   vrfMode?: 'REUSE_VRF' | 'DEDICATED_VRF' | null;
@@ -57,6 +63,7 @@ export type TopoAttach = {
   peNodeId: string;
   ceNodeId: string;
   innerIf?: string;
+  ceWanIf?: string;
   tunnelIds: string[];
   focus: boolean;
 };
@@ -91,7 +98,15 @@ class TopoBuilder {
     return n;
   }
 
-  attach(peId: string, ceUuid: string, side: TopoSide, tunnelId: string, focus: boolean, innerIf?: string | null) {
+  attach(
+    peId: string,
+    ceUuid: string,
+    side: TopoSide,
+    tunnelId: string,
+    focus: boolean,
+    innerIf?: string | null,
+    ceWanIf?: string | null,
+  ) {
     const ceUuidT = s(ceUuid);
     if (!ceUuidT) return;
     const ceId = ceNodeId(ceUuidT);
@@ -102,6 +117,7 @@ class TopoBuilder {
       if (!cur.tunnelIds.includes(tunnelId)) cur.tunnelIds.push(tunnelId);
       cur.focus = cur.focus || focus;
       if (!cur.innerIf && s(innerIf)) cur.innerIf = s(innerIf);
+      if (!cur.ceWanIf && s(ceWanIf)) cur.ceWanIf = s(ceWanIf);
       return;
     }
     this.attaches.set(key, {
@@ -109,6 +125,7 @@ class TopoBuilder {
       peNodeId: peId,
       ceNodeId: ceId,
       innerIf: s(innerIf) || undefined,
+      ceWanIf: s(ceWanIf) || undefined,
       tunnelIds: [tunnelId],
       focus,
     });
@@ -152,8 +169,8 @@ export function buildP2pTopology(t: TunnelLite, focusId: string): Srv6Topology {
   const focus = t.id === focusId;
   if (peA) b.node(peNodeId(peA), peA, 'pe', 'a', t.id, focus);
   if (peB) b.node(peNodeId(peB), peB, 'pe', 'b', t.id, focus);
-  if (peA) b.attach(peNodeId(peA), t.ceA, 'a', t.id, focus, t.peAInnerIf);
-  if (peB) b.attach(peNodeId(peB), t.ceB, 'b', t.id, focus, t.peBInnerIf);
+  if (peA) b.attach(peNodeId(peA), t.ceA, 'a', t.id, focus, t.peAInnerIf, t.ceAWanIf);
+  if (peB) b.attach(peNodeId(peB), t.ceB, 'b', t.id, focus, t.peBInnerIf, t.ceBWanIf);
   if (peA && peB) {
     b.tunnels.push({
       id: t.id,
@@ -163,6 +180,8 @@ export function buildP2pTopology(t: TunnelLite, focusId: string): Srv6Topology {
       target: peNodeId(peB),
       sourceUuid: peA,
       targetUuid: peB,
+      sourceWanIf: s(t.peAWanIf) || undefined,
+      targetWanIf: s(t.peBWanIf) || undefined,
       focus,
       groupKey: '',
       groupIndex: 0,
@@ -216,12 +235,16 @@ function addHub(
       const spokeCe = hubSlot === 'peA' ? ceB : ceA;
       const hubInner = hubSlot === 'peA' ? t.peAInnerIf : t.peBInnerIf;
       const spokeInner = hubSlot === 'peA' ? t.peBInnerIf : t.peAInnerIf;
+      const hubCeWan = hubSlot === 'peA' ? row?.ceAWanIf : row?.ceBWanIf;
+      const spokeCeWan = hubSlot === 'peA' ? row?.ceBWanIf : row?.ceAWanIf;
+      const hubWanIf = s(t.hubBindings?.wanIf) || s(hubSlot === 'peA' ? row?.peAWanIf : row?.peBWanIf);
+      const spokeWanIf = s(hubSlot === 'peA' ? row?.peBWanIf : row?.peAWanIf);
       const spokeId = peNodeId(spokeUuid);
 
       b.node(hubId, hubUuid, 'hub', 'hub', t.tunnelId, focus);
       b.node(spokeId, spokeUuid, 'spoke', 'spoke', t.tunnelId, focus);
-      b.attach(hubId, hubCe, 'hub', t.tunnelId, focus, hubInner);
-      b.attach(spokeId, spokeCe, 'spoke', t.tunnelId, focus, spokeInner);
+      b.attach(hubId, hubCe, 'hub', t.tunnelId, focus, hubInner, hubCeWan);
+      b.attach(spokeId, spokeCe, 'spoke', t.tunnelId, focus, spokeInner, spokeCeWan);
       b.tunnels.push({
         id: t.tunnelId,
         name: t.tunnelName,
@@ -231,6 +254,8 @@ function addHub(
         sourceUuid: hubUuid,
         targetUuid: spokeUuid,
         hubWanIf: s(t.hubBindings?.wanIf) || undefined,
+        sourceWanIf: hubWanIf || undefined,
+        targetWanIf: spokeWanIf || undefined,
         lanIf: s(t.hubBindings?.lanIf) || undefined,
         peerPublicNeighbor: s(t.hubBindings?.peerPublicNeighbor) || undefined,
         vrfMode: t.hubVrfMode ?? null,

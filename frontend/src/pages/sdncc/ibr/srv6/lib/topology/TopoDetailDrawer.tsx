@@ -115,7 +115,16 @@ const TopoDetailDrawer: React.FC<Props> = ({
             <Descriptions.Item label="类型">{t.topology === 'H' ? 'Hub-Spoke' : '点对点'}</Descriptions.Item>
             <Descriptions.Item label={topo.mode === 'hub' ? 'Hub PE' : 'PE-A'}>{nameOf(t.sourceUuid)}</Descriptions.Item>
             <Descriptions.Item label={topo.mode === 'hub' ? 'Spoke PE' : 'PE-B'}>{nameOf(t.targetUuid)}</Descriptions.Item>
-            {t.hubWanIf ? <Descriptions.Item label="Hub WAN">{abbrIfName(t.hubWanIf)}</Descriptions.Item> : null}
+            {(t.sourceWanIf || t.hubWanIf) ? (
+              <Descriptions.Item label={topo.mode === 'hub' ? 'Hub WAN' : 'PE-A 公网口'}>
+                {abbrIfName(t.sourceWanIf || t.hubWanIf)}
+              </Descriptions.Item>
+            ) : null}
+            {t.targetWanIf ? (
+              <Descriptions.Item label={topo.mode === 'hub' ? 'Spoke WAN' : 'PE-B 公网口'}>
+                {abbrIfName(t.targetWanIf)}
+              </Descriptions.Item>
+            ) : null}
             {t.lanIf ? <Descriptions.Item label="Hub LAN">{t.lanIf}</Descriptions.Item> : null}
             {t.peerPublicNeighbor ? (
               <Descriptions.Item label="公网邻居">{t.peerPublicNeighbor}</Descriptions.Item>
@@ -125,9 +134,15 @@ const TopoDetailDrawer: React.FC<Props> = ({
             ) : null}
             {attaches.map((a) => {
               const ceU = uuidOf.get(a.ceNodeId) || '';
+              const ifText = [
+                a.innerIf ? `PE ${abbrIfName(a.innerIf)}` : '',
+                a.ceWanIf ? `CE ${abbrIfName(a.ceWanIf)}` : '',
+              ]
+                .filter(Boolean)
+                .join(' ↔ ');
               return (
                 <Descriptions.Item key={a.id} label={`接入 ${nameOf(ceU)}`}>
-                  {a.innerIf ? abbrIfName(a.innerIf) : '-'}
+                  {ifText || '-'}
                 </Descriptions.Item>
               );
             })}
@@ -263,6 +278,55 @@ const TopoDetailDrawer: React.FC<Props> = ({
               </Descriptions.Item>
             ) : null}
             <Descriptions.Item label="关联隧道">{n.tunnelIds.length} 条</Descriptions.Item>
+            {n.role !== 'ce' ? (
+              <>
+                {(() => {
+                  const wans = Array.from(
+                    new Set(
+                      topo.tunnels
+                        .map((t) =>
+                          t.source === n.id
+                            ? abbrIfName(t.sourceWanIf || t.hubWanIf)
+                            : t.target === n.id
+                              ? abbrIfName(t.targetWanIf)
+                              : '',
+                        )
+                        .filter(Boolean),
+                    ),
+                  );
+                  return wans.length ? (
+                    <Descriptions.Item label="公网口">{wans.join('、')}</Descriptions.Item>
+                  ) : null;
+                })()}
+                {(() => {
+                  const lans = Array.from(
+                    new Set(
+                      topo.attaches
+                        .filter((a) => a.peNodeId === n.id)
+                        .map((a) => abbrIfName(a.innerIf))
+                        .filter(Boolean),
+                    ),
+                  );
+                  return lans.length ? (
+                    <Descriptions.Item label="内网口">{lans.join('、')}</Descriptions.Item>
+                  ) : null;
+                })()}
+              </>
+            ) : (
+              (() => {
+                const ceWans = Array.from(
+                  new Set(
+                    topo.attaches
+                      .filter((a) => a.ceNodeId === n.id)
+                      .map((a) => abbrIfName(a.ceWanIf))
+                      .filter(Boolean),
+                  ),
+                );
+                return ceWans.length ? (
+                  <Descriptions.Item label="互联口">{ceWans.join('、')}</Descriptions.Item>
+                ) : null;
+              })()
+            )}
           </Descriptions>
           {s?.issues?.length ? (
             <List
@@ -330,7 +394,8 @@ const TopoDetailDrawer: React.FC<Props> = ({
           <Descriptions size="small" column={1} bordered>
             <Descriptions.Item label="PE">{nameOf(peU)}</Descriptions.Item>
             <Descriptions.Item label="CE">{nameOf(ceU)}</Descriptions.Item>
-            {a.innerIf ? <Descriptions.Item label="接入口">{abbrIfName(a.innerIf)}</Descriptions.Item> : null}
+            {a.innerIf ? <Descriptions.Item label="PE 内网口">{abbrIfName(a.innerIf)}</Descriptions.Item> : null}
+            {a.ceWanIf ? <Descriptions.Item label="CE 互联口">{abbrIfName(a.ceWanIf)}</Descriptions.Item> : null}
             <Descriptions.Item label="私网 BGP">{att ? privateBgpText(att.privateBgp) : '—'}</Descriptions.Item>
             {att?.vrf ? <Descriptions.Item label="VRF">{att.vrf}</Descriptions.Item> : null}
             {att?.prefixReceived != null ? (
