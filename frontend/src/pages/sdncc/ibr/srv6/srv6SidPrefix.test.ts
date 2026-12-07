@@ -1,5 +1,7 @@
 import {
+  deriveSrv6DynamicSidFromPrefix,
   extractSrv6FunctionBits16,
+  formatIpv6FromHextets,
   parseIpv6ToHextets,
   SRV6_SID_PREFIX_PLEN_MAX,
   SRV6_SID_PREFIX_PLEN_MIN,
@@ -103,5 +105,39 @@ describe('validateSrv6SidPrefixPhase1', () => {
   it('rejects spaces / advanced CLI tokens', () => {
     const r = validateSrv6SidPrefixPhase1('2400::/64 block-len 32');
     expect(r.ok).toBe(false);
+  });
+});
+
+describe('formatIpv6FromHextets & deriveSrv6DynamicSidFromPrefix', () => {
+  it('formats 8-word IPv6 according to RFC 5952 compression rules', () => {
+    expect(formatIpv6FromHextets([0x2100, 0, 0, 0, 1, 0, 0, 0x100])).toBe('2100::1:0:0:100');
+    expect(formatIpv6FromHextets([0x240e, 0x398, 0x8507, 1, 1, 0, 0, 0x301])).toBe(
+      '240e:398:8507:1:1::301',
+    );
+    expect(formatIpv6FromHextets([0x2400, 0x1234, 0x5678, 1, 0, 0, 0, 0])).toBe(
+      '2400:1234:5678:1::',
+    );
+    expect(formatIpv6FromHextets([0, 0, 0, 0, 0, 0, 0, 1])).toBe('::1');
+    expect(formatIpv6FromHextets([0x2001, 0xdb8, 0, 1, 1, 1, 1, 1])).toBe('2001:db8:0:1:1:1:1:1');
+  });
+
+  it('derives dynamic SID with function=1 by default for single-VRF ND proxy', () => {
+    expect(deriveSrv6DynamicSidFromPrefix('2100::100')).toBe('2100::1:0:0:100');
+    expect(deriveSrv6DynamicSidFromPrefix('2100::100/64')).toBe('2100::1:0:0:100');
+    expect(deriveSrv6DynamicSidFromPrefix('240e:398:8507:1::301')).toBe('240e:398:8507:1:1::301');
+    expect(deriveSrv6DynamicSidFromPrefix('240e:398:8507:1::301/64')).toBe(
+      '240e:398:8507:1:1::301',
+    );
+    expect(deriveSrv6DynamicSidFromPrefix('2400:1234:5678::/48')).toBe('2400:1234:5678:1::');
+    expect(deriveSrv6DynamicSidFromPrefix('2400:1234:5600::/40')).toBe('2400:1234:5600:100::');
+    expect(deriveSrv6DynamicSidFromPrefix('2100::100', 2)).toBe('2100::2:0:0:100');
+  });
+
+  it('returns empty string for empty, invalid, or non-zero-function prefixes', () => {
+    expect(deriveSrv6DynamicSidFromPrefix('')).toBe('');
+    expect(deriveSrv6DynamicSidFromPrefix('not-an-ip')).toBe('');
+    expect(deriveSrv6DynamicSidFromPrefix('2100:0:0:0:1::100')).toBe('');
+    expect(deriveSrv6DynamicSidFromPrefix('2100::100', -1)).toBe('');
+    expect(deriveSrv6DynamicSidFromPrefix('2100::100', 0x10000)).toBe('');
   });
 });

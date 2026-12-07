@@ -12,9 +12,11 @@ import {
 } from './peWizardNdProxy';
 
 describe('peWizardNdProxy', () => {
-  it('strips SID prefix mask for ipv6 nd proxy host', () => {
-    expect(ndProxySidHostFromPrefix('240e:398:8507:1::301')).toBe('240e:398:8507:1::301');
-    expect(ndProxySidHostFromPrefix('240e:398:8507:1::301/64')).toBe('240e:398:8507:1::301');
+  it('derives function=1 dynamic SID host from valid SID prefix', () => {
+    expect(ndProxySidHostFromPrefix('2100::100')).toBe('2100::1:0:0:100');
+    expect(ndProxySidHostFromPrefix('2100::100/64')).toBe('2100::1:0:0:100');
+    expect(ndProxySidHostFromPrefix('240e:398:8507:1::301')).toBe('240e:398:8507:1:1::301');
+    expect(ndProxySidHostFromPrefix('240e:398:8507:1::301/64')).toBe('240e:398:8507:1:1::301');
     expect(ndProxySidHostFromPrefix('2100:0:0:0:1::100')).toBe('');
     expect(ndProxySidHostFromPrefix('')).toBe('');
     expect(ndProxySidHostFromPrefix('not-an-ip')).toBe('');
@@ -25,7 +27,7 @@ describe('peWizardNdProxy', () => {
     expect(applyWanNdProxy(item, false, '240e:398:8507:1::301')).toBe(false);
     expect(item.ipv6_nd_proxy).toBeUndefined();
     expect(applyWanNdProxy(item, true, '240e:398:8507:1::301/64')).toBe(true);
-    expect(item.ipv6_nd_proxy).toBe('240e:398:8507:1::301');
+    expect(item.ipv6_nd_proxy).toBe('240e:398:8507:1:1::301');
     expect(applyWanNdProxy(item, false, '240e:398:8507:1::301')).toBe(false);
     expect(item.ipv6_nd_proxy).toBeUndefined();
     expect(applyWanNdProxy({ name: 'x' }, true, '')).toBe(false);
@@ -47,7 +49,7 @@ describe('peWizardNdProxy', () => {
       },
     );
     const ifaces = cfg.interfaces_GigabitEthernet as Array<Record<string, unknown>>;
-    expect(ifaces[0].ipv6_nd_proxy).toBe('240e:398:8507:1::301');
+    expect(ifaces[0].ipv6_nd_proxy).toBe('240e:398:8507:1:1::301');
     expect(ifaces[1].ipv6_nd_proxy).toBeUndefined();
     const pe = cfg.pe as { publicConfig: Record<string, unknown> };
     expect(pe.publicConfig.wanNdProxy).toBe(true);
@@ -95,7 +97,7 @@ describe('peWizardNdProxy', () => {
       interfaces_GigabitEthernet: [
         {
           name: 'GigabitEthernet 0/7/0',
-          ipv6_nd_proxy: '240e:398:8507:1::301',
+          ipv6_nd_proxy: '240e:398:8507:1:1::301',
         },
       ],
       pe: {
@@ -120,6 +122,30 @@ describe('peWizardNdProxy', () => {
         wanDev: 'GigabitEthernet 0/7/0',
       }),
     ).toBe(true);
+  });
+
+  it('wanNdProxyIntentDiffers compares IPv6 addresses semantically across expanded/compressed forms', () => {
+    const cfg = {
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          ipv6_nd_proxy: '2100:0:0:0:1::100',
+        },
+      ],
+      pe: {
+        publicConfig: {
+          sidPrefix: '2100::100',
+          wanNdProxyIfNames: ['GigabitEthernet 0/7/0'],
+        },
+      },
+    };
+    expect(
+      wanNdProxyIntentDiffers(cfg, {
+        sidPrefix: '2100::100',
+        wanNdProxy: true,
+        wanDev: 'GigabitEthernet 0/7/0',
+      }),
+    ).toBe(false);
   });
 
   it('rejects checked ND proxy without SID host', () => {

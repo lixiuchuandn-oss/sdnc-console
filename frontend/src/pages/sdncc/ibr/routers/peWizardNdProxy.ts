@@ -1,4 +1,8 @@
-import { validateSrv6SidPrefixPhase1 } from '../srv6/srv6SidPrefix';
+import {
+  deriveSrv6DynamicSidFromPrefix,
+  formatIpv6FromHextets,
+  parseIpv6ToHextets,
+} from '../srv6/srv6SidPrefix';
 
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
 const MAC_KEYS = [
@@ -10,11 +14,12 @@ const MAC_KEYS = [
   'mac_address',
 ] as const;
 
-/** Locator SID 主机地址：去掉 SID 前缀上的掩码，供 `ipv6 nd proxy` 使用。 */
-export function ndProxySidHostFromPrefix(sidPrefix: unknown): string {
-  const r = validateSrv6SidPrefixPhase1(sidPrefix);
-  if (!r.ok) return '';
-  return String(r.host || '').trim();
+/**
+ * Locator SID ND 代答地址：基于校验通过的 SID 前缀推导动态分配的实际 Locator SID。
+ * 当前按单 VRF 场景固定取首个动态 function（`functionIndex = 1`），供 `ipv6 nd proxy` 使用。
+ */
+export function ndProxySidHostFromPrefix(sidPrefix: unknown, functionIndex = 1): string {
+  return deriveSrv6DynamicSidFromPrefix(sidPrefix, functionIndex);
 }
 
 export function ifaceHasNdProxy(row: unknown): boolean {
@@ -84,7 +89,6 @@ export function patchVrConfigWanNdProxy(
   const managedNames = hubNamed.length
     ? hubNamed
     : [String(values.wanDev || '').trim()].filter(Boolean);
-  const host = ndProxySidHostFromPrefix(values.sidPrefix);
 
   for (const key of IFACE_ARRAY_KEYS) {
     const arr = cfg[key];
@@ -94,7 +98,7 @@ export function patchVrConfigWanNdProxy(
       const next = { ...(row as Record<string, unknown>) };
       const name = String(next.name || '').trim();
       if (!wanNdProxyEnabledOn(name, managedNames)) return next;
-      applyWanNdProxy(next, wanNdProxyEnabledOn(name, wantNames), host || values.sidPrefix);
+      applyWanNdProxy(next, wanNdProxyEnabledOn(name, wantNames), values.sidPrefix);
       return next;
     });
   }
@@ -190,6 +194,13 @@ export function wanNdProxySelectionEqual(a: string[], b: string[]): boolean {
   return left.length === right.length && left.every((x, i) => x === right[i]);
 }
 
+const normalizeIpv6Host = (raw: string): string => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const hextets = parseIpv6ToHextets(trimmed);
+  return hextets ? formatIpv6FromHextets(hextets) : trimmed.toLowerCase();
+};
+
 /** 隧道引用窄通道：勾选集合或代答地址相对现网是否真有变化 */
 export function wanNdProxyIntentDiffers(
   cfg: Record<string, unknown> | null | undefined,
@@ -204,7 +215,7 @@ export function wanNdProxyIntentDiffers(
   const have = collectExistingWanNdProxyIfNames(cfg);
   if (!wanNdProxySelectionEqual(want, have)) return true;
   if (!want.length) return false;
-  const wantHost = ndProxySidHostFromPrefix(values.sidPrefix);
+  const wantHost = normalizeIpv6Host(ndProxySidHostFromPrefix(values.sidPrefix));
   const root = cfg && typeof cfg === 'object' ? cfg : {};
   for (const key of IFACE_ARRAY_KEYS) {
     const arr = root[key];
@@ -214,7 +225,7 @@ export function wanNdProxyIntentDiffers(
       const rec = row as Record<string, unknown>;
       const name = String(rec.name ?? '').trim();
       if (!wanNdProxyEnabledOn(name, want)) continue;
-      if (String(rec.ipv6_nd_proxy ?? '').trim() !== wantHost) return true;
+      if (normalizeIpv6Host(String(rec.ipv6_nd_proxy ?? '')) !== wantHost) return true;
     }
   }
   return false;

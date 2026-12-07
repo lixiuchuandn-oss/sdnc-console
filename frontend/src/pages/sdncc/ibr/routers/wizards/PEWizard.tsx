@@ -1936,6 +1936,7 @@ const PEWizard: React.FC = () => {
                           }
                         >
                           {ND_PROXY_CHECKBOX_LABEL}
+                          {ndProxySidHost ? `（代答地址：${ndProxySidHost}）` : ''}
                         </Checkbox>
                       </Form.Item>
                     </div>
@@ -1998,6 +1999,7 @@ const PEWizard: React.FC = () => {
           <Form.Item name="wanNdProxy" valuePropName="checked">
             <Checkbox disabled={!ndProxySidHost && !watchWanNdProxy}>
               {ND_PROXY_CHECKBOX_LABEL}
+              {ndProxySidHost ? `（代答地址：${ndProxySidHost}）` : ''}
             </Checkbox>
           </Form.Item>
             </>

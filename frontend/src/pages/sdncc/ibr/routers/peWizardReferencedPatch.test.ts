@@ -7,7 +7,7 @@ describe('applyPeWizardReferencedChanges', () => {
       {
         name: 'GigabitEthernet 0/7/0',
         ipv6_static: '2100::100/64',
-        ipv6_nd_proxy: '2100::100',
+        ipv6_nd_proxy: '2100::1:0:0:100',
       },
     ],
     ipv4_route: [{ destination: '20.1.1.100/32', dev: 'GigabitEthernet 0/7/0', priority: 100 }],

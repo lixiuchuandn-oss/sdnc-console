@@ -58,6 +58,37 @@ export function extractSrv6FunctionBits16(hextets: readonly number[], effectiveP
   return value;
 }
 
+/** 按 RFC 5952 将 8 段 16-bit 整数格式化为标准小写压缩 IPv6 字符串 */
+export function formatIpv6FromHextets(hextets: readonly number[]): string {
+  if (hextets.length !== 8) return '';
+  const words = hextets.map((h) => h & 0xffff);
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if (words[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen += 1;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+
+  const parts = words.map((w) => w.toString(16));
+  if (bestLen < 2) {
+    return parts.join(':');
+  }
+  const left = parts.slice(0, bestStart).join(':');
+  const right = parts.slice(bestStart + bestLen).join(':');
+  return `${left}::${right}`;
+}
+
 export type Srv6SidPrefixPhase1Ok = {
   ok: true;
   host: string;
@@ -121,6 +152,35 @@ export function validateSrv6SidPrefixPhase1(raw: unknown): Srv6SidPrefixPhase1Re
   }
 
   return plen !== undefined ? { ok: true, host, plen } : { ok: true, host };
+}
+
+/**
+ * 基于已校验的 SRv6 SID 前缀推导设备动态分配的实际 Locator SID（默认单 VRF 首个 `functionIndex = 1`）。
+ * 将 `[effectivePlen, effectivePlen + 16)` 位写入 `functionIndex`，其余位保持不变。
+ */
+export function deriveSrv6DynamicSidFromPrefix(sidPrefix: unknown, functionIndex = 1): string {
+  if (!Number.isInteger(functionIndex) || functionIndex < 0 || functionIndex > 0xffff) {
+    return '';
+  }
+  const r = validateSrv6SidPrefixPhase1(sidPrefix);
+  if (!r.ok || !r.host) return '';
+  const hextets = parseIpv6ToHextets(r.host);
+  if (!hextets) return '';
+
+  const effectivePlen = r.plen ?? SRV6_SID_DEFAULT_PLEN;
+  const next = [...hextets];
+  for (let i = 0; i < SRV6_SID_FUNCTION_BITS; i += 1) {
+    const bitPos = effectivePlen + i;
+    const wordIdx = bitPos >> 4;
+    const bitInWord = 15 - (bitPos & 15);
+    const bit = (functionIndex >> (SRV6_SID_FUNCTION_BITS - 1 - i)) & 1;
+    if (bit) {
+      next[wordIdx] |= 1 << bitInWord;
+    } else {
+      next[wordIdx] &= ~(1 << bitInWord);
+    }
+  }
+  return formatIpv6FromHextets(next);
 }
 
 export function srv6SidPrefixPhase1Extra(): string {
