@@ -15,6 +15,7 @@ import {
 } from '../../services/vrouter/ibrLocalWebClient';
 import { computeCeFingerprint } from './srv6.archive';
 import { reconcileSrv6Vr } from './srv6.reconcile';
+import { formatIpv6HextetsCanonical, parseIpv6ToHextets } from './srv6.validation';
 
 export type Srv6HealthStepStatus = 'pass' | 'fail' | 'skip';
 
@@ -59,12 +60,25 @@ type ExpectNeighbor = {
   kind: 'public' | 'private';
 };
 
-/** 归一化邻居地址，便于匹配 IPv4 / IPv6 */
+/** 归一化邻居地址（含 IPv6 RFC 5952 规范化与 CIDR 前缀），便于匹配 IPv4 / IPv6 */
 export function normalizeNeighborIp(ip: string): string {
-  return String(ip || '')
+  const cleaned = String(ip || '')
     .trim()
     .toLowerCase()
     .replace(/^\[|\]$/g, '');
+  if (!cleaned) return '';
+
+  const slashIdx = cleaned.indexOf('/');
+  const hostRaw = slashIdx >= 0 ? cleaned.slice(0, slashIdx) : cleaned;
+  const host = hostRaw.replace(/^\[|\]$/g, '');
+  const suffix = slashIdx >= 0 ? cleaned.slice(slashIdx) : '';
+  if (host.includes(':')) {
+    const hextets = parseIpv6ToHextets(host);
+    if (hextets) {
+      return `${formatIpv6HextetsCanonical(hextets)}${suffix}`;
+    }
+  }
+  return cleaned;
 }
 
 export function isBgpSessionUp(state: string | undefined | null): boolean {
@@ -166,13 +180,16 @@ export function collectExpectedNeighbors(input: {
   return { public: publicList, private: privateList };
 }
 
-export function findLiveNeighbor(
-  rows: IbrBgpNeighborRow[] | undefined,
+export function findLiveNeighbor<T extends { neighbor?: string; state?: string | null }>(
+  rows: T[] | undefined,
   remoteIp: string,
-): IbrBgpNeighborRow | undefined {
+): T | undefined {
   const want = normalizeNeighborIp(remoteIp);
   if (!want) return undefined;
-  return (rows || []).find((r) => normalizeNeighborIp(String(r.neighbor || '')) === want);
+  const matches = (rows || []).filter(
+    (r) => normalizeNeighborIp(String(r.neighbor || '')) === want,
+  );
+  return matches.find((r) => isBgpSessionUp(r.state)) ?? matches[0];
 }
 
 async function loadBgpRows(

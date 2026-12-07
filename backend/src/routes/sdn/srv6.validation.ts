@@ -69,6 +69,33 @@ export const parseIpv6ToHextets = (raw: string): number[] | null => {
   return groups.map((g) => Number.parseInt(g, 16));
 };
 
+export const formatIpv6HextetsCanonical = (hextets: readonly number[]): string => {
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if ((hextets[i] ?? 0) === 0) {
+      if (curStart === -1) curStart = i;
+      curLen += 1;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  const hex = hextets.slice(0, 8).map((n) => (n & 0xffff).toString(16));
+  if (bestLen < 2) {
+    return hex.join(':');
+  }
+  const left = hex.slice(0, bestStart).join(':');
+  const right = hex.slice(bestStart + bestLen).join(':');
+  return `${left}::${right}`;
+};
+
 export const extractSrv6FunctionBits16 = (
   hextets: readonly number[],
   effectivePlen: number,

@@ -10,9 +10,17 @@ import {
 } from './srv6.health';
 
 describe('srv6.health helpers', () => {
-  test('normalizeNeighborIp lowercases and strips brackets', () => {
+  test('normalizeNeighborIp lowercases, strips brackets, and canonicalizes IPv6 per RFC 5952', () => {
     expect(normalizeNeighborIp(' 2001:DB8::1 ')).toBe('2001:db8::1');
     expect(normalizeNeighborIp('[2001:db8::1]')).toBe('2001:db8::1');
+    expect(normalizeNeighborIp('2300:0:0:0:1::100')).toBe('2300::1:0:0:100');
+    expect(normalizeNeighborIp('2400:0:0:0:1::100')).toBe('2400::1:0:0:100');
+    expect(normalizeNeighborIp('2001:0db8:0000:0000::1')).toBe('2001:db8::1');
+    expect(normalizeNeighborIp('2001:db8:0:1:1:1:1:1')).toBe('2001:db8:0:1:1:1:1:1');
+    expect(normalizeNeighborIp('2001:db8:0:0:1:0:0:1')).toBe('2001:db8::1:0:0:1');
+    expect(normalizeNeighborIp('240f:0000:0:0::/64')).toBe('240f::/64');
+    expect(normalizeNeighborIp('[2300:0:0:0:1::100]')).toBe('2300::1:0:0:100');
+    expect(normalizeNeighborIp('10.0.0.1')).toBe('10.0.0.1');
   });
 
   test('isBgpSessionUp accepts Established and numeric pfx column', () => {
@@ -71,7 +79,7 @@ describe('srv6.health helpers', () => {
     ]);
   });
 
-  test('findLiveNeighbor matches by normalized IP', () => {
+  test('findLiveNeighbor matches by normalized IP and handles non-canonical IPv6 & multi-AFI', () => {
     const row = findLiveNeighbor(
       [
         { neighbor: '2001:DB8::1', as: '100', state: 'Established' },
@@ -80,6 +88,16 @@ describe('srv6.health helpers', () => {
       '2001:db8::1',
     );
     expect(row?.state).toBe('Established');
+
+    const canonicalMatch = findLiveNeighbor(
+      [
+        { neighbor: '2300::1:0:0:100', as: '302', state: 'Active' },
+        { neighbor: '2300::1:0:0:100', as: '302', state: 'Established' },
+      ],
+      '2300:0:0:0:1::100',
+    );
+    expect(canonicalMatch?.state).toBe('Established');
+    expect(canonicalMatch?.neighbor).toBe('2300::1:0:0:100');
   });
 
   test('isSidRouteExpectation skips VRF default ::/0', () => {
@@ -119,6 +137,17 @@ describe('srv6.health helpers', () => {
     ).toBe(true);
     expect(
       sidRoutePresentInLive([], 'S  240f:2044::/64 [1/0] via 203::44, eth0', '240f:2044::/64', '203::44'),
+    ).toBe(true);
+    expect(
+      sidRoutePresentInLive(
+        [{ raw: 'S  2400::/64 via 2400::1:0:0:100', protocol: 'S', prefix: '2400::/64', next_hop: '2400::1:0:0:100', interface: '' }],
+        '',
+        '2400:0:0:0::/64',
+        '2400:0:0:0:1::100',
+      ),
+    ).toBe(true);
+    expect(
+      sidRoutePresentInLive([], 'S  2400::/64 [1/0] via 2400::1:0:0:100, eth0', '2400:0:0:0::/64', '2400:0:0:0:1::100'),
     ).toBe(true);
     expect(sidRoutePresentInLive([], '', '240f:2099::/64', '203::99')).toBe(false);
   });

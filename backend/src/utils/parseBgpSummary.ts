@@ -20,7 +20,7 @@ export type BgpNeighborRow = {
   section: string;
 };
 
-const NEIGHBOR_ADDR_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]+)$/i;
+const NEIGHBOR_ADDR_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|(?=[0-9a-f:]*:)[0-9a-f:]+)$/i;
 const SECTION_RE =
   /^(IPv[46]\s+(?:Unicast|VPN|Multicast|Labeled-Unicast)\s+Summary)\s+\(VRF\s+([^)]+)\):\s*$/i;
 
@@ -29,6 +29,7 @@ export function parseBgpSummaryNeighbors(raw: string): BgpNeighborRow[] {
   let vrf = 'default';
   let afi = 'ipv4-unicast';
   let section = 'IPv4 Unicast Summary (VRF default)';
+  let pendingNeighbor: string | null = null;
 
   for (const line of raw.split(/\r?\n/)) {
     const t = line.trim();
@@ -36,6 +37,7 @@ export function parseBgpSummaryNeighbors(raw: string): BgpNeighborRow[] {
 
     const sec = SECTION_RE.exec(t);
     if (sec) {
+      pendingNeighbor = null;
       const title = (sec[1] || '').replace(/\s+/g, ' ');
       vrf = (sec[2] || 'default').trim();
       const lower = title.toLowerCase();
@@ -47,28 +49,48 @@ export function parseBgpSummaryNeighbors(raw: string): BgpNeighborRow[] {
       continue;
     }
 
-    if (/^Neighbor\b/i.test(t) || /^BGP\b/i.test(t) || /^Total number of neighbors/i.test(t)) continue;
-    if (/^RIB entries\b/i.test(t) || /^Peers\b/i.test(t) || /^BGP table version\b/i.test(t)) continue;
+    if (/^Neighbor\b/i.test(t) || /^BGP\b/i.test(t) || /^Total number of neighbors/i.test(t)) {
+      pendingNeighbor = null;
+      continue;
+    }
+    if (/^RIB entries\b/i.test(t) || /^Peers\b/i.test(t) || /^BGP table version\b/i.test(t)) {
+      pendingNeighbor = null;
+      continue;
+    }
 
     const parts = t.split(/\s+/);
-    if (parts.length < 10 || !NEIGHBOR_ADDR_RE.test(parts[0]!)) continue;
+    if (parts.length === 1 && NEIGHBOR_ADDR_RE.test(parts[0]!)) {
+      pendingNeighbor = parts[0]!;
+      continue;
+    }
 
-    const neighbor = parts[0]!;
-    const col9 = parts[9] ?? '';
+    let rowParts: string[];
+    if (pendingNeighbor && parts.length >= 9 && /^\d+$/.test(parts[0]!)) {
+      rowParts = [pendingNeighbor, ...parts];
+      pendingNeighbor = null;
+    } else {
+      pendingNeighbor = null;
+      rowParts = parts;
+    }
+
+    if (rowParts.length < 10 || !NEIGHBOR_ADDR_RE.test(rowParts[0]!)) continue;
+
+    const neighbor = rowParts[0]!;
+    const col9 = rowParts[9] ?? '';
     const numericPfx = /^\d+$/.test(col9);
 
     neighbors.push({
       id: `${vrf}|${afi}|${neighbor}`,
       neighbor,
-      v: parts[1] ?? '',
-      as: parts[2] ?? '',
-      msg_rcvd: parts[3] ?? '',
-      msg_sent: parts[4] ?? '',
-      up_down: parts[8] ?? '',
+      v: rowParts[1] ?? '',
+      as: rowParts[2] ?? '',
+      msg_rcvd: rowParts[3] ?? '',
+      msg_sent: rowParts[4] ?? '',
+      up_down: rowParts[8] ?? '',
       state: numericPfx ? 'Established' : col9,
       pfx_rcd: numericPfx ? col9 : '',
-      pfx_snt: numericPfx ? (parts[10] ?? '') : (parts[10] ?? ''),
-      desc: numericPfx ? (parts[11] ?? '') : (parts.slice(11).join(' ') || parts[11] || ''),
+      pfx_snt: numericPfx ? (rowParts[10] ?? '') : (rowParts[10] ?? ''),
+      desc: numericPfx ? (rowParts[11] ?? '') : (rowParts.slice(11).join(' ') || rowParts[11] || ''),
       vrf,
       afi,
       section,
@@ -84,18 +106,19 @@ export function normalizeBgpSummaryPayload(data: {
 }): typeof data {
   const raw = typeof data.raw === 'string' ? data.raw : '';
   const fromApi = Array.isArray(data.neighbors) ? data.neighbors : [];
-  const needsReparsee =
-    raw.includes('Summary (VRF') &&
-    (fromApi.length === 0 ||
-      fromApi.some((n) => {
-        const state = String((n as { state?: unknown }).state ?? '');
-        const vrf = (n as { vrf?: unknown }).vrf;
-        const afi = (n as { afi?: unknown }).afi;
-        return !vrf || !afi || /\d+\s+\d+\s+N\/A/i.test(state);
-      }));
+  if (!raw.includes('Summary (VRF')) return data;
 
-  if (!needsReparsee) return data;
+  const needsReparse =
+    fromApi.length === 0 ||
+    fromApi.some((n) => {
+      const state = String((n as { state?: unknown }).state ?? '');
+      const vrf = (n as { vrf?: unknown }).vrf;
+      const afi = (n as { afi?: unknown }).afi;
+      return !vrf || !afi || /\d+\s+\d+\s+N\/A/i.test(state);
+    });
+
   const parsed = parseBgpSummaryNeighbors(raw);
   if (!parsed.length) return data;
+  if (!needsReparse && parsed.length <= fromApi.length) return data;
   return { ...data, neighbors: parsed };
 }

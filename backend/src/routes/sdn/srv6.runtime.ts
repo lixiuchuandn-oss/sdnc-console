@@ -24,6 +24,7 @@ import { parseBgpSummaryNeighbors } from '../../utils/parseBgpSummary';
 import { parseVrrpGroupsShow, parseVrrpInstancesShow } from '../../utils/parseVrrpShow';
 import {
   collectExpectedNeighbors,
+  findLiveNeighbor,
   isBgpSessionUp,
   normalizeNeighborIp,
   parseVrConfigJson,
@@ -71,7 +72,7 @@ export type Srv6TopologyRuntime = {
   hubAggregates: Record<string, Srv6DirectionTraffic>;
 };
 
-const norm = (a: unknown) => String(a ?? '').trim().split('/')[0]!.trim().toLowerCase();
+const norm = (a: unknown) => normalizeNeighborIp(String(a ?? '').trim().split('/')[0] || '');
 const s = (v: unknown) => String(v ?? '').trim();
 const CONCURRENCY = 4;
 
@@ -178,8 +179,7 @@ export const bgpFromExpectations = (
   for (const e of exps) {
     const raw = bgpRawByVr[e.vrUuid];
     if (raw == null) return 'unknown';
-    const want = normalizeNeighborIp(e.remoteIp);
-    const row = parseBgpSummaryNeighbors(raw).find((r) => normalizeNeighborIp(r.neighbor) === want);
+    const row = findLiveNeighbor(parseBgpSummaryNeighbors(raw), e.remoteIp);
     if (!row || !isBgpSessionUp(row.state)) return 'down';
     seen += 1;
   }
@@ -199,8 +199,7 @@ export const prefixReceivedFromExpectations = (
     if (e.slot && !String(e.slot).startsWith('pe')) continue;
     const raw = bgpRawByVr[e.vrUuid];
     if (raw == null) continue;
-    const want = normalizeNeighborIp(e.remoteIp);
-    const row = parseBgpSummaryNeighbors(raw).find((r) => normalizeNeighborIp(r.neighbor) === want);
+    const row = findLiveNeighbor(parseBgpSummaryNeighbors(raw), e.remoteIp);
     const rawPfx = String(row?.pfx_rcd ?? '').trim();
     if (!rawPfx || !/^\d+$/.test(rawPfx)) continue; // Idle/Active 等非数字 PfxRcd 不当 0
     const n = Number(rawPfx);
