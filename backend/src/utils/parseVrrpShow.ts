@@ -106,6 +106,21 @@ function vipLineInstalled(line: string): boolean {
   return /\bscope\s+global\s+set\b/i.test(line) || /\bset\s*$/i.test(line.trim());
 }
 
+function matchVipLine(
+  line: string,
+  inVirtualIpSection: boolean,
+): { ip: string; iface?: string } | null {
+  const withDev = /^\s*((?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?)\s+dev\s+(\S+)/i.exec(line);
+  if (withDev) return { ip: withDev[1]!, iface: withDev[2] };
+  const withMask = /^\s*((?:\d{1,3}\.){3}\d{1,3}\/\d{1,2})(?:\s|$)/i.exec(line);
+  if (withMask) return { ip: withMask[1]! };
+  if (inVirtualIpSection) {
+    const bare = /^\s*((?:\d{1,3}\.){3}\d{1,3})(?:\s+(?:scope\b|set\b)|\s*$)/i.exec(line);
+    if (bare) return { ip: bare[1]! };
+  }
+  return null;
+}
+
 export function parseVrrpInstancesShow(raw: string): ParsedVrrpInstance[] {
   const blocks = splitBlocks(raw, /^\s*VRRP Instance\s*=/i);
   return blocks.map((block) => {
@@ -119,11 +134,20 @@ export function parseVrrpInstancesShow(raw: string): ParsedVrrpInstance[] {
     const virtualIps: string[] = [];
     let vipSetCount = 0;
     let iface: string | null = null;
+    let inVirtualIpSection = false;
     for (const line of block.split('\n')) {
-      const vip = /^\s*((?:\d{1,3}\.){3}\d{1,3}\/\d{1,2})\s*(?:dev\s+(\S+))?/i.exec(line);
+      if (/^\s*Virtual\s+IP\s*=/i.test(line)) {
+        inVirtualIpSection = true;
+        continue;
+      }
+      if (/^\s*[A-Za-z][A-Za-z0-9 _-]*\s*=/.test(line)) {
+        inVirtualIpSection = false;
+        continue;
+      }
+      const vip = matchVipLine(line, inVirtualIpSection);
       if (!vip) continue;
-      virtualIps.push(vip[1]!);
-      if (vip[2]) iface = vip[2];
+      virtualIps.push(vip.ip);
+      if (vip.iface) iface = vip.iface;
       if (vipLineInstalled(line)) vipSetCount += 1;
     }
     const vipCount = virtualIps.length;

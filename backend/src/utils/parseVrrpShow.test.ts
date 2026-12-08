@@ -217,4 +217,54 @@ VRRP Sync Group = 1, MASTER
     expect(rows[0].scriptStatus).toBe('FAULT');
     expect(rows[0].trackedScripts).toEqual(['gw1', 'gw2']);
   });
+
+  it('parses maskless VIP lines from CE1/CE2 live output', () => {
+    const master = parseVrrpInstancesShow(`
+ VRRP Instance = 1
+   Sync group = 1
+   State = MASTER
+   Using src_ip = 12.1.1.1
+   Virtual Router ID = 1
+   Priority = 200
+   Preempt = enabled
+   Virtual IP = 1
+     12.1.1.254 dev GigabitEthernet0/8/0 scope global set
+`);
+    expect(master).toHaveLength(1);
+    expect(master[0].virtualIps).toEqual(['12.1.1.254']);
+    expect(master[0].interface).toBe('GigabitEthernet0/8/0');
+    expect(master[0].vipInstalled).toBe(true);
+    expect(master[0].anyVipInstalled).toBe(true);
+
+    const backup = parseVrrpInstancesShow(`
+ VRRP Instance = 1
+   Sync group = 1
+   State = BACKUP
+   Using src_ip = 12.1.1.2
+   Virtual Router ID = 1
+   Priority = 100
+   Preempt = enabled
+   Virtual IP = 1
+     12.1.1.254 dev GigabitEthernet0/8/0 scope global
+`);
+    expect(backup).toHaveLength(1);
+    expect(backup[0].virtualIps).toEqual(['12.1.1.254']);
+    expect(backup[0].interface).toBe('GigabitEthernet0/8/0');
+    expect(backup[0].vipInstalled).toBe(false);
+    expect(backup[0].anyVipInstalled).toBe(false);
+  });
+
+  it('does not misparse bare IPs under Unicast Peer while parsing bare VIPs under Virtual IP', () => {
+    const rows = parseVrrpInstancesShow(`
+ VRRP Instance = 1
+   State = MASTER
+   Virtual Router ID = 1
+   Unicast Peer = 1
+     12.1.1.2
+   Virtual IP = 1
+     12.1.1.254
+`);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].virtualIps).toEqual(['12.1.1.254']);
+  });
 });
