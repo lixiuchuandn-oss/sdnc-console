@@ -2,14 +2,13 @@ import { Router } from 'express';
 import { AppDataSource } from '../../config/database';
 import { ACLGroup } from '../../entities/vRouter/ACLGroup';
 import { ACLRule } from '../../entities/vRouter/ACLRule';
-import { VRConfig } from '../../entities/vRouter/VRConfig';
 import { ACLGroupBinding } from '../../entities/vRouter/ACLGroupBinding';
 import { In } from 'typeorm';
+import { saveDomainSliceToDB } from '../../services/vrouter/vrConfigDeploy';
 
 export const aclGroupRoutes = Router();
 const groupRepo = () => AppDataSource.getRepository(ACLGroup);
 const ruleRepo = () => AppDataSource.getRepository(ACLRule);
-const vrConfigRepo = () => AppDataSource.getRepository(VRConfig);
 const bindingRepo = () => AppDataSource.getRepository(ACLGroupBinding);
 
 /**
@@ -57,23 +56,8 @@ export const syncACLToVRConfig = async (vrId: string) => {
     });
   }
 
-  // 4. Update VRConfig
-  let vr = await vrConfigRepo().findOne({ where: { uuid: vrId } });
-  if (!vr) {
-    // If VR config doesn't exist, create it (assuming the VR exists in reality)
-    vr = vrConfigRepo().create({ uuid: vrId, config_json: '{}' });
-  }
-
-  let config: any = {};
-  try {
-    config = JSON.parse(vr.config_json);
-  } catch {}
-
-  config.acl = aclConfig;
-  vr.config_json = JSON.stringify(config);
-
-  await vrConfigRepo().save(vr);
-  return config;
+  // 4. 分域加锁写回 VRConfig
+  return saveDomainSliceToDB(vrId, { acl: aclConfig }, 'acl');
 };
 
 /**

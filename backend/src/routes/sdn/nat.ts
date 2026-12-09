@@ -9,6 +9,7 @@ import {
   mapDeployErrorToResponse,
 } from '../../services/vrouter/vrConfigDeploy';
 import { parseRangeInput, syncNatToVRConfig } from '../../services/vrouter/natSync';
+import { pickDomainDeploySlice } from '../../utils/vrConfigDomains';
 
 export const natRoutes = Router();
 
@@ -186,7 +187,7 @@ natRoutes.post('/deploy/push', async (req, res, next) => {
 
     let platformConfig: Record<string, unknown>;
     try {
-      platformConfig = await getVRConfigFromDB(String(vrId));
+      platformConfig = pickDomainDeploySlice(await getVRConfigFromDB(String(vrId)), 'nat');
     } catch (err: unknown) {
       const { status, body } = mapDeployErrorToResponse(err);
       res.status(status).json(body);

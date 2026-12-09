@@ -471,4 +471,83 @@ describe('vrConfigDeploy', () => {
     expect(bgp).toBeTruthy();
     expect(bgp?.message).toMatch(/2001:db8::9|设备多出|将覆盖/);
   });
+
+  it('applies driftPolicy symmetrically: nat/ipsec allow pure additions while blocking mutations; acl blocks additions too', () => {
+    const natDevice = { nat_address_group: [{ group_id: 1, range: ['10.0.0.0/24'], static_mapping: [] }] };
+    const natAddPlatform = {
+      nat_address_group: [
+        { group_id: 1, range: ['10.0.0.0/24'], static_mapping: [] },
+        { group_id: 2, range: ['10.0.1.0/24'], static_mapping: [] },
+      ],
+    };
+    expect(getBlockingDriftConflicts(detectDeployDrift(natDevice, natAddPlatform, 'nat'))).toEqual([]);
+
+    const natRemovePlatform = { nat_address_group: [{ group_id: 2, range: ['10.0.1.0/24'], static_mapping: [] }] };
+    expect(getBlockingDriftConflicts(detectDeployDrift(natDevice, natRemovePlatform, 'nat'))).toHaveLength(1);
+
+    const ipsecDevice = { ipsec: [{ ID: 'vpn-1', ike_remote_ip: '1.1.1.1' }] };
+    const ipsecAdd = {
+      ipsec: [
+        { ID: 'vpn-1', ike_remote_ip: '1.1.1.1' },
+        { ID: 'vpn-2', ike_remote_ip: '2.2.2.2' },
+      ],
+    };
+    expect(getBlockingDriftConflicts(detectDeployDrift(ipsecDevice, ipsecAdd, 'ipsec'))).toEqual([]);
+    expect(
+      getBlockingDriftConflicts(detectDeployDrift(ipsecDevice, { ipsec: [] }, 'ipsec')),
+    ).toHaveLength(1);
+
+    const aclDevice = { acl: [{ acl_id: 100, rule: [] }] };
+    const aclAdd = { acl: [{ acl_id: 100, rule: [] }, { acl_id: 200, rule: [] }] };
+    expect(getBlockingDriftConflicts(detectDeployDrift(aclDevice, aclAdd, 'acl'))).toHaveLength(1);
+  });
+
+  it('merges and checks drift for acl/nat interface bindings while leaving undeclared iface fields untouched', () => {
+    const device = {
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          ipv4_static: '10.1.1.1/24',
+          acl: [{ acl_id: 100, direction: 'in' }],
+          nat_outbound: [{ acl_id: 200 }],
+        },
+      ],
+    };
+    // 仅传顶层 acl，未声明接口 acl：不误清设备接口 acl 也不报接口漂移
+    const topOnlyPlatform = { acl: [{ acl_id: 100, rule: [] }] };
+    expect(getBlockingDriftConflicts(detectDeployDrift(device, topOnlyPlatform, 'acl'))).toEqual([]);
+    const topOnlyMerged = mergeDeviceWithPlatformSlice(device, topOnlyPlatform, 'acl');
+    expect((topOnlyMerged.interfaces_GigabitEthernet as Record<string, unknown>[])[0].acl).toEqual([
+      { acl_id: 100, direction: 'in' },
+    ]);
+
+    // 显式传接口解绑 acl: []：应拦截接口漂移且合并后删除接口 acl
+    const unbindPlatform = {
+      interfaces_GigabitEthernet: [{ name: 'GigabitEthernet0/7/0', acl: [] }],
+    };
+    const aclDrift = detectDeployDrift(device, unbindPlatform, 'acl');
+    expect(aclDrift).toHaveLength(1);
+    expect(aclDrift[0].key).toBe('interfaces_GigabitEthernet.acl');
+    const unbindMerged = mergeDeviceWithPlatformSlice(device, unbindPlatform, 'acl');
+    expect(
+      (unbindMerged.interfaces_GigabitEthernet as Record<string, unknown>[])[0].acl,
+    ).toBeUndefined();
+
+    // NAT nat_outbound 纯追加放行，删改拦截
+    const natAddPlatform = {
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          nat_outbound: [{ acl_id: 200 }, { acl_id: 201 }],
+        },
+      ],
+    };
+    expect(getBlockingDriftConflicts(detectDeployDrift(device, natAddPlatform, 'nat'))).toEqual([]);
+    const natClearPlatform = {
+      interfaces_GigabitEthernet: [{ name: 'GigabitEthernet 0/7/0', nat_outbound: [] }],
+    };
+    expect(
+      getBlockingDriftConflicts(detectDeployDrift(device, natClearPlatform, 'nat')),
+    ).toHaveLength(1);
+  });
 });

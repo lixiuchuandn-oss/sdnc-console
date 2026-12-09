@@ -7,7 +7,7 @@ import {
   formatConfigSemanticDiffs,
 } from '../../utils/configSemanticEqual';
 import { stitchForeignDomains, stripForeignDomains } from '../../utils/vrConfigDomains';
-import { withSqliteWriteLock } from '../../utils/sqliteWriteLock';
+import { vrConfigWriteLockKey, withSqliteWriteLock } from '../../utils/sqliteWriteLock';
 import { parseSrv6Baseline } from './srv6.baseline';
 import { listAliveContributionsForVr, recomputeVrEffectiveConfig } from './srv6.recompute';
 import { persistSrv6VrEffectiveConfig } from './srv6.sync';
@@ -164,7 +164,7 @@ export const reconcileSrv6Vr = async (
         item.repaired = true;
       }
       if (issue.code === 'ORPHAN_BASELINE_DRIFT' && contribs.length === 0 && baseline) {
-        await withSqliteWriteLock(`srv6-vr:${id}`, async () => {
+        await withSqliteWriteLock(vrConfigWriteLockKey(id), async () => {
           const row = await vrRepo().findOne({ where: { uuid: id } });
           if (!row) return;
           // 基线无邻域；缝上当前账本邻域（VRRP/ACL/NAT/IPsec），避免对账修复抹掉或复活旧基线邻域

@@ -1,9 +1,8 @@
 import { AppDataSource } from '../../config/database';
 import { NATAddressGroup } from '../../entities/vRouter/NATAddressGroup';
-import { VRConfig } from '../../entities/vRouter/VRConfig';
+import { saveDomainSliceToDB } from './vrConfigDeploy';
 
 const groupRepo = () => AppDataSource.getRepository(NATAddressGroup);
-const vrConfigRepo = () => AppDataSource.getRepository(VRConfig);
 
 export type NatAddressGroupDeviceRow = {
   group_id: number;
@@ -50,23 +49,7 @@ export const syncNatToVRConfig = async (vrId: string): Promise<Record<string, un
       }),
   }));
 
-  let vr = await vrConfigRepo().findOne({ where: { uuid: vrId } });
-  if (!vr) {
-    vr = vrConfigRepo().create({ uuid: vrId, config_json: '{}' });
-  }
-
-  let config: Record<string, unknown> = {};
-  try {
-    config = JSON.parse(vr.config_json) as Record<string, unknown>;
-  } catch {
-    config = {};
-  }
-
-  config.nat_address_group = natAddressGroup;
-  vr.config_json = JSON.stringify(config);
-  await vrConfigRepo().save(vr);
-
-  return config;
+  return saveDomainSliceToDB(vrId, { nat_address_group: natAddressGroup }, 'nat');
 };
 
 export const parseRangeInput = (input: unknown): string[] => {

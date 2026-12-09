@@ -1,7 +1,14 @@
 import {
+  VR_CONFIG_DOMAIN_SLICES,
+  collectDomainIfaceDriftTargets,
   freezeSrv6BaselineJson,
+  getDomainDeployTopKeys,
+  getDomainDriftPolicy,
+  getDomainIfaceFields,
+  mergeDomainIfaceFieldsOnOverlay,
   omitNonSrv6IfaceFields,
   overlayDomainSlice,
+  pickDomainDeploySlice,
   preserveDeviceForeignIfaceFieldsOnSrv6Overlay,
   stitchForeignDomains,
   stripForeignDomains,
@@ -222,5 +229,169 @@ describe('vrConfigDomains', () => {
       },
     ]) as Record<string, unknown>[];
     expect(out[0]).toEqual({ name: 'ge0', ipv4_static: '1.1.1.1/24' });
+  });
+
+  it('exposes split protectTopKeys/deployTopKeys/driftPolicy metadata per domain', () => {
+    expect(VR_CONFIG_DOMAIN_SLICES.nat.protectTopKeys).toEqual(['nat', 'nat_address_group']);
+    expect(getDomainDeployTopKeys('nat')).toEqual(['nat_address_group']);
+    expect(getDomainIfaceFields('nat')).toEqual(['nat', 'nat_outbound', 'nat_server']);
+    expect(getDomainIfaceFields('acl')).toEqual(['acl']);
+    expect(getDomainDriftPolicy('acl')).toBe('any_diff');
+    expect(getDomainDriftPolicy('vrrp')).toBe('any_diff');
+    expect(getDomainDriftPolicy('nat')).toBe('destructive_only');
+    expect(getDomainDriftPolicy('ipsec')).toBe('destructive_only');
+    expect(getDomainDriftPolicy('srv6')).toBe('destructive_only');
+  });
+
+  it('mergeDomainIfaceFieldsOnOverlay binds, unbinds, preserves unmentioned fields and matches loose names', () => {
+    const target: Record<string, unknown> = {
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          ipv4_static: '11.1.1.1/24',
+          vrrp: [{ vrid: 1 }],
+          acl: [{ acl_id: 99, direction: 'out' }],
+          nat_outbound: [{ acl_id: 50 }],
+        },
+        {
+          name: 'GigabitEthernet 0/8/0',
+          ipv4_static: '12.1.1.1/24',
+          acl: [{ acl_id: 88, direction: 'in' }],
+        },
+      ],
+    };
+
+    const platform: Record<string, unknown> = {
+      interfaces_GigabitEthernet: [
+        {
+          // 空白差异匹配 + 显式覆盖 acl + 保留 unmentioned 的 nat_outbound/vrrp/ipv4_static
+          name: 'GigabitEthernet0/7/0',
+          ipv4_static: '99.99.99.99/24',
+          acl: [{ acl_id: 200, direction: 'in' }],
+        },
+        {
+          // 显式传空数组解绑 acl
+          name: 'GigabitEthernet 0/8/0',
+          acl: [],
+        },
+        {
+          // 设备不存在该接口时不凭空创建残缺接口行
+          name: 'GigabitEthernet 0/9/0',
+          acl: [{ acl_id: 300, direction: 'in' }],
+        },
+      ],
+    };
+
+    mergeDomainIfaceFieldsOnOverlay(target, platform, 'acl');
+    const rows = target.interfaces_GigabitEthernet as Record<string, unknown>[];
+    expect(rows).toHaveLength(2);
+    expect(rows[0].ipv4_static).toBe('11.1.1.1/24');
+    expect(rows[0].vrrp).toEqual([{ vrid: 1 }]);
+    expect(rows[0].nat_outbound).toEqual([{ acl_id: 50 }]);
+    expect(rows[0].acl).toEqual([{ acl_id: 200, direction: 'in' }]);
+    expect(rows[1].acl).toBeUndefined();
+  });
+
+  it('collectDomainIfaceDriftTargets extracts only declared domain ifaceFields paired with device', () => {
+    const device = {
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          acl: [{ acl_id: 1, direction: 'in' }],
+          nat_outbound: [{ acl_id: 2 }],
+        },
+      ],
+    };
+    const platform = {
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet0/7/0',
+          acl: [],
+        },
+      ],
+    };
+    expect(collectDomainIfaceDriftTargets(device, platform, 'acl')).toEqual([
+      {
+        ifaceKey: 'interfaces_GigabitEthernet',
+        ifaceName: 'GigabitEthernet0/7/0',
+        field: 'acl',
+        deviceVal: [{ acl_id: 1, direction: 'in' }],
+        platformVal: [],
+      },
+    ]);
+  });
+
+  it('overlayDomainSlice updates non-srv6 iface fields cleanly and creates minimal iface row if absent', () => {
+    const existingDb = {
+      bgp: [{ asn: 65001 }],
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          ipv6_static: '2100::100/64',
+          acl: [{ acl_id: 1, direction: 'in' }],
+          vrrp: [{ vrid: 1 }],
+        },
+      ],
+    };
+
+    const next = overlayDomainSlice(
+      existingDb,
+      {
+        acl: [{ acl_id: 2 }],
+        interfaces_GigabitEthernet: [
+          { name: 'GigabitEthernet0/7/0', ipv6_static: '9999::1/64', acl: [] },
+          {
+            name: 'GigabitEthernet 0/9/0',
+            ipv4_static: '192.168.1.1/24',
+            acl: [{ acl_id: 2, direction: 'out' }],
+          },
+        ],
+      },
+      'acl',
+    );
+
+    expect(next.acl).toEqual([{ acl_id: 2 }]);
+    expect(next.bgp).toEqual([{ asn: 65001 }]);
+    const rows = next.interfaces_GigabitEthernet as Record<string, unknown>[];
+    expect(rows[0].ipv6_static).toBe('2100::100/64');
+    expect(rows[0].vrrp).toEqual([{ vrid: 1 }]);
+    expect(rows[0].acl).toBeUndefined();
+    expect(rows[1]).toEqual({
+      name: 'GigabitEthernet 0/9/0',
+      acl: [{ acl_id: 2, direction: 'out' }],
+    });
+  });
+
+  it('pickDomainDeploySlice extracts only deployTopKeys via deep clone without leaking iface or foreign keys', () => {
+    const dbConfig = {
+      bgp: [{ asn: 65001 }],
+      nat: [{ name: 'device-nat' }],
+      nat_address_group: [{ group_id: 1, range: ['10.0.0.0/24'], static_mapping: [] }],
+      acl: [{ acl_id: 100, rule: [{ rule_id: 1 }] }],
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          nat_outbound: [{ acl_id: 200 }],
+          acl: [{ acl_id: 100, direction: 'in' }],
+        },
+      ],
+    };
+
+    const natSlice = pickDomainDeploySlice(dbConfig, 'nat');
+    expect(natSlice).toEqual({
+      nat_address_group: [{ group_id: 1, range: ['10.0.0.0/24'], static_mapping: [] }],
+    });
+    expect(natSlice.nat).toBeUndefined();
+    expect(natSlice.bgp).toBeUndefined();
+    expect(natSlice.interfaces_GigabitEthernet).toBeUndefined();
+
+    // 确认返回为深拷贝，篡改返回不影响原配置
+    ((natSlice.nat_address_group as Record<string, unknown>[])[0].range as string[]).push('1.2.3.4');
+    expect(dbConfig.nat_address_group[0].range).toEqual(['10.0.0.0/24']);
+
+    expect(pickDomainDeploySlice(dbConfig, 'acl')).toEqual({
+      acl: [{ acl_id: 100, rule: [{ rule_id: 1 }] }],
+    });
+    expect(pickDomainDeploySlice(dbConfig, 'ipsec')).toEqual({});
   });
 });

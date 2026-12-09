@@ -7,6 +7,7 @@ import {
   mapDeployErrorToResponse,
 } from '../../services/vrouter/vrConfigDeploy';
 import { syncACLToVRConfig, syncGroupToVRs } from './aclGroups';
+import { pickDomainDeploySlice } from '../../utils/vrConfigDomains';
 
 export const aclRoutes = Router();
 const repo = () => AppDataSource.getRepository(ACLRule);
@@ -119,7 +120,7 @@ aclRoutes.post('/deploy/push', async (req, res, next) => {
       const result = await pushVRConfig({
         vrId,
         domain: 'acl',
-        platformConfig: fullConfig,
+        platformConfig: pickDomainDeploySlice(fullConfig ?? {}, 'acl'),
         acknowledgeDrift,
       });
       res.json({

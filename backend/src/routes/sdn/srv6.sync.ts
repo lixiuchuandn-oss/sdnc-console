@@ -4,7 +4,7 @@ import { VRConfig } from '../../entities/vRouter/VRConfig';
 import type { Srv6EndpointSlot } from '../../entities/vRouter/srv6Tunnel.types';
 import { configBusinessEqual } from '../../utils/configSemanticEqual';
 import { stitchForeignDomains, stripForeignDomains } from '../../utils/vrConfigDomains';
-import { withSqliteWriteLock } from '../../utils/sqliteWriteLock';
+import { vrConfigWriteLockKey, withSqliteWriteLock } from '../../utils/sqliteWriteLock';
 import { captureSrv6BaselinesForTunnel } from './srv6.baseline';
 import { mergeBaselineWithContributions } from './srv6.merge';
 import { listAliveContributionsForVr, recomputeVrEffectiveConfig } from './srv6.recompute';
@@ -37,7 +37,7 @@ export const tunnelEndpointRefs = (tunnel: SRv6Tunnel) => [
 export const persistSrv6VrEffectiveConfig = async (
   vrUuid: string,
 ): Promise<Record<string, unknown>> => {
-  return withSqliteWriteLock(`srv6-vr:${vrUuid}`, async () => {
+  return withSqliteWriteLock(vrConfigWriteLockKey(vrUuid), async () => {
     const effective = await recomputeVrEffectiveConfig(vrUuid);
     const record = await vrRepo().findOne({ where: { uuid: vrUuid } });
     if (!record) {

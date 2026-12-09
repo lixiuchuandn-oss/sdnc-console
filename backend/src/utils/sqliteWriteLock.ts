@@ -1,12 +1,18 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { AppDataSource } from '../config/database';
 
 /** SQLite 单写入端：所有 inventory / upload-task 写操作串行，避免并行 transaction 触发 COMMIT 失败 */
 const SQLITE_SERIAL_WRITE_KEY = '__sqlite_serial_writes__';
 
+type HeldLockToken = { active: boolean };
 const writeChains = new Map<string, Promise<void>>();
+const heldLocks = new AsyncLocalStorage<Map<string, HeldLockToken>>();
+
+export const vrConfigWriteLockKey = (vrId: string): string =>
+  `vr-config:${String(vrId || '').trim()}`;
 
 export function isSqliteDb(): boolean {
-  return AppDataSource.options.type === 'sqlite';
+  return AppDataSource?.options?.type === 'sqlite';
 }
 
 export function isSqliteTransactionError(e: unknown): boolean {
@@ -28,6 +34,11 @@ export function isSqliteTransactionError(e: unknown): boolean {
 
 export async function withSqliteWriteLock<T>(logicalKey: string, fn: () => Promise<T>): Promise<T> {
   const lockKey = isSqliteDb() ? SQLITE_SERIAL_WRITE_KEY : logicalKey;
+  const currentHeld = heldLocks.getStore();
+  if (currentHeld?.get(lockKey)?.active) {
+    return fn();
+  }
+
   const prev = writeChains.get(lockKey) ?? Promise.resolve();
   let release!: () => void;
   const next = new Promise<void>((resolve) => {
@@ -36,9 +47,14 @@ export async function withSqliteWriteLock<T>(logicalKey: string, fn: () => Promi
   const chained = prev.then(() => next);
   writeChains.set(lockKey, chained);
   await prev;
+
+  const token: HeldLockToken = { active: true };
+  const nextHeld = new Map(currentHeld ?? []);
+  nextHeld.set(lockKey, token);
   try {
-    return await fn();
+    return await heldLocks.run(nextHeld, fn);
   } finally {
+    token.active = false;
     release();
     if (writeChains.get(lockKey) === chained) writeChains.delete(lockKey);
   }

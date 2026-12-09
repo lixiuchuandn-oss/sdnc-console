@@ -155,8 +155,8 @@
    - 已新建公共模块 `backend/src/utils/vrConfigDomains.ts`（配置域注册表 + `stripForeignDomains` / `stitchForeignDomains` / `omitNonSrv6IfaceFields` / `preserveDeviceForeignIfaceFieldsOnSrv6Overlay` / `overlayDomainSlice` / `freezeSrv6BaselineJson`），并保留 `stripVrrpOwnedFields.ts` 兼容封装。
    - 已更新 `vrConfigDeploy.ts`、`srv6.baseline.ts`、`srv6.merge.ts`、`srv6.reconcile.ts`、`srv6.sync.ts`、`srv6.delete.ts` 及对应单测。
    - 已通过 `vrConfigDomains.test.ts`、`vrConfigDeploy*.test.ts`、`stripVrrpOwnedFields.test.ts`、`srv6.reconcile.test.ts`、`ibrHaGroupService.test.ts` 与 `tsc --noEmit` 门禁。
-2. **阶段二 · 公共层并列多域对称化（推荐在任一新域转生产前实施）**
-   - 详见第 7 节「并列多域对称性分析与 Phase 2 演进路线」。
+2. **阶段二 · 公共层并列多域对称化（已完成）**
+   - 注册表拆出 `protectTopKeys` / `deployTopKeys` / `ifaceFields` / `driftPolicy`，抽象通用接口行级合并、漂移检测与分域回写原语，统一 `vr-config:<vrId>` 可重入写锁并收口 NAT / ACL / IPsec 写库与删除路径（详见第 7 节）。
 3. **阶段三 · 未转生产模块各自内聚收口（按模块转生产节奏推进）**
    - 当 NAT、ACL、IPsec 准备转生产时：① 在注册表核对并补齐精确的接口行内字段名（与最新设备侧 `interfaces.lua` 对齐）；② 各业务模块自行补全“关系表意图 ↔ 设备实时切片”的增删改闭环与对账能力。
 
@@ -190,10 +190,16 @@
 > [!NOTE]
 > 对差异 #3（真源模型）的补充说明：`stripForeignDomains` / `stitchForeignDomains` 目前签名限定 `ownerDomain: 'srv6'` 是合理的——仅 SRv6 因与底座共享接口/BGP/VRF/路由而需要基线快照与增量叠加；ACL、NAT、IPsec 的唯一真源就是各自的关系表（`acl_groups`/`acl_rules`、`nat_address_groups`/`nat_static_mappings`、`ipsec_vpns`），无需引入 `*BaselineJson`。
 
-### 7.3 Phase 2 公共层对称化改进清单
+### 7.3 Phase 2 公共层对称化改进清单（已完成）
 
-在 ACL / NAT / IPsec 任一模块启动转生产改造前，优先按以下 3 项补齐公共层：
+Phase 2 已完成以下 3 项公共层改造并通过全量后端回归验证：
 
-1. **升级统一注册表结构**：在 `VR_CONFIG_DOMAIN_SLICES` 中为每个域显式区分 `deployTopKeys`（本域托管下发的顶层 key）、`protectTopKeys`（邻域隔离保护边界）、`ifaceFields`（接口行内字段）与 `driftPolicy`（`'any_diff'` 如顺序敏感的 ACL vs `'destructive_only'` 如 SRv6 / NAT / IPsec），并移除 `vrConfigDeploy.ts` 中的 `NAT_SLICE_KEYS` 等特判常量。
-2. **抽象通用接口行级切片引擎**：将“按 `ifaceFields` 在 `interfaces_*` / `subinterfaces_*` 行上定点合并、漂移比对、分域回写”泛化为所有业务域共用的公共原语，避免 ACL / NAT 接入接口绑定时像 HA VRRP 那样依赖 `preMergedConfig` 特例通道。
-3. **统一收口共享表写入与行锁**：将 `ipsec.ts` 中残留的全量 `saveVRConfigToDB` 迁移到 `saveDomainSliceToDB`（同时修复删除路径吞错与漂移确认语义），并为 `saveDomainSliceToDB`、`natSync.ts`、`aclGroups.ts` 等所有读写 `vr_config.config_json` 的入口统一加上同一把 `vr-config:${vrId}` 写锁。
+1. **升级统一注册表结构（已完成）**：在 `VR_CONFIG_DOMAIN_SLICES`（`backend/src/utils/vrConfigDomains.ts`）为每个非 SRv6 域显式区分 `deployTopKeys`、`protectTopKeys`、`ifaceFields` 与 `driftPolicy`（`'any_diff'` 如顺序敏感的 ACL / VRRP；`'destructive_only'` 如 SRv6 / NAT / IPsec），移除 `vrConfigDeploy.ts` 中的 `NAT_SLICE_KEYS` 等特判常量，`detectDeployDrift` 统一按 `getDomainDriftPolicy(domain)` 判定漂移拦截粒度。
+2. **抽象通用接口行级切片引擎（已完成）**：在 `backend/src/utils/vrConfigDomains.ts` 与 `vrConfigDeploy.ts` 落地 `mergeDomainIfaceFieldsOnOverlay`、`collectDomainIfaceDriftTargets` 与对称版 `overlayDomainSlice`：按 `ifaceFields` 在 `interfaces_*` / `subinterfaces_*` 行上支持全业务域的显式绑定、空值解绑、未声明字段零误伤保留，以及接口行级漂移告警与无外域倒灌回写。同时提供 `pickDomainDeploySlice`：由于 ACL / NAT / IPsec 当前仅托管顶层 key，网关读库兜底与路由（`acl.ts` / `nat.ts` / `ipsec.ts`）统一经 `pickDomainDeploySlice` 提取顶层意图切片，接口行切片引擎仅在调用方**显式传入接口行**时生效（Phase 3 模块接入接口绑定时启用），避免库内镜像的接口字段被误当成平台意图复活至设备。
+3. **统一收口共享表写入与行锁（已完成）**：在 `backend/src/utils/sqliteWriteLock.ts` 增加基于 `AsyncLocalStorage` 的同上下文重入保护（每次持锁生成独立 `{ active: boolean }` token 并在 `finally` 释放前显式失效，杜绝锁内派生的异步后台任务泄漏锁权绕过后续排队写者）与统一锁键 `vrConfigWriteLockKey(vrId)`（`vr-config:<vrId>`），统一用于 `saveVRConfigToDB`、`saveDomainSliceToDB` 及 SRv6 账本写路径；将 `natSync.ts`、`aclGroups.ts` 与 `ipsec.ts` 中残留的无锁/整行 `saveVRConfigToDB` 收口至 `saveDomainSliceToDB`，并抽取出 `removeIpsecTunnelFromVr`（携带 `acknowledgeDrift: true`，异常显式抛出、未清理干净前不删除实体）。
+
+**Phase 2 覆盖单测与门禁映射**：
+- 写锁与重入：`backend/src/utils/sqliteWriteLock.test.ts`
+- 注册表拆分与接口切片原语：`backend/src/utils/vrConfigDomains.test.ts`
+- 下发策略对称性与接口漂移：`backend/src/services/vrouter/vrConfigDeploy.test.ts`、`backend/src/services/vrouter/vrConfigDeploy.persist.test.ts`
+- NAT / ACL / IPsec 分域收口与删除抛错：`backend/src/services/vrouter/domainSyncIsolation.test.ts`、`backend/src/services/vrouter/natSync.test.ts`

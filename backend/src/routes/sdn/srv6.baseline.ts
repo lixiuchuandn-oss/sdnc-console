@@ -3,7 +3,7 @@ import { AppDataSource } from '../../config/database';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
 import type { Srv6EndpointSlot } from '../../entities/vRouter/srv6Tunnel.types';
 import { freezeSrv6BaselineJson, stripForeignDomains } from '../../utils/vrConfigDomains';
-import { withSqliteWriteLock } from '../../utils/sqliteWriteLock';
+import { vrConfigWriteLockKey, withSqliteWriteLock } from '../../utils/sqliteWriteLock';
 import { listAliveContributionsForVr } from './srv6.recompute';
 
 const vrRepo = () => AppDataSource.getRepository(VRConfig);
@@ -26,7 +26,7 @@ export const captureSrv6BaselinesForTunnel = async (
 ): Promise<void> => {
   const now = new Date();
   for (const { slot, vrId } of endpoints) {
-    await withSqliteWriteLock(`srv6-vr:${vrId}`, async () => {
+    await withSqliteWriteLock(vrConfigWriteLockKey(vrId), async () => {
       const record = await vrRepo().findOne({ where: { uuid: vrId } });
       if (!record?.config_json) {
         const err = new Error(`${slotLabel(slot)}：对应 VR 配置不存在，无法捕获 SRv6 基线`);
@@ -77,7 +77,7 @@ export const resetSrv6BaselineWhenNoTunnels = async (vrUuid: string): Promise<bo
   const id = String(vrUuid || '').trim();
   if (!id) return false;
 
-  return withSqliteWriteLock(`srv6-vr:${id}`, async () => {
+  return withSqliteWriteLock(vrConfigWriteLockKey(id), async () => {
     const alive = await listAliveContributionsForVr(id);
     if (alive.length > 0) return false;
 

@@ -8,11 +8,12 @@ import {
   normalizeIpsecSliceForDevice,
   pushVRConfig,
   sanitizeConfig,
-  saveVRConfigToDB,
+  saveDomainSliceToDB,
   stripMeta,
   mapDeployErrorToResponse,
 } from '../../services/vrouter/vrConfigDeploy';
 import { VRCacheExtended } from '../../entities/vRouter/VRCacheExtended';
+import { pickDomainDeploySlice } from '../../utils/vrConfigDomains';
 
 export const ipsecRoutes = Router();
 const repo = () => AppDataSource.getRepository(IPsecVPN);
@@ -557,7 +558,7 @@ ipsecRoutes.put('/:id', async (req, res, next) => {
     currentConfig.ipsec.push(newIpsecItem);
 
     // Save Local VR
-    await saveVRConfigToDB(localVrId, currentConfig);
+    currentConfig = await saveDomainSliceToDB(localVrId, { ipsec: currentConfig.ipsec }, 'ipsec');
     sendProgress(2, '本端VR配置已保存 (Skip Push)');
 
     if (peerVrId) {
@@ -622,7 +623,7 @@ ipsecRoutes.put('/:id', async (req, res, next) => {
         }
         peerConfig.ipsec.push(peerIpsecItem);
 
-        await saveVRConfigToDB(peerVrId, peerConfig);
+        peerConfig = await saveDomainSliceToDB(peerVrId, { ipsec: peerConfig.ipsec }, 'ipsec');
         sendProgress(4, '对端VR配置已保存 (Skip Push)');
       } catch (err: any) {
         sendError(500, `Failed to update peer VR: ${err.message}`);
@@ -683,6 +684,34 @@ ipsecRoutes.put('/:id', async (req, res, next) => {
   }
 });
 
+/**
+ * 从指定 VR 撤销单条 IPsec 隧道并下发设备（显式确认删除漂移，任一失败均向上抛错）。
+ */
+export const removeIpsecTunnelFromVr = async (
+  vrId: string,
+  name: string,
+): Promise<{ changed: boolean }> => {
+  const record = await vrConfigRepo().findOne({ where: { uuid: vrId } });
+  if (!record || !record.config_json) return { changed: false };
+  const config = JSON.parse(record.config_json) as Record<string, unknown>;
+  if (!Array.isArray(config.ipsec)) return { changed: false };
+
+  const nextIpsec = config.ipsec.filter(
+    (item: any) => String(item.ID || item.name || item.ipsec_name) !== String(name),
+  );
+  if (nextIpsec.length === config.ipsec.length) return { changed: false };
+
+  console.log(`[IPSEC] Removing ${name} from VR ${vrId}`);
+  await pushVRConfig({
+    vrId,
+    domain: 'ipsec',
+    platformConfig: { ipsec: nextIpsec },
+    acknowledgeDrift: true,
+  });
+  console.log(`[IPSEC] Pushed removal update to VR ${vrId}`);
+  return { changed: true };
+};
+
 // Delete IPsec VPN
 ipsecRoutes.delete('/:id', async (req, res) => {
   try {
@@ -703,82 +732,23 @@ ipsecRoutes.delete('/:id', async (req, res) => {
 
     console.log(`[IPSEC] Deleting VPN: ${name} (${id})`);
 
-    // 2. Remove from Local VR Config (DB Cache)
+    // 2. Remove from Local & Peer VR (设备下发失败时直接中止，不删除平台实体以便幂等重试)
     if (localVrId) {
-      try {
-        const localRecord = await vrConfigRepo().findOne({ where: { uuid: localVrId } });
-        if (localRecord && localRecord.config_json) {
-          const config = JSON.parse(localRecord.config_json);
-          if (config.ipsec && Array.isArray(config.ipsec)) {
-            const initialLength = config.ipsec.length;
-            config.ipsec = config.ipsec.filter(
-              (item: any) => String(item.ID || item.name || item.ipsec_name) !== String(name),
-            );
-
-            if (config.ipsec.length !== initialLength) {
-              console.log(`[IPSEC] Removed ${name} from Local VR ${localVrId}`);
-
-              try {
-                await pushVRConfig({
-                  vrId: localVrId,
-                  domain: 'ipsec',
-                  platformConfig: config,
-                });
-                console.log(`[IPSEC] Pushed update to Local VR ${localVrId}`);
-              } catch (pushErr) {
-                console.error(`[IPSEC] Failed to push to Local VR ${localVrId}`, pushErr);
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.error(`[IPSEC] Failed to update Local VR ${localVrId} config`, e);
-        // Continue deleting entity even if config update fails?
-        // Better to fail soft or warn? We should try to ensure consistency.
-      }
+      await removeIpsecTunnelFromVr(localVrId, name);
+    }
+    if (peerVrId && peerVrId !== localVrId) {
+      await removeIpsecTunnelFromVr(peerVrId, name);
     }
 
-    // 3. Remove from Peer VR Config (DB Cache)
-    if (peerVrId) {
-      try {
-        const peerRecord = await vrConfigRepo().findOne({ where: { uuid: peerVrId } });
-        if (peerRecord && peerRecord.config_json) {
-          const config = JSON.parse(peerRecord.config_json);
-          if (config.ipsec && Array.isArray(config.ipsec)) {
-            const initialLength = config.ipsec.length;
-            config.ipsec = config.ipsec.filter(
-              (item: any) => String(item.ID || item.name || item.ipsec_name) !== String(name),
-            );
-
-            if (config.ipsec.length !== initialLength) {
-              console.log(`[IPSEC] Removed ${name} from Peer VR ${peerVrId}`);
-
-              try {
-                await pushVRConfig({
-                  vrId: peerVrId,
-                  domain: 'ipsec',
-                  platformConfig: config,
-                });
-                console.log(`[IPSEC] Pushed update to Peer VR ${peerVrId}`);
-              } catch (pushErr) {
-                console.error(`[IPSEC] Failed to push to Peer VR ${peerVrId}`, pushErr);
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.error(`[IPSEC] Failed to update Peer VR ${peerVrId} config`, e);
-      }
-    }
-
-    // 4. Delete Entity
+    // 3. Delete Entity
     await repo().remove(vpn);
     console.log(`[IPSEC] Deleted IPsec VPN entity: ${id}`);
 
     res.json({ message: 'Deleted successfully' });
-  } catch (e: any) {
+  } catch (e: unknown) {
     console.error(`[IPSEC] Delete failed`, e);
-    res.status(500).json({ message: e.message });
+    const { status, body } = mapDeployErrorToResponse(e);
+    res.status(status).json(body);
   }
 });
 
@@ -1000,7 +970,7 @@ ipsecRoutes.post('/', async (req, res, next) => {
       return;
     }
 
-    await saveVRConfigToDB(localVrId, currentConfig);
+    currentConfig = await saveDomainSliceToDB(localVrId, { ipsec: currentConfig.ipsec }, 'ipsec');
     sendProgress(2, '本端VR配置已保存 (Skip Push)');
 
     if (peerVrId) {
@@ -1094,7 +1064,7 @@ ipsecRoutes.post('/', async (req, res, next) => {
         }
         peerConfig.ipsec.push(peerIpsecItem);
 
-        await saveVRConfigToDB(peerVrId, peerConfig);
+        peerConfig = await saveDomainSliceToDB(peerVrId, { ipsec: peerConfig.ipsec }, 'ipsec');
         sendProgress(4, '对端VR配置已保存 (Skip Push)');
       } catch (err: any) {
         console.error(`[IPSEC] Failed to apply configuration to peer VR`, { peerVrId, name }, err);
@@ -1217,7 +1187,7 @@ ipsecRoutes.post('/deploy/push', async (req: Request, res: Response, _next: Next
     const result = await pushVRConfig({
       vrId,
       domain: 'ipsec',
-      platformConfig: config,
+      platformConfig: pickDomainDeploySlice(config, 'ipsec'),
       acknowledgeDrift,
     });
 

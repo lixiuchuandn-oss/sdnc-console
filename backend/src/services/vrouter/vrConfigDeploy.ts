@@ -10,11 +10,17 @@ import {
 import { logger } from '../../utils/logger';
 import {
   SRV6_FOREIGN_TOP_KEYS,
+  collectDomainIfaceDriftTargets,
+  getDomainDeployTopKeys,
+  getDomainDriftPolicy,
   isIfaceArrayKey,
+  mergeDomainIfaceFieldsOnOverlay,
   omitNonSrv6IfaceFields,
   overlayDomainSlice,
+  pickDomainDeploySlice,
   preserveDeviceForeignIfaceFieldsOnSrv6Overlay,
 } from '../../utils/vrConfigDomains';
+import { vrConfigWriteLockKey, withSqliteWriteLock } from '../../utils/sqliteWriteLock';
 import { vrController } from './vrController';
 
 const deployLog = logger.child('VR-Config-Deploy');
@@ -30,9 +36,6 @@ export const SRV6_CONTRIBUTION_INTRODUCED_TOP_KEYS: ReadonlyArray<{
   key: string;
   empty: unknown;
 }> = [{ key: 'ipv6_route', empty: [] }];
-
-/** NAT 域仅同步平台管理的 nat_address_group */
-const NAT_SLICE_KEYS = ['nat_address_group'] as const;
 
 const META_KEYS = CONFIG_META_KEYS;
 
@@ -156,41 +159,46 @@ export const getVRConfigFromDB = async (uuid: string): Promise<VrConfigJson> => 
 };
 
 export const saveVRConfigToDB = async (uuid: string, config: VrConfigJson): Promise<void> => {
-  let record = await vrConfigRepo().findOne({ where: { uuid } });
-  const jsonStr = JSON.stringify(config);
+  await withSqliteWriteLock(vrConfigWriteLockKey(uuid), async () => {
+    let record = await vrConfigRepo().findOne({ where: { uuid } });
+    const jsonStr = JSON.stringify(config);
 
-  if (record) {
-    record.config_json = jsonStr;
+    if (record) {
+      record.config_json = jsonStr;
+      await vrConfigRepo().save(record);
+      return;
+    }
+
+    record = vrConfigRepo().create({ uuid, config_json: jsonStr });
     await vrConfigRepo().save(record);
-    return;
-  }
-
-  record = vrConfigRepo().create({ uuid, config_json: jsonStr });
-  await vrConfigRepo().save(record);
+  });
 };
 
 export const saveDomainSliceToDB = async (
   uuid: string,
   merged: VrConfigJson,
   domain: Exclude<VrConfigDeployDomain, 'vrrp'>,
-): Promise<void> => {
-  let record = await vrConfigRepo().findOne({ where: { uuid } });
-  if (!record) {
-    record = vrConfigRepo().create({ uuid, config_json: JSON.stringify(merged) });
-    await vrConfigRepo().save(record);
-    return;
-  }
-  let existingDb: VrConfigJson = {};
-  try {
-    const parsed = JSON.parse(record.config_json) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      existingDb = parsed as VrConfigJson;
+): Promise<VrConfigJson> => {
+  return withSqliteWriteLock(vrConfigWriteLockKey(uuid), async () => {
+    let record = await vrConfigRepo().findOne({ where: { uuid } });
+    let existingDb: VrConfigJson = {};
+    if (record) {
+      try {
+        const parsed = JSON.parse(record.config_json) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existingDb = parsed as VrConfigJson;
+        }
+      } catch {
+        existingDb = {};
+      }
+    } else {
+      record = vrConfigRepo().create({ uuid, config_json: '{}' });
     }
-  } catch {
-    existingDb = {};
-  }
-  record.config_json = JSON.stringify(overlayDomainSlice(existingDb, merged, domain));
-  await vrConfigRepo().save(record);
+    const nextDb = overlayDomainSlice(existingDb, merged, domain);
+    record.config_json = JSON.stringify(nextDb);
+    await vrConfigRepo().save(record);
+    return nextDb;
+  });
 };
 
 /** 从 CSMCTL 读取设备当前配置（下发底稿） */
@@ -209,13 +217,8 @@ export const getVRConfigFromDevice = async (uuid: string): Promise<VrConfigJson>
   return stripMeta(data);
 };
 
-const domainSliceKey = (domain: VrConfigDeployDomain): string | null => {
-  if (domain === 'srv6' || domain === 'vrrp') return null;
-  return domain;
-};
-
 /**
- * 以设备配置为底稿，仅覆盖本域 slice，保留其它域与未纳管字段。
+ * 以设备配置为底稿，仅覆盖本域 slice（顶层 + 接口行内字段），保留其它域与未纳管字段。
  */
 export const mergeDeviceWithPlatformSlice = (
   deviceConfig: VrConfigJson,
@@ -246,25 +249,16 @@ export const mergeDeviceWithPlatformSlice = (
     return result;
   }
 
-  if (domain === 'nat') {
-    for (const key of NAT_SLICE_KEYS) {
-      if (!Object.prototype.hasOwnProperty.call(platformConfig, key)) continue;
-      result[key] = deepClone(platformConfig[key]);
-    }
-    return result;
-  }
-
-  const sliceKey = domainSliceKey(domain);
-  if (!sliceKey) return result;
-
-  if (Object.prototype.hasOwnProperty.call(platformConfig, sliceKey)) {
-    let slice = deepClone(platformConfig[sliceKey]);
-    if (domain === 'ipsec') {
+  for (const key of getDomainDeployTopKeys(domain)) {
+    if (!Object.prototype.hasOwnProperty.call(platformConfig, key)) continue;
+    let slice = deepClone(platformConfig[key]);
+    if (domain === 'ipsec' && key === 'ipsec') {
       slice = normalizeIpsecSliceForDevice(slice);
     }
-    result[sliceKey] = slice;
+    result[key] = slice;
   }
 
+  mergeDomainIfaceFieldsOnOverlay(result, platformConfig, domain);
   return result;
 };
 
@@ -284,10 +278,12 @@ export const getOverlayKeysForDomain = (
     }
     return keys;
   }
-  if (domain === 'nat') {
-    return NAT_SLICE_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(platform, k));
+  if (domain === 'vrrp') {
+    return [...getDomainDeployTopKeys('vrrp')];
   }
-  return [domain];
+  return getDomainDeployTopKeys(domain).filter((k) =>
+    Object.prototype.hasOwnProperty.call(platform, k),
+  );
 };
 
 const srv6IntroducedEmpty = (key: string): unknown | undefined => {
@@ -320,6 +316,7 @@ export const detectDeployDrift = (
 ): VrConfigDriftConflict[] => {
   const conflicts: VrConfigDriftConflict[] = [];
   const overlayKeys = getOverlayKeysForDomain(domain, platform);
+  const driftPolicy = getDomainDriftPolicy(domain);
 
   for (const key of overlayKeys) {
     const platformHasKey = Object.prototype.hasOwnProperty.call(platform, key);
@@ -335,7 +332,7 @@ export const detectDeployDrift = (
     if (isConfigValueEmpty(deviceVal)) continue;
 
     const diffs = diffConfigSemantic(deviceNorm, platformNorm);
-    if (domain === 'srv6' && !hasDestructiveSemanticDiff(diffs)) {
+    if (driftPolicy === 'destructive_only' && !hasDestructiveSemanticDiff(diffs)) {
       continue;
     }
 
@@ -355,6 +352,32 @@ export const detectDeployDrift = (
       key,
       message: detail ? `${head}：${detail}` : head,
     });
+  }
+
+  if (domain !== 'srv6') {
+    for (const target of collectDomainIfaceDriftTargets(device, platform, domain)) {
+      if (isConfigValueEmpty(target.deviceVal)) continue;
+      if (jsonConfigEqual(target.deviceVal, target.platformVal)) continue;
+
+      const diffs = diffConfigSemantic(target.deviceVal, target.platformVal);
+      if (driftPolicy === 'destructive_only' && !hasDestructiveSemanticDiff(diffs)) {
+        continue;
+      }
+
+      const detail = diffs.length
+        ? formatConfigSemanticDiffs(diffs, {
+            leftLabel: '设备',
+            rightLabel: '平台意图',
+            limit: 4,
+          })
+        : '';
+      const head = `设备接口「${target.ifaceName}」上的「${target.field}」与平台意图不一致，下发将覆盖设备侧历史策略`;
+      conflicts.push({
+        kind: 'DOMAIN_OVERWRITE',
+        key: `${target.ifaceKey}.${target.field}`,
+        message: detail ? `${head}：${detail}` : head,
+      });
+    }
   }
 
   return conflicts;
@@ -397,7 +420,9 @@ export const inspectDeployDrift = async (options: {
     platform = options.platformConfig;
   } else {
     try {
-      platform = await getVRConfigFromDB(options.vrId);
+      const dbConfig = await getVRConfigFromDB(options.vrId);
+      platform =
+        options.domain === 'srv6' ? dbConfig : pickDomainDeploySlice(dbConfig, options.domain);
     } catch {
       platform = {};
     }
@@ -479,12 +504,21 @@ const persistAfterPush = async (
   merged: VrConfigJson,
   domain: VrConfigDeployDomain,
   preMergedConfig?: VrConfigJson,
+  platformConfig?: VrConfigJson | null,
 ): Promise<void> => {
   if (preMergedConfig || domain === 'vrrp') {
     await saveVRConfigToDB(vrId, merged);
     return;
   }
-  await saveDomainSliceToDB(vrId, merged, domain);
+  if (domain === 'srv6') {
+    await saveDomainSliceToDB(vrId, merged, 'srv6');
+    return;
+  }
+  const source = deepClone(platformConfig ?? merged);
+  if (domain === 'ipsec' && Object.prototype.hasOwnProperty.call(source, 'ipsec')) {
+    source.ipsec = normalizeIpsecSliceForDevice(source.ipsec);
+  }
+  await saveDomainSliceToDB(vrId, source, domain);
 };
 
 /**
@@ -531,11 +565,15 @@ export const pushVRConfig = async (options: PushVRConfigOptions): Promise<PushVR
       }
     }
 
-    const platform =
-      platformConfig ??
-      (await getVRConfigFromDB(vrId).catch(() => {
+    let platform: VrConfigJson;
+    if (platformConfig) {
+      platform = platformConfig;
+    } else {
+      const dbConfig = await getVRConfigFromDB(vrId).catch(() => {
         throw new VrConfigDeployError(`缺少平台配置且平台库无记录：${vrId}`, 'PLATFORM_MISSING');
-      }));
+      });
+      platform = domain === 'srv6' ? dbConfig : pickDomainDeploySlice(dbConfig, domain);
+    }
 
     deviceConfigForDrift = deviceConfig;
     platformForDrift = platform;
@@ -551,7 +589,9 @@ export const pushVRConfig = async (options: PushVRConfigOptions): Promise<PushVR
   const cleanConfig = sanitizeConfig(stripMeta(deepClone(merged)));
 
   if (skipPush) {
-    if (persistPlatform) await persistAfterPush(vrId, merged, domain, preMergedConfig);
+    if (persistPlatform) {
+      await persistAfterPush(vrId, merged, domain, preMergedConfig, platformForDrift);
+    }
     return { status: 'skipped', mergedConfig: merged, driftWarnings };
   }
 
@@ -560,7 +600,9 @@ export const pushVRConfig = async (options: PushVRConfigOptions): Promise<PushVR
   const respData = updateResp.data || {};
   assertCsmUpdateSuccess(respData);
 
-  if (persistPlatform) await persistAfterPush(vrId, merged, domain, preMergedConfig);
+  if (persistPlatform) {
+    await persistAfterPush(vrId, merged, domain, preMergedConfig, platformForDrift);
+  }
   return {
     status: 'success',
     mergedConfig: merged,

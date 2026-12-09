@@ -1,35 +1,87 @@
 /**
- * VR 配置多业务域切片归属注册表与通用隔离原语（方案 A）。
+ * VR 配置多业务域切片归属注册表与通用隔离原语（方案 A · Phase 1 + Phase 2 并列多域对称化）。
  *
- * 将非 SRv6 邻域（HA VRRP / ACL / NAT / IPsec）的顶层 key 与接口行内字段集中在唯一注册表中：
- * - 基线冻结（freezeSrv6BaselineJson）与公式合并（merge）自动剥离邻域，不把邻域冻进 SRv6 基线；
- * - SRv6 对账（reconcile / sync）仅比对 SRv6 域；写回共享 config_json 时缝回邻域切片；
- * - 统一下发网关（vrConfigDeploy）在 SRv6 覆盖接口时保留设备全部邻域字段，且下发后仅按本域回写平台库。
+ * 将非 SRv6 业务域（HA VRRP / ACL / NAT / IPsec）的保护边界、托管下发边界、接口行内字段与漂移策略
+ * 集中在唯一注册表中，驱动基线剥离、账本对账缝合、统一下发双向切片合并、漂移检测与分域回写。
  */
 
 export type VrConfigSliceDomain = 'acl' | 'nat' | 'ipsec' | 'srv6' | 'vrrp';
+export type VrConfigNonSrv6Domain = Exclude<VrConfigSliceDomain, 'srv6'>;
+export type VrConfigDriftPolicy = 'any_diff' | 'destructive_only';
 
-export const VR_CONFIG_DOMAIN_SLICES = {
+export type VrConfigNonSrv6SliceSpec = {
+  /** 邻域隔离保护边界（SRv6 基线/对账/下发时保留设备现网值，不注入、不抹掉） */
+  readonly protectTopKeys: readonly string[];
+  /** 本域当前在平台侧托管下发与分域回写的顶层 key */
+  readonly deployTopKeys: readonly string[];
+  /** protectTopKeys 的兼容别名 */
+  readonly topKeys: readonly string[];
+  /** 接口行内归属本域的字段 */
+  readonly ifaceFields: readonly string[];
+  /** 下发前配置漂移拦截策略 */
+  readonly driftPolicy: VrConfigDriftPolicy;
+};
+
+export const VR_CONFIG_DOMAIN_SLICES: Record<VrConfigNonSrv6Domain, VrConfigNonSrv6SliceSpec> = {
   vrrp: {
-    topKeys: ['vrrp'] as readonly string[],
-    ifaceFields: ['vrrp'] as readonly string[],
+    protectTopKeys: ['vrrp'],
+    deployTopKeys: ['vrrp'],
+    topKeys: ['vrrp'],
+    ifaceFields: ['vrrp'],
+    driftPolicy: 'any_diff',
   },
   acl: {
-    topKeys: ['acl'] as readonly string[],
-    ifaceFields: ['acl'] as readonly string[],
+    protectTopKeys: ['acl'],
+    deployTopKeys: ['acl'],
+    topKeys: ['acl'],
+    ifaceFields: ['acl'],
+    driftPolicy: 'any_diff',
   },
   nat: {
-    topKeys: ['nat', 'nat_address_group'] as readonly string[],
-    ifaceFields: ['nat', 'nat_outbound', 'nat_server'] as readonly string[],
+    protectTopKeys: ['nat', 'nat_address_group'],
+    deployTopKeys: ['nat_address_group'],
+    topKeys: ['nat', 'nat_address_group'],
+    ifaceFields: ['nat', 'nat_outbound', 'nat_server'],
+    driftPolicy: 'destructive_only',
   },
   ipsec: {
-    topKeys: ['ipsec'] as readonly string[],
-    ifaceFields: [] as readonly string[],
+    protectTopKeys: ['ipsec'],
+    deployTopKeys: ['ipsec'],
+    topKeys: ['ipsec'],
+    ifaceFields: [],
+    driftPolicy: 'destructive_only',
   },
-} as const;
+};
+
+export const getDomainDeployTopKeys = (domain: VrConfigNonSrv6Domain): readonly string[] =>
+  VR_CONFIG_DOMAIN_SLICES[domain].deployTopKeys;
+
+export const getDomainIfaceFields = (domain: VrConfigNonSrv6Domain): readonly string[] =>
+  VR_CONFIG_DOMAIN_SLICES[domain].ifaceFields;
+
+export const getDomainDriftPolicy = (domain: VrConfigSliceDomain): VrConfigDriftPolicy =>
+  domain === 'srv6' ? 'destructive_only' : VR_CONFIG_DOMAIN_SLICES[domain].driftPolicy;
+
+/**
+ * 取本域托管下发的顶层切片（不含接口行字段）。
+ * 模块未显式托管接口绑定前，避免把库内镜像的接口字段当作平台意图。
+ */
+export const pickDomainDeploySlice = (
+  config: Record<string, unknown>,
+  domain: VrConfigNonSrv6Domain,
+): Record<string, unknown> => {
+  const out: Record<string, unknown> = {};
+  if (!isPlainObject(config)) return out;
+  for (const key of getDomainDeployTopKeys(domain)) {
+    if (Object.prototype.hasOwnProperty.call(config, key)) {
+      out[key] = deepClone(config[key]);
+    }
+  }
+  return out;
+};
 
 export const SRV6_FOREIGN_TOP_KEYS = new Set<string>(
-  Object.values(VR_CONFIG_DOMAIN_SLICES).flatMap((slice) => [...slice.topKeys]),
+  Object.values(VR_CONFIG_DOMAIN_SLICES).flatMap((slice) => [...slice.protectTopKeys]),
 );
 
 export const SRV6_FOREIGN_IFACE_FIELDS = new Set<string>(
@@ -264,13 +316,186 @@ export const preserveDeviceForeignIfaceFieldsOnSrv6Overlay = (
   }
 };
 
+const findIfaceRowByName = (
+  config: Record<string, unknown>,
+  preferredKey: string,
+  targetName: string,
+): Record<string, unknown> | undefined => {
+  const preferredRows = config[preferredKey];
+  if (Array.isArray(preferredRows)) {
+    const direct = preferredRows.find(
+      (row): row is Record<string, unknown> =>
+        isPlainObject(row) && ifaceNamesEqualLoose(ifaceNameOf(row), targetName),
+    );
+    if (direct) return direct;
+  }
+  for (const key of Object.keys(config)) {
+    if (key === preferredKey || !isIfaceArrayKey(key) || !Array.isArray(config[key])) continue;
+    const hit = (config[key] as unknown[]).find(
+      (row): row is Record<string, unknown> =>
+        isPlainObject(row) && ifaceNamesEqualLoose(ifaceNameOf(row), targetName),
+    );
+    if (hit) return hit;
+  }
+  return undefined;
+};
+
+const indexDeclaredDomainIfaceRows = (
+  source: Record<string, unknown>,
+  fields: readonly string[],
+): Map<string, Record<string, unknown>> => {
+  const index = new Map<string, Record<string, unknown>>();
+  for (const key of Object.keys(source)) {
+    if (!isIfaceArrayKey(key) || !Array.isArray(source[key])) continue;
+    for (const row of source[key] as unknown[]) {
+      if (!isPlainObject(row)) continue;
+      const name = ifaceNameNormKey(row);
+      if (!name) continue;
+      const declared: Record<string, unknown> = {};
+      let hasAny = false;
+      for (const field of fields) {
+        if (Object.prototype.hasOwnProperty.call(row, field)) {
+          declared[field] = row[field];
+          hasAny = true;
+        }
+      }
+      if (hasAny) {
+        index.set(name, declared);
+      }
+    }
+  }
+  return index;
+};
+
+/**
+ * 通用接口行级切片合并：将 platformConfig 中显式声明的本域 ifaceFields 合并到 targetConfig。
+ * 平台接口行未声明某字段时不触碰目标行（保留设备现网配置）；显式设为空值时从目标行删除。
+ */
+export const mergeDomainIfaceFieldsOnOverlay = (
+  targetConfig: Record<string, unknown>,
+  platformConfig: Record<string, unknown>,
+  domain: VrConfigNonSrv6Domain,
+): void => {
+  const fields = getDomainIfaceFields(domain);
+  if (fields.length === 0) return;
+  const platformIndex = indexDeclaredDomainIfaceRows(platformConfig, fields);
+  if (platformIndex.size === 0) return;
+
+  for (const key of Object.keys(targetConfig)) {
+    if (!isIfaceArrayKey(key) || !Array.isArray(targetConfig[key])) continue;
+    targetConfig[key] = (targetConfig[key] as unknown[]).map((row) => {
+      if (!isPlainObject(row)) return row;
+      const name = ifaceNameNormKey(row);
+      if (!name) return row;
+      const declared = findMatchingIfaceRow(platformIndex, name);
+      if (!declared) return row;
+      const next: Record<string, unknown> = { ...row };
+      for (const field of Object.keys(declared)) {
+        const val = declared[field];
+        if (isNonEmptySliceValue(val)) {
+          next[field] = deepClone(val);
+        } else {
+          delete next[field];
+        }
+      }
+      return next;
+    });
+  }
+};
+
+export type DomainIfaceDriftTarget = {
+  ifaceKey: string;
+  ifaceName: string;
+  field: string;
+  deviceVal: unknown;
+  platformVal: unknown;
+};
+
+/** 提取平台配置中显式声明了本域 ifaceFields 的接口字段，与设备配置配对用于漂移比对 */
+export const collectDomainIfaceDriftTargets = (
+  deviceConfig: Record<string, unknown>,
+  platformConfig: Record<string, unknown>,
+  domain: VrConfigNonSrv6Domain,
+): DomainIfaceDriftTarget[] => {
+  const fields = getDomainIfaceFields(domain);
+  if (fields.length === 0) return [];
+  const targets: DomainIfaceDriftTarget[] = [];
+
+  for (const ifaceKey of Object.keys(platformConfig)) {
+    const rows = platformConfig[ifaceKey];
+    if (!isIfaceArrayKey(ifaceKey) || !Array.isArray(rows)) continue;
+    for (const row of rows) {
+      if (!isPlainObject(row)) continue;
+      const ifaceName = ifaceNameOf(row);
+      if (!ifaceName) continue;
+      const deviceRow = findIfaceRowByName(deviceConfig, ifaceKey, ifaceName);
+      for (const field of fields) {
+        if (!Object.prototype.hasOwnProperty.call(row, field)) continue;
+        targets.push({
+          ifaceKey,
+          ifaceName,
+          field,
+          deviceVal: deviceRow?.[field],
+          platformVal: row[field],
+        });
+      }
+    }
+  }
+  return targets;
+};
+
+const applyDomainIfaceSlicesToDb = (
+  out: Record<string, unknown>,
+  nextConfig: Record<string, unknown>,
+  fields: readonly string[],
+): void => {
+  for (const ifaceKey of Object.keys(nextConfig)) {
+    const srcRows = nextConfig[ifaceKey];
+    if (!isIfaceArrayKey(ifaceKey) || !Array.isArray(srcRows)) continue;
+    for (const srcRow of srcRows) {
+      if (!isPlainObject(srcRow)) continue;
+      const name = ifaceNameOf(srcRow);
+      if (!name) continue;
+      const declaredFields = fields.filter((f) => Object.prototype.hasOwnProperty.call(srcRow, f));
+      if (declaredFields.length === 0) continue;
+
+      const existingRow = findIfaceRowByName(out, ifaceKey, name);
+      if (existingRow) {
+        for (const field of declaredFields) {
+          const val = srcRow[field];
+          if (isNonEmptySliceValue(val)) {
+            existingRow[field] = deepClone(val);
+          } else {
+            delete existingRow[field];
+          }
+        }
+        continue;
+      }
+
+      const newRow: Record<string, unknown> = { name };
+      let hasNonEmpty = false;
+      for (const field of declaredFields) {
+        if (isNonEmptySliceValue(srcRow[field])) {
+          newRow[field] = deepClone(srcRow[field]);
+          hasNonEmpty = true;
+        }
+      }
+      if (!hasNonEmpty) continue;
+      if (!Array.isArray(out[ifaceKey])) {
+        out[ifaceKey] = [];
+      }
+      (out[ifaceKey] as unknown[]).push(newRow);
+    }
+  }
+};
+
 /**
  * 统一下发后按本域切片回写平台库：保留 existingDb 中的其它域切片，避免设备侧旧邻域倒灌进 vr_config.config_json。
  */
 export const overlayDomainSlice = (
   existingDb: Record<string, unknown>,
   nextConfig: Record<string, unknown>,
-  domain: Exclude<VrConfigSliceDomain, 'vrrp'>,
+  domain: VrConfigSliceDomain,
 ): Record<string, unknown> => {
   if (domain === 'srv6') {
     const out = stitchForeignDomains(nextConfig, existingDb, 'srv6');
@@ -285,15 +510,15 @@ export const overlayDomainSlice = (
   }
 
   const out = deepClone(existingDb);
-  if (domain === 'nat') {
-    if (Object.prototype.hasOwnProperty.call(nextConfig, 'nat_address_group')) {
-      out.nat_address_group = deepClone(nextConfig.nat_address_group);
+  for (const key of getDomainDeployTopKeys(domain)) {
+    if (Object.prototype.hasOwnProperty.call(nextConfig, key)) {
+      out[key] = deepClone(nextConfig[key]);
     }
-    return out;
   }
 
-  if (Object.prototype.hasOwnProperty.call(nextConfig, domain)) {
-    out[domain] = deepClone(nextConfig[domain]);
+  const ifaceFields = getDomainIfaceFields(domain);
+  if (ifaceFields.length > 0) {
+    applyDomainIfaceSlicesToDb(out, nextConfig, ifaceFields);
   }
   return out;
 };
