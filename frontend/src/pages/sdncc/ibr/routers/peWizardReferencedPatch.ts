@@ -12,6 +12,7 @@ import {
   type HubInventory,
   type HubLanFormRow,
   type HubWanFormRow,
+  type HubWanInventoryItem,
 } from './hubPeInventory';
 import {
   buildWanStaticRoutesFromRows,
@@ -490,6 +491,71 @@ const ifaceIpv4ByName = (cfg: Record<string, unknown>, ifName: string): string =
   return '';
 };
 
+/** Hub 状态 / 引用表里已绑定隧道的 WAN 口 */
+export const collectBoundHubWanIfNames = (status: {
+  portRegistry?: Array<{ wanIf?: string | null }>;
+  tunnels?: Array<{
+    hubBindings?: { wanIf?: string | null } | null;
+  }>;
+} | null | undefined): Set<string> => {
+  const out = new Set<string>();
+  const add = (v?: string | null) => {
+    const n = text(v);
+    if (n && !ifNameInSet(n, out)) out.add(n);
+  };
+  (status?.portRegistry || []).forEach((e) => add(e.wanIf));
+  (status?.tunnels || []).forEach((t) => add(t.hubBindings?.wanIf));
+  return out;
+};
+
+const wanKeyLoose = (ifName: unknown): string => text(ifName).replace(/\s+/g, '').toLowerCase();
+
+/** Hub 状态 / 引用表里每个 WAN 口实际绑定的隧道名称列表（key 为归一化接口名） */
+export const collectBoundHubWanTunnelNames = (status: {
+  portRegistry?: Array<{ wanIf?: string | null; tunnelName?: string | null }>;
+  tunnels?: Array<{
+    tunnelName?: string | null;
+    hubBindings?: { wanIf?: string | null } | null;
+  }>;
+} | null | undefined): Map<string, string[]> => {
+  const byKey = new Map<string, string[]>();
+  const add = (ifName?: string | null, tunnelName?: string | null) => {
+    const k = wanKeyLoose(ifName);
+    const tName = text(tunnelName);
+    if (!k || !tName) return;
+    const list = byKey.get(k) || [];
+    if (!list.includes(tName)) {
+      list.push(tName);
+      byKey.set(k, list);
+    }
+  };
+  (status?.portRegistry || []).forEach((e) => add(e.wanIf, e.tunnelName));
+  (status?.tunnels || []).forEach((t) => add(t.hubBindings?.wanIf, t.tunnelName));
+  return byKey;
+};
+
+/** 查询单个 Hub WAN 口对应的绑定隧道名称列表 */
+export const tunnelNamesForHubWanIf = (
+  ifName: unknown,
+  byWan: Map<string, string[]> | null | undefined,
+): string[] => {
+  if (!byWan) return [];
+  const k = wanKeyLoose(ifName);
+  return k ? byWan.get(k) || [] : [];
+};
+
+/** Hub：该 WAN 口的 ifName / IPv6 是否应锁定（绑定集为空未知时，对已保存口失败关闭） */
+export const isHubWanIfNameLocked = (
+  ifName: unknown,
+  boundWanIfNames: Set<string> | null,
+  savedWanIfNames: Iterable<string>,
+): boolean => {
+  const n = text(ifName);
+  if (!n) return false;
+  if (boundWanIfNames === null) return ifNameInSet(n, savedWanIfNames);
+  return ifNameInSet(n, boundWanIfNames);
+};
+
 /** Hub 状态 / 引用表里已绑定隧道的 LAN 口 */
 export const collectBoundHubLanIfNames = (status: {
   portRegistry?: Array<{ lanIf?: string | null }>;
@@ -729,6 +795,79 @@ export const lockedWanIfNamesFromConfig = (cfg: unknown): Set<string> => {
   return out;
 };
 
+const ifaceHasVrf = (it: Record<string, unknown>): boolean => {
+  const v = it.vrf;
+  return v !== undefined && v !== null && String(v).trim() !== '' && Number(v) !== 0;
+};
+
+/**
+ * Hub fail-closed 用：汇总配置与 hubInventory 中全部已保存 WAN 口（含 config_json 剥离 inventory 后的非 VRF 带 IPv6 口）。
+ */
+export const savedHubWanIfNamesFromConfig = (
+  cfg: unknown,
+  existingHubInventory?: HubInventory | null,
+): Set<string> => {
+  const out = lockedWanIfNamesFromConfig(cfg);
+  const addUnique = (raw: unknown) => {
+    const n = text(raw);
+    if (n && !ifNameInSet(n, out)) out.add(n);
+  };
+  (existingHubInventory?.wan || []).forEach((w) => addUnique(w.ifName));
+  if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) {
+    const c = cfg as Record<string, unknown>;
+    for (const key of IFACE_BUCKETS) {
+      if (key === 'interfaces_lo') continue;
+      const arr = Array.isArray(c[key]) ? (c[key] as Record<string, unknown>[]) : [];
+      arr.forEach((it) => {
+        if (!it || typeof it !== 'object' || ifaceHasVrf(it)) return;
+        const v6 = text(it.ipv6_static ?? it.ipv6);
+        if (v6) addUnique(it.name);
+      });
+    }
+  }
+  return out;
+};
+
+const savedWanIpv6ByIfName = (
+  cfg: unknown,
+  ifName: string,
+  existingHubInventory?: HubInventory | null,
+): string => {
+  const fromInv = (parseHubInventoryFromConfig(cfg)?.wan || []).find((w) =>
+    wanIfNamesMatch(w.ifName, ifName),
+  );
+  if (fromInv && text(fromInv.ipv6)) return text(fromInv.ipv6);
+
+  const fromExtraInv = (existingHubInventory?.wan || []).find((w) =>
+    wanIfNamesMatch(w.ifName, ifName),
+  );
+  if (fromExtraInv && text(fromExtraInv.ipv6)) return text(fromExtraInv.ipv6);
+
+  if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) {
+    const c = cfg as Record<string, unknown>;
+    for (const key of IFACE_BUCKETS) {
+      const arr = Array.isArray(c[key]) ? (c[key] as Record<string, unknown>[]) : [];
+      const hit = arr.find((it) => it && typeof it === 'object' && wanIfNamesMatch(it.name, ifName));
+      if (hit) {
+        const v6 = text(hit.ipv6_static ?? hit.ipv6);
+        if (v6) return v6;
+      }
+    }
+    const pe =
+      c.pe && typeof c.pe === 'object' && !Array.isArray(c.pe)
+        ? (c.pe as Record<string, unknown>)
+        : undefined;
+    const pub =
+      pe?.publicConfig && typeof pe.publicConfig === 'object' && !Array.isArray(pe.publicConfig)
+        ? (pe.publicConfig as Record<string, unknown>)
+        : {};
+    if (wanIfNamesMatch(pub.wanName || pub.wanDev, ifName) && text(pub.wanIpv6)) {
+      return text(pub.wanIpv6);
+    }
+  }
+  return '';
+};
+
 /** 比较向导 LAN 行与已保存配置，返回被锁字段的修改说明（含缺失已锁定 VRF） */
 export const lockedLanFieldChanges = (
   cfg: unknown,
@@ -779,17 +918,124 @@ export const lockedLanFieldChanges = (
   return out;
 };
 
-/** 比较向导 WAN 行与已保存配置，返回缺失已锁定 WAN 口说明 */
+/** 比较向导 WAN 行与已保存配置，返回被锁 WAN 的删除或 IPv6 变更说明 */
 export const lockedWanFieldChanges = (
   cfg: unknown,
   wanRows: HubWanFormRow[] | undefined,
+  opts?: {
+    boundWanIfNames?: Set<string> | null;
+    existingHubInventory?: HubInventory | null;
+  },
 ): string[] => {
-  const locked = lockedWanIfNamesFromConfig(cfg);
+  const locked =
+    opts?.boundWanIfNames !== undefined
+      ? opts.boundWanIfNames === null
+        ? savedHubWanIfNamesFromConfig(cfg, opts.existingHubInventory)
+        : opts.boundWanIfNames
+      : lockedWanIfNamesFromConfig(cfg);
   if (!locked.size) return [];
-  const present = (wanRows || []).map((r) => text(r?.ifName)).filter(Boolean);
-  return [...locked]
-    .filter((ifName) => !present.some((p) => wanIfNamesMatch(p, ifName)))
-    .map((ifName) => `WAN ${ifName}：不可删除（已被隧道引用）`);
+  const rows = wanRows || [];
+  const out: string[] = [];
+  for (const ifName of locked) {
+    const hit = rows.find((r) => wanIfNamesMatch(r?.ifName, ifName));
+    if (!hit) {
+      out.push(`WAN ${ifName}：不可删除（已被隧道引用）`);
+      continue;
+    }
+    const savedV6 = savedWanIpv6ByIfName(cfg, ifName, opts?.existingHubInventory);
+    if (savedV6 && (opts?.boundWanIfNames !== undefined || hit.ipv6 !== undefined)) {
+      const nextV6 = text(hit.ipv6);
+      if (nextV6.toLowerCase() !== savedV6.toLowerCase()) {
+        out.push(`WAN ${ifName}：IPv6 ${savedV6}→${nextV6 || '-'}`);
+      }
+    }
+  }
+  return out;
+};
+
+/** Hub：剔除未保留的未绑定 WAN 接口、路由、ND 代答及 inventory 残留 */
+export const pruneUnboundHubWanResidues = (
+  cfg: Record<string, unknown>,
+  keepWanIfs: Set<string>,
+  prevWanRows: HubWanInventoryItem[],
+): string[] => {
+  const pe =
+    cfg.pe && typeof cfg.pe === 'object' && !Array.isArray(cfg.pe)
+      ? (cfg.pe as Record<string, unknown>)
+      : undefined;
+  const pub =
+    pe?.publicConfig && typeof pe.publicConfig === 'object' && !Array.isArray(pe.publicConfig)
+      ? (pe.publicConfig as Record<string, unknown>)
+      : undefined;
+  const droppedNames: string[] = [];
+  const addDropped = (raw: unknown) => {
+    const n = text(raw);
+    if (!n || ifNameInSet(n, keepWanIfs) || ifNameInSet(n, droppedNames)) return;
+    droppedNames.push(n);
+  };
+  prevWanRows.forEach((w) => addDropped(w.ifName));
+  if (Array.isArray(pub?.wanNdProxyIfNames)) {
+    (pub!.wanNdProxyIfNames as unknown[]).forEach((n) => addDropped(n));
+  }
+  if (!droppedNames.length) return [];
+
+  for (const key of IFACE_BUCKETS) {
+    if (key === 'interfaces_lo') continue;
+    const arr = Array.isArray(cfg[key]) ? (cfg[key] as Record<string, unknown>[]) : [];
+    if (!arr.length) continue;
+    const filtered = arr.filter((it) => {
+      if (!it || typeof it !== 'object' || ifaceHasVrf(it)) return true;
+      return !ifNameInSet(it.name, droppedNames);
+    });
+    if (filtered.length !== arr.length) cfg[key] = filtered;
+  }
+
+  if (Array.isArray(cfg.ipv4_route)) {
+    const cur4 = cfg.ipv4_route as Record<string, unknown>[];
+    const next4 = cur4.filter((r) => !r || typeof r !== 'object' || !ifNameInSet(r.dev, droppedNames));
+    if (next4.length !== cur4.length) cfg.ipv4_route = next4;
+  }
+
+  const droppedDests = new Set(
+    prevWanRows
+      .filter((w) => ifNameInSet(w.ifName, droppedNames))
+      .map((w) => text(w.ipv6Dest))
+      .filter(Boolean),
+  );
+  if (droppedDests.size && Array.isArray(cfg.ipv6_route)) {
+    const inv = cfg[TOWER_HUB_INVENTORY_KEY];
+    const keptDests = new Set<string>();
+    if (inv && typeof inv === 'object' && Array.isArray((inv as { wan?: unknown }).wan)) {
+      (inv as { wan: Array<{ ifName?: unknown; ipv6Dest?: unknown }> }).wan.forEach((w) => {
+        if (ifNameInSet(w?.ifName, keepWanIfs) && text(w?.ipv6Dest)) {
+          keptDests.add(text(w.ipv6Dest));
+        }
+      });
+    }
+    const cur6 = cfg.ipv6_route as Record<string, unknown>[];
+    const next6 = cur6.filter((r) => {
+      if (!r || typeof r !== 'object' || isPreservedTunnelIpv6Route(r)) return true;
+      const dest = text(r.destination);
+      if (!dest || !droppedDests.has(dest)) return true;
+      return keptDests.has(dest);
+    });
+    if (next6.length !== cur6.length) cfg.ipv6_route = next6;
+  }
+
+  if (pub && Array.isArray(pub.wanNdProxyIfNames)) {
+    const curProxy = pub.wanNdProxyIfNames as unknown[];
+    const nextProxy = curProxy.filter((n) => !ifNameInSet(n, droppedNames));
+    if (nextProxy.length !== curProxy.length) pub.wanNdProxyIfNames = nextProxy;
+  }
+
+  const inv = cfg[TOWER_HUB_INVENTORY_KEY];
+  if (inv && typeof inv === 'object' && !Array.isArray(inv) && Array.isArray((inv as { wan?: unknown }).wan)) {
+    const wan = (inv as { wan: Record<string, unknown>[] }).wan;
+    const filtered = wan.filter((w) => !text(w?.ifName) || ifNameInSet(w.ifName, keepWanIfs));
+    if (filtered.length !== wan.length) (inv as { wan: Record<string, unknown>[] }).wan = filtered;
+  }
+
+  return [`移除未绑定 WAN 口 ${droppedNames.join('、')}`];
 };
 
 /** Hub：剔除未保留的 LAN VRF 实例、对应 BGP 段、接口、pe.lanConfig、inventory */
@@ -876,6 +1122,11 @@ export function applyPeWizardReferencedChanges(
      * `null` 表示引用关系已知但口名未解析，对已保存 LAN 的 ifName/主 IPv4 失败关闭。
      */
     boundLanIfNames?: Set<string> | null;
+    /**
+     * Hub：隧道已绑定的 WAN 口（hubBindings.wanIf / 注册表）。
+     * `null` 表示引用关系已知但口名未解析，对已保存 WAN 的 ifName/IPv6 失败关闭。
+     */
+    boundWanIfNames?: Set<string> | null;
   },
 ): PeWizardReferencedPatchResult {
   const cfg = cloneCfg(existing);
@@ -892,6 +1143,15 @@ export function applyPeWizardReferencedChanges(
     }).filter((l) => /LAN 口|LAN IPv4/.test(l));
     if (identity.length) {
       return { cfg: cloneCfg(existing), changedLabels: [], blockedReasons: identity };
+    }
+  }
+  if (opts.boundWanIfNames !== undefined) {
+    const wanIdentity = lockedWanFieldChanges(existing, collectWanRows(values, opts.isHubPe), {
+      boundWanIfNames: opts.boundWanIfNames,
+      existingHubInventory: opts.existingHubInventory,
+    });
+    if (wanIdentity.length) {
+      return { cfg: cloneCfg(existing), changedLabels: [], blockedReasons: wanIdentity };
     }
   }
   const wanRows = collectWanRows(values, opts.isHubPe);
@@ -966,6 +1226,14 @@ export function applyPeWizardReferencedChanges(
         if (v) keep.add(v);
       });
       changedLabels.push(...pruneUnboundHubLanResidues(cfg, keep));
+    }
+    if (opts.boundWanIfNames instanceof Set) {
+      const keepWan = new Set<string>(opts.boundWanIfNames);
+      (values.hubWanInventory || []).forEach((r) => {
+        const n = text(r?.ifName);
+        if (n) keepWan.add(n);
+      });
+      changedLabels.push(...pruneUnboundHubWanResidues(cfg, keepWan, prevInv?.wan || []));
     }
   }
 

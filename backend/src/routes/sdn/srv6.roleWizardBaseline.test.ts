@@ -287,6 +287,113 @@ describe('mergeRoleWizardIntentIntoBaseline', () => {
     expect(out.vrf).toEqual([10001]);
   });
 
+  it('allows dropping unbound WAN when protectWanIfNames only covers bound one', () => {
+    const base = baseline() as Record<string, unknown>;
+    (base.interfaces_GigabitEthernet as any[]).push({
+      name: 'GigabitEthernet 0/a/0',
+      ipv4_static: '60.1.1.100/24',
+      ipv6_static: '2500::100/24',
+      ipv6_nd_proxy: '2200::1:0:0:100',
+    });
+    base.ipv4_route = [
+      { destination: '10.1.1.0/24', dev: 'GigabitEthernet 0/7/0', priority: 100 },
+      { destination: '50.1.1.0/24', dev: 'GigabitEthernet 0/a/0', priority: 100 },
+    ];
+    base.ipv6_route = [
+      { destination: '2200::/64', via: '2100::1' },
+      { destination: '2500::/64', via: '2600::1' },
+    ];
+    (base.pe as any).publicConfig.wanNdProxyIfNames = [
+      'GigabitEthernet 0/7/0',
+      'GigabitEthernet 0/a/0',
+    ];
+    base[TOWER_HUB_INVENTORY_KEY] = {
+      wan: [
+        {
+          id: 'w1',
+          ifName: 'GigabitEthernet 0/7/0',
+          ipv6: '2100::100/64',
+          ipv6Dest: '2200::/64',
+          source: 'role_wizard',
+          createdAt: 'x',
+        },
+        {
+          id: 'w2',
+          ifName: 'GigabitEthernet 0/a/0',
+          ipv6: '2500::100/24',
+          ipv6Dest: '2500::/64',
+          source: 'role_wizard',
+          createdAt: 'x',
+        },
+      ],
+      lan: [
+        {
+          id: 'l1',
+          ifName: 'GigabitEthernet 0/8/0',
+          vrf: 10001,
+          privateAsn: 65002,
+          routerId: '23.1.1.2',
+          source: 'role_wizard',
+          createdAt: 'x',
+        },
+      ],
+    };
+    const incoming = {
+      pe: {
+        publicConfig: {
+          wanName: 'GigabitEthernet 0/7/0',
+          wanNdProxyIfNames: ['GigabitEthernet 0/7/0'],
+        },
+        lanConfig: [{ vrf: 10001, lanName: 'GigabitEthernet 0/8/0' }],
+      },
+      [TOWER_HUB_INVENTORY_KEY]: {
+        wan: [
+          {
+            id: 'w1',
+            ifName: 'GigabitEthernet 0/7/0',
+            ipv6: '2100::100/64',
+            ipv6Dest: '2200::/64',
+            source: 'role_wizard',
+            createdAt: 'x',
+          },
+        ],
+        lan: [
+          {
+            id: 'l1',
+            ifName: 'GigabitEthernet 0/8/0',
+            vrf: 10001,
+            privateAsn: 65002,
+            routerId: '23.1.1.2',
+            source: 'role_wizard',
+            createdAt: 'x',
+          },
+        ],
+      },
+    };
+
+    // 仍被 protectWanIfNames 覆盖时不可删
+    expect(() =>
+      mergeRoleWizardIntentIntoBaseline(base, incoming, {
+        protectWanIfNames: new Set(['GigabitEthernet 0/7/0', 'GigabitEthernet 0/a/0']),
+      }),
+    ).toThrow(/WAN/);
+
+    // 仅 WAN #1 被绑定时允许删除 WAN #2，并清理接口/路由/ND代答/inventory
+    const out = mergeRoleWizardIntentIntoBaseline(base, incoming, {
+      protectLanVrfs: new Set(['10001']),
+      protectWanIfNames: new Set(['GigabitEthernet 0/7/0']),
+    });
+    expect((out[TOWER_HUB_INVENTORY_KEY] as any).wan.map((w: any) => w.ifName)).toEqual([
+      'GigabitEthernet 0/7/0',
+    ]);
+    expect(
+      (out.interfaces_GigabitEthernet as any[]).some((i) => String(i.name).includes('0/a/0')),
+    ).toBe(false);
+    expect((out.ipv4_route as any[]).some((r) => String(r.dev).includes('0/a/0'))).toBe(false);
+    expect((out.ipv6_route as any[]).some((r) => r.destination === '2500::/64')).toBe(false);
+    expect((out.pe as any).publicConfig.wanNdProxyIfNames).toEqual(['GigabitEthernet 0/7/0']);
+  });
+
   it('rejects dropping a baseline WAN ifName from inventory', () => {
     const base = baseline() as Record<string, unknown>;
     base[TOWER_HUB_INVENTORY_KEY] = {

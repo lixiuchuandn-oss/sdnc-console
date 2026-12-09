@@ -40,10 +40,13 @@ describe('wizardLockRules', () => {
       expect(wanRowsForLockCheck(false, [{ ifName: 'x' }], '')).toEqual([]);
     });
 
-    it('Hub 仍使用多 WAN inventory', () => {
-      expect(wanRowsForLockCheck(true, [{ ifName: ' ge0 ' }, { ifName: 'ge1' }], 'ignored')).toEqual([
+    it('Hub 仍使用多 WAN inventory，并透传 ipv6（空时不附带键）', () => {
+      expect(wanRowsForLockCheck(true, [{ ifName: ' ge0 ' }, { ifName: 'ge1', ipv6: ' 2500::100/64 ' }], 'ignored')).toEqual([
         { ifName: 'ge0' },
-        { ifName: 'ge1' },
+        { ifName: 'ge1', ipv6: '2500::100/64' },
+      ]);
+      expect(wanRowsForLockCheck(false, undefined, 'ge0', '2200::100/64')).toEqual([
+        { ifName: 'ge0', ipv6: '2200::100/64' },
       ]);
     });
   });

@@ -1,6 +1,7 @@
 import { SRv6Tunnel } from '../../entities/vRouter/SRv6Tunnel';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
 import { computePeFingerprint } from './srv6.archive';
+import { TOWER_HUB_INVENTORY_KEY } from './srv6.hubInventory';
 import {
   assertSrv6VrConfigUpsertAllowed,
   assertSrv6VrSetRoleAllowed,
@@ -122,6 +123,72 @@ describe('srv6.vrLock', () => {
       await expect(
         assertSrv6VrConfigUpsertAllowed('hub-1', JSON.stringify(cfg)),
       ).rejects.toMatchObject({ statusCode: 409 });
+    });
+
+    it('rejects removing bound WAN #2 from _towerHubInventory or mutating its IPv6 (409), allows unbound WAN #2 removal', async () => {
+      const cfgWithInv = (keepGe1InInv = true, ge1V6 = '2001::hub1/64') => {
+        const cfg = JSON.parse(hubMultiWanCfg(ge1V6)) as Record<string, unknown>;
+        cfg[TOWER_HUB_INVENTORY_KEY] = {
+          wan: [
+            { id: 'w0', ifName: 'ge0', ipv6: '2001::hub0/64', source: 'role_wizard', createdAt: 'x' },
+            ...(keepGe1InInv
+              ? [{ id: 'w1', ifName: 'ge1', ipv6: ge1V6, source: 'role_wizard', createdAt: 'x' }]
+              : []),
+          ],
+          lan: [],
+        };
+        return cfg;
+      };
+
+      const hubTunnelWan2 = {
+        id: 't-hub-2',
+        name: 'Hub-T2',
+        tunnelTopology: 'H',
+        hubPeSlot: 'peB',
+        peA: 'spoke-2',
+        peB: 'hub-1',
+        hubBindings: {
+          hubPeUuid: 'hub-1',
+          spokePeUuid: 'spoke-2',
+          hubPeSlot: 'peB',
+          wanIf: 'ge1',
+          peerPublicNeighbor: '203::spoke2/64',
+        },
+        endpointFingerprint: {
+          peB: computePeFingerprint(cfgWithInv(true), undefined, {
+            wanIf: 'ge1',
+            peerPublicNeighbor: '203::spoke2/64',
+          }),
+        },
+      } as unknown as SRv6Tunnel;
+
+      findSrv6TunnelsReferencingVr.mockResolvedValue([
+        { tunnelId: 't-hub-2', tunnelName: 'Hub-T2', slot: 'peB' },
+      ]);
+      mockTunnelFindOne(hubTunnelWan2);
+
+      // Even if interfaces_GigabitEthernet still keeps ge1, dropping ge1 from _towerHubInventory.wan fails with 409
+      await expect(
+        assertSrv6VrConfigUpsertAllowed('hub-1', JSON.stringify(cfgWithInv(false))),
+      ).rejects.toMatchObject({ statusCode: 409 });
+
+      // Modifying ge1 IPv6 fails with 409
+      await expect(
+        assertSrv6VrConfigUpsertAllowed('hub-1', JSON.stringify(cfgWithInv(true, '2001::hub1-mutated/64'))),
+      ).rejects.toMatchObject({ statusCode: 409 });
+
+      // When only ge0 is bound (hubTunnel), dropping unbound ge1 from inventory/ifaces succeeds
+      findSrv6TunnelsReferencingVr.mockResolvedValue([
+        { tunnelId: 't-hub', tunnelName: 'Hub-T1', slot: 'peB' },
+      ]);
+      mockTunnelFindOne(hubTunnel);
+      const onlyGe0Cfg = cfgWithInv(false);
+      onlyGe0Cfg.interfaces_GigabitEthernet = [
+        (onlyGe0Cfg.interfaces_GigabitEthernet as Record<string, unknown>[])[0],
+      ];
+      await expect(
+        assertSrv6VrConfigUpsertAllowed('hub-1', JSON.stringify(onlyGe0Cfg)),
+      ).resolves.toBeUndefined();
     });
   });
 

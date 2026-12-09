@@ -266,6 +266,12 @@ export type RoleWizardBaselineMergeOpts = {
    * - 未传 / 空：失败关闭，仍要求保留基线全部 LAN VRF
    */
   protectLanVrfs?: Set<string>;
+  /**
+   * 仍被存活隧道绑定的 Hub WAN 口名。
+   * - 传入时：仅这些 WAN 不可删；未绑定冗余 WAN 允许从基线剔除
+   * - 未传 / 空：失败关闭，仍要求保留基线全部 WAN 口
+   */
+  protectWanIfNames?: Set<string>;
 };
 
 const ifNamesMatch = (a: unknown, b: unknown): boolean => {
@@ -278,6 +284,13 @@ const ifNamesMatch = (a: unknown, b: unknown): boolean => {
   const right = n(b);
   if (!left || !right) return false;
   return left === right || left.replace(/\s/g, '') === right.replace(/\s/g, '');
+};
+
+const ifNameIn = (candidate: unknown, names: Iterable<string>): boolean => {
+  for (const n of names) {
+    if (ifNamesMatch(candidate, n)) return true;
+  }
+  return false;
 };
 
 /** 基线 LAN 口名 → VRF（供隧道绑定口映射） */
@@ -336,7 +349,19 @@ export const assertRoleWizardDoesNotDropBaselineHubRows = (
     opts?.protectLanVrfs && opts.protectLanVrfs.size
       ? new Set([...opts.protectLanVrfs].filter((v) => allLan.has(v)))
       : allLan;
-  const requiredWan = baselineHubWanIfNames(baseline);
+  const allWan = baselineHubWanIfNames(baseline);
+  const requiredWan = new Set<string>();
+  if (opts?.protectWanIfNames && opts.protectWanIfNames.size) {
+    for (const w of allWan) {
+      if (ifNameIn(w, opts.protectWanIfNames)) requiredWan.add(w);
+    }
+    for (const p of opts.protectWanIfNames) {
+      const k = text(p);
+      if (k && !ifNameIn(k, requiredWan)) requiredWan.add(k);
+    }
+  } else {
+    for (const w of allWan) requiredWan.add(w);
+  }
   if (!requiredLan.size && !requiredWan.size) return;
 
   const nextPe =
@@ -370,12 +395,12 @@ export const assertRoleWizardDoesNotDropBaselineHubRows = (
   }
 
   if (requiredWan.size && hasInvPayload) {
-    const got = new Set<string>();
+    const got: string[] = [];
     for (const w of (nextInv as { wan: Array<{ ifName?: unknown }> }).wan) {
       const k = text(w.ifName);
-      if (k) got.add(k);
+      if (k) got.push(k);
     }
-    const missing = [...requiredWan].filter((v) => !got.has(v));
+    const missing = [...requiredWan].filter((w) => !ifNameIn(w, got));
     if (missing.length) {
       throw new RoleWizardBaselineMergeError(
         `已被隧道引用的 WAN 接口不可删除：${missing.join('、')}。如需调整，请先删除相关隧道。`,
@@ -404,25 +429,125 @@ const lanConfigKeepingProtected = (
   return [...byVrf.values()];
 };
 
-const inventoryLanKeepingProtected = (
+const inventoryKeepingProtected = (
   cur: Record<string, unknown>,
   next: Record<string, unknown>,
   protectLanVrfs?: Set<string>,
+  protectWanIfNames?: Set<string>,
 ): Record<string, unknown> => {
-  if (!protectLanVrfs) return unionInventoryByKeys(cur, next);
+  if (!protectLanVrfs && !protectWanIfNames) return unionInventoryByKeys(cur, next);
   const united = unionInventoryByKeys(cur, next);
-  const nextLan = Array.isArray(next.lan) ? (next.lan as Record<string, unknown>[]) : [];
-  const curLan = Array.isArray(cur.lan) ? (cur.lan as Record<string, unknown>[]) : [];
-  const byVrf = new Map<string, Record<string, unknown>>();
-  for (const l of nextLan) {
-    const k = text(l.vrf);
-    if (k) byVrf.set(k, clone(l));
+  const result: Record<string, unknown> = { ...united };
+
+  if (protectLanVrfs) {
+    const nextLan = Array.isArray(next.lan) ? (next.lan as Record<string, unknown>[]) : [];
+    const curLan = Array.isArray(cur.lan) ? (cur.lan as Record<string, unknown>[]) : [];
+    const byVrf = new Map<string, Record<string, unknown>>();
+    for (const l of nextLan) {
+      const k = text(l.vrf);
+      if (k) byVrf.set(k, clone(l));
+    }
+    for (const l of curLan) {
+      const k = text(l.vrf);
+      if (k && protectLanVrfs.has(k) && !byVrf.has(k)) byVrf.set(k, clone(l));
+    }
+    result.lan = [...byVrf.values()];
   }
-  for (const l of curLan) {
-    const k = text(l.vrf);
-    if (k && protectLanVrfs.has(k) && !byVrf.has(k)) byVrf.set(k, clone(l));
+
+  if (protectWanIfNames) {
+    const nextWan = Array.isArray(next.wan) ? (next.wan as Record<string, unknown>[]) : [];
+    const curWan = Array.isArray(cur.wan) ? (cur.wan as Record<string, unknown>[]) : [];
+    if (nextWan.length) {
+      const wanRows: Record<string, unknown>[] = [];
+      for (const w of nextWan) {
+        const k = text(w.ifName);
+        if (k) wanRows.push(clone(w));
+      }
+      for (const w of curWan) {
+        const k = text(w.ifName);
+        if (k && ifNameIn(k, protectWanIfNames) && !wanRows.some((x) => ifNamesMatch(x.ifName, k))) {
+          wanRows.push(clone(w));
+        }
+      }
+      result.wan = wanRows;
+    }
   }
-  return { ...united, lan: [...byVrf.values()] };
+
+  return result;
+};
+
+/** 按 keepWanIfs 剔除基线中未保留的未绑定 WAN 接口 / 静态路由 / ND 代答 */
+const pruneBaselineUnboundWan = (
+  baseline: Record<string, unknown>,
+  keepWanIfs: Set<string>,
+  prevWanRows: Record<string, unknown>[],
+): void => {
+  const pe =
+    baseline.pe && typeof baseline.pe === 'object' && !Array.isArray(baseline.pe)
+      ? (baseline.pe as Record<string, unknown>)
+      : undefined;
+  const pub =
+    pe?.publicConfig && typeof pe.publicConfig === 'object' && !Array.isArray(pe.publicConfig)
+      ? (pe.publicConfig as Record<string, unknown>)
+      : undefined;
+
+  const droppedNames: string[] = [];
+  const addDropped = (raw: unknown) => {
+    const n = text(raw);
+    if (!n || ifNameIn(n, keepWanIfs) || ifNameIn(n, droppedNames)) return;
+    droppedNames.push(n);
+  };
+  prevWanRows.forEach((w) => addDropped(w.ifName));
+  if (Array.isArray(pub?.wanNdProxyIfNames)) {
+    (pub!.wanNdProxyIfNames as unknown[]).forEach((n) => addDropped(n));
+  }
+  if (!droppedNames.length) return;
+
+  for (const key of IFACE_BUCKETS) {
+    if (key === 'interfaces_lo') continue;
+    const arr = Array.isArray(baseline[key]) ? (baseline[key] as Record<string, unknown>[]) : [];
+    if (!arr.length) continue;
+    baseline[key] = arr.filter((it) => {
+      const v = it?.vrf;
+      const hasVrf = v !== undefined && v !== null && String(v).trim() !== '' && Number(v) !== 0;
+      if (hasVrf) return true;
+      return !ifNameIn(it?.name, droppedNames);
+    });
+  }
+
+  if (Array.isArray(baseline.ipv4_route)) {
+    baseline.ipv4_route = (baseline.ipv4_route as Record<string, unknown>[]).filter(
+      (r) => !r || typeof r !== 'object' || !ifNameIn(r.dev, droppedNames),
+    );
+  }
+
+  const droppedDests = new Set(
+    prevWanRows
+      .filter((w) => ifNameIn(w.ifName, droppedNames))
+      .map((w) => text(w.ipv6Dest))
+      .filter(Boolean),
+  );
+  if (droppedDests.size && Array.isArray(baseline.ipv6_route)) {
+    const keptDests = new Set<string>();
+    const inv = baseline[TOWER_HUB_INVENTORY_KEY];
+    if (isHubInventory(inv)) {
+      inv.wan.forEach((w) => {
+        if (ifNameIn(w.ifName, keepWanIfs) && text(w.ipv6Dest)) keptDests.add(text(w.ipv6Dest));
+      });
+    }
+    baseline.ipv6_route = (baseline.ipv6_route as Record<string, unknown>[]).filter((r) => {
+      if (!r || typeof r !== 'object' || isPreservedTunnelIpv6Route(r)) return true;
+      const dest = ipv6Dest(r);
+      if (!dest || !droppedDests.has(dest)) return true;
+      return keptDests.has(dest);
+    });
+  }
+
+  if (pub && Array.isArray(pub.wanNdProxyIfNames)) {
+    pub.wanNdProxyIfNames = (pub.wanNdProxyIfNames as unknown[]).filter(
+      (n) => !ifNameIn(n, droppedNames),
+    );
+  }
 };
 
 /** 按 keepVrfs 剔除基线中未保留的 LAN VRF / BGP / 接口 */
@@ -457,6 +582,11 @@ const mergeRolePeAndInventory = (
   opts?: RoleWizardBaselineMergeOpts,
 ): void => {
   const protect = opts?.protectLanVrfs;
+  const protectWan = opts?.protectWanIfNames;
+  const curInvBefore = baseline[TOWER_HUB_INVENTORY_KEY];
+  const prevWanRows = isHubInventory(curInvBefore)
+    ? (curInvBefore.wan as unknown as Record<string, unknown>[])
+    : [];
   if (incoming.pe && typeof incoming.pe === 'object' && !Array.isArray(incoming.pe)) {
     const curPe =
       baseline.pe && typeof baseline.pe === 'object' && !Array.isArray(baseline.pe)
@@ -491,10 +621,11 @@ const mergeRolePeAndInventory = (
   if (isHubInventory(inv)) {
     const curInv = baseline[TOWER_HUB_INVENTORY_KEY];
     baseline[TOWER_HUB_INVENTORY_KEY] = isHubInventory(curInv)
-      ? inventoryLanKeepingProtected(
+      ? inventoryKeepingProtected(
           curInv as unknown as Record<string, unknown>,
           inv as unknown as Record<string, unknown>,
           protect,
+          protectWan,
         )
       : clone(inv);
   }
@@ -536,6 +667,19 @@ const mergeRolePeAndInventory = (
       });
     }
     pruneBaselineUnboundLan(baseline, keep);
+  }
+
+  if (protectWan && isHubInventory(inv)) {
+    const keepWan = new Set<string>(protectWan);
+    inv.wan.forEach((w) => {
+      const k = text(w.ifName);
+      if (k) keepWan.add(k);
+    });
+    const invKeep = baseline[TOWER_HUB_INVENTORY_KEY];
+    if (isHubInventory(invKeep)) {
+      invKeep.wan = invKeep.wan.filter((w) => !text(w.ifName) || ifNameIn(w.ifName, keepWan));
+    }
+    pruneBaselineUnboundWan(baseline, keepWan, prevWanRows);
   }
 };
 

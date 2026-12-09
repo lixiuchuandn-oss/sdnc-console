@@ -7,12 +7,20 @@ const text = (v: unknown): string => String(v ?? '').trim();
 /** 锁定校验用的 WAN 行：Hub 用多 WAN inventory；Spoke 只有单 WAN（wanDev） */
 export const wanRowsForLockCheck = (
   isHubPe: boolean,
-  hubWanInventory: Array<{ ifName?: unknown }> | undefined,
+  hubWanInventory: Array<{ ifName?: unknown; ipv6?: unknown }> | undefined,
   wanDev: unknown,
-): Array<{ ifName: string }> => {
-  if (isHubPe) return (hubWanInventory || []).map((r) => ({ ifName: text(r?.ifName) }));
+  wanIpv6?: unknown,
+): Array<{ ifName: string; ipv6?: string }> => {
+  if (isHubPe) {
+    return (hubWanInventory || []).map((r) => {
+      const ipv6 = text(r?.ipv6);
+      return ipv6 ? { ifName: text(r?.ifName), ipv6 } : { ifName: text(r?.ifName) };
+    });
+  }
   const dev = text(wanDev);
-  return dev ? [{ ifName: dev }] : [];
+  if (!dev) return [];
+  const ipv6 = text(wanIpv6);
+  return [ipv6 ? { ifName: dev, ipv6 } : { ifName: dev }];
 };
 
 /**

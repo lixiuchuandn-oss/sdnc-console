@@ -466,15 +466,16 @@ vrConfigRoutes.post('/upsert', async (req, res) => {
               message: 'SRv6 基线无法解析，已中止保存。请先修复基线或删除相关隧道后再试。',
             });
           }
-          // Hub：仅保护隧道实际绑定的 LAN VRF，允许删未绑定残留（如旧 DEDICATED 口）
+          // Hub：仅保护隧道实际绑定的 LAN VRF 与 WAN 口，允许删未绑定残留（如旧 DEDICATED 口 / 空闲 WAN）
           const boundLanIfs = new Set<string>();
+          const boundWanIfs = new Set<string>();
           const refIds = [...new Set(srv6Refs.map((r) => r.tunnelId))];
           if (refIds.length) {
             const tunnels = await AppDataSource.getRepository(SRv6Tunnel).find({
               where: { id: In(refIds) },
             });
             for (const t of tunnels) {
-              // 仅当本 VR 是该隧道 Hub 槽位时计入绑定 LAN
+              // 仅当本 VR 是该隧道 Hub 槽位时计入绑定 LAN / WAN
               const hubUuid = String(t.hubBindings?.hubPeUuid || '').trim();
               const isHubSlot =
                 hubUuid === uuid ||
@@ -483,13 +484,19 @@ vrConfigRoutes.post('/upsert', async (req, res) => {
               if (!isHubSlot) continue;
               const lanIf = resolveHubLanIfFromTunnel(t);
               if (lanIf) boundLanIfs.add(lanIf);
+              const wanIf = String(t.hubBindings?.wanIf || '').trim();
+              if (wanIf) boundWanIfs.add(wanIf);
             }
           }
           const protectLanVrfs = resolveProtectLanVrfsFromBoundIfNames(baseline, boundLanIfs);
+          const mergeOpts = {
+            ...(protectLanVrfs ? { protectLanVrfs } : {}),
+            ...(boundWanIfs.size ? { protectWanIfNames: boundWanIfs } : {}),
+          };
           const nextBaseline = mergeRoleWizardIntentIntoBaseline(
             baseline,
             incoming,
-            protectLanVrfs ? { protectLanVrfs } : undefined,
+            Object.keys(mergeOpts).length ? mergeOpts : undefined,
           );
           record.srv6BaselineJson = freezeSrv6BaselineJson(JSON.stringify(nextBaseline));
           record.srv6BaselineAt = new Date();

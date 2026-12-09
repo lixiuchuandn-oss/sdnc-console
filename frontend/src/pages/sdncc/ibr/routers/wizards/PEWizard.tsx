@@ -27,9 +27,11 @@ import {
   attachHubInventoryToConfig,
   buildHubInventoryFromPeWizardValues,
   hubInventoryToPeWizardForm,
+  isHubInventory,
   mergeHubLanFormRowsForWizard,
   parseHubInventoryFromConfig,
   stripTowerExtensionsFromDeviceConfig,
+  type HubInventory,
 } from '../hubPeInventory';
 import { planInventoryTabEdit } from '../peWizardTabEdit';
 import {
@@ -62,13 +64,18 @@ import {
 import {
   applyPeWizardReferencedChanges,
   collectBoundHubLanIfNames,
+  collectBoundHubWanIfNames,
+  collectBoundHubWanTunnelNames,
   isHubLanIfNameLocked,
+  isHubWanIfNameLocked,
   lockedLanFieldChanges,
   lockedLanIfNamesFromConfig,
   lockedLanVrfsForBound,
   lockedLanVrfsFromConfig,
   lockedWanFieldChanges,
   lockedWanIfNamesFromConfig,
+  savedHubWanIfNamesFromConfig,
+  tunnelNamesForHubWanIf,
 } from '../peWizardReferencedPatch';
 import {
   isHubPublicAsnLocked,
@@ -416,6 +423,14 @@ const PEWizard: React.FC = () => {
   const [tunnelRefNames, setTunnelRefNames] = useState<string[] | null>(null);
   /** Hub：隧道已绑定 LAN 口；`null` = 未知/失败关闭（锁已保存口）；非空 Set = 仅锁这些口 */
   const [boundHubLanIfNames, setBoundHubLanIfNames] = useState<Set<string> | null>(null);
+  /** Hub：隧道已绑定 WAN 口；`null` = 未知/失败关闭（锁已保存口）；非空 Set = 仅锁这些口 */
+  const [boundHubWanIfNames, setBoundHubWanIfNames] = useState<Set<string> | null>(null);
+  /** Hub：每个 WAN 口对应的绑定隧道名（用于精准锁定提示） */
+  const [boundHubWanTunnelNames, setBoundHubWanTunnelNames] = useState<Map<string, string[]>>(
+    new Map(),
+  );
+  /** Hub status 返回的 inventory（config_json 剥离 _towerHubInventory 后作 fail-closed 兜底） */
+  const [hubStatusInventory, setHubStatusInventory] = useState<HubInventory | null>(null);
   useEffect(() => {
     if (!uuid) return;
     let alive = true;
@@ -430,26 +445,47 @@ const PEWizard: React.FC = () => {
           if (isHubPe) {
             // 引用已确认、Hub status 未回前：失败关闭，禁止空 Set 解锁窗口
             setBoundHubLanIfNames(null);
+            setBoundHubWanIfNames(null);
+            setBoundHubWanTunnelNames(new Map());
             try {
               const status = await fetchSrv6HubStatus(uuid);
               if (!alive) return;
-              const bound = collectBoundHubLanIfNames(status);
-              setBoundHubLanIfNames(bound.size ? bound : null);
+              const boundLan = collectBoundHubLanIfNames(status);
+              const boundWan = collectBoundHubWanIfNames(status);
+              const rawStatusInv = status?.hubInventory as unknown;
+              setBoundHubLanIfNames(boundLan.size ? boundLan : null);
+              setBoundHubWanIfNames(boundWan.size ? boundWan : null);
+              setBoundHubWanTunnelNames(collectBoundHubWanTunnelNames(status));
+              setHubStatusInventory(isHubInventory(rawStatusInv) ? rawStatusInv : null);
             } catch {
-              if (alive) setBoundHubLanIfNames(null);
+              if (alive) {
+                setBoundHubLanIfNames(null);
+                setBoundHubWanIfNames(null);
+                setBoundHubWanTunnelNames(new Map());
+                setHubStatusInventory(null);
+              }
             }
           } else {
             setBoundHubLanIfNames(null);
+            setBoundHubWanIfNames(null);
+            setBoundHubWanTunnelNames(new Map());
+            setHubStatusInventory(null);
           }
         } else {
           setTunnelRefNames(null);
           setBoundHubLanIfNames(new Set());
+          setBoundHubWanIfNames(new Set());
+          setBoundHubWanTunnelNames(new Map());
+          setHubStatusInventory(null);
         }
       })
       .catch(() => {
         if (!alive) return;
         setTunnelRefNames(null);
         setBoundHubLanIfNames(null);
+        setBoundHubWanIfNames(null);
+        setBoundHubWanTunnelNames(new Map());
+        setHubStatusInventory(null);
       });
     return () => {
       alive = false;
@@ -465,9 +501,12 @@ const PEWizard: React.FC = () => {
           : lockedLanVrfsFromConfig(existingCfg),
     [tunnelRefNames, existingCfg, isHubPe, boundHubLanIfNames],
   );
-  const lockedWanIfNames = useMemo(
-    () => (tunnelRefNames ? lockedWanIfNamesFromConfig(existingCfg) : new Set<string>()),
-    [tunnelRefNames, existingCfg],
+  const savedWanIfNames = useMemo(
+    () =>
+      isHubPe
+        ? savedHubWanIfNamesFromConfig(existingCfg, hubStatusInventory)
+        : lockedWanIfNamesFromConfig(existingCfg),
+    [isHubPe, existingCfg, hubStatusInventory],
   );
   const savedLanIfNames = useMemo(
     () => lockedLanIfNamesFromConfig(existingCfg),
@@ -494,6 +533,18 @@ const PEWizard: React.FC = () => {
         tunnelRefNames.length ? `「${tunnelRefNames.join('、')}」` : ''
       }引用，如需修改请先删除隧道`
     : '';
+  const hubWanLockTip = (idx: number): string => {
+    if (!tunnelRefNames) return '';
+    const rows = Array.isArray(watchHubWanInventory) ? watchHubWanInventory : [];
+    const ifName = String(rows[idx]?.ifName ?? '').trim();
+    const boundNames = tunnelNamesForHubWanIf(ifName, boundHubWanTunnelNames);
+    if (boundNames.length) {
+      return `WAN 口与 IPv6 已被隧道「${boundNames.join('、')}」绑定，如需修改请先删除隧道`;
+    }
+    return `WAN 口与 IPv6 已被隧道${
+      tunnelRefNames.length ? `「${tunnelRefNames.join('、')}」` : ''
+    }引用，如需修改请先删除隧道`;
+  };
   const spokeTunnelLocked = Boolean(tunnelRefNames) && !isHubPe;
   /** Hub：仅隧道已绑定的 LAN 口锁 ifName/主 IPv4；未绑定的额外 LAN 仍可改 */
   const isLanIfLocked = (idx: number): boolean => {
@@ -502,12 +553,16 @@ const PEWizard: React.FC = () => {
     const rows = Array.isArray(watchLanConfigs) ? watchLanConfigs : [];
     return isHubLanIfNameLocked(rows[idx]?.ifName, boundHubLanIfNames, savedLanIfNames);
   };
-  /** WAN 第 idx 行接口已在现网存在且被隧道引用 → 禁止删 Tab */
+  /** Hub：仅隧道已绑定的 WAN 口锁 ifName/IPv6 并禁删 Tab；fail-closed 时锁全部已保存口 */
   const isWanLocked = (idx: number): boolean => {
     if (!tunnelRefNames) return false;
     const rows = Array.isArray(watchHubWanInventory) ? watchHubWanInventory : [];
     const ifName = String(rows[idx]?.ifName ?? '').trim();
-    return Boolean(ifName) && [...lockedWanIfNames].some((n) => wanIfNamesMatch(n, ifName));
+    if (!ifName) return false;
+    if (!isHubPe) {
+      return [...savedWanIfNames].some((n) => wanIfNamesMatch(n, ifName));
+    }
+    return isHubWanIfNameLocked(ifName, boundHubWanIfNames, savedWanIfNames);
   };
   const existingHubInventory = useMemo(
     () => parseHubInventoryFromConfig(existingCfg),
@@ -1615,17 +1670,33 @@ const PEWizard: React.FC = () => {
             ? (existing as Record<string, unknown>)
             : {};
         let boundLanForDispatch: Set<string> | null = isHubPe ? boundHubLanIfNames : lockedLanIfNamesFromConfig(base);
+        let boundWanForDispatch: Set<string> | null = isHubPe ? boundHubWanIfNames : null;
+        let statusHubInv: HubInventory | null = hubStatusInventory;
         if (isHubPe) {
           try {
             const status = await fetchSrv6HubStatus(uuid);
-            const bound = collectBoundHubLanIfNames(status);
-            boundLanForDispatch = bound.size ? bound : null;
+            const boundLan = collectBoundHubLanIfNames(status);
+            const boundWan = collectBoundHubWanIfNames(status);
+            const rawStatusInv = status?.hubInventory as unknown;
+            boundLanForDispatch = boundLan.size ? boundLan : null;
+            boundWanForDispatch = boundWan.size ? boundWan : null;
+            statusHubInv = isHubInventory(rawStatusInv) ? rawStatusInv : null;
             setBoundHubLanIfNames(boundLanForDispatch);
+            setBoundHubWanIfNames(boundWanForDispatch);
+            setBoundHubWanTunnelNames(collectBoundHubWanTunnelNames(status));
+            setHubStatusInventory(statusHubInv);
           } catch {
             boundLanForDispatch = null;
+            boundWanForDispatch = null;
             setBoundHubLanIfNames(null);
+            setBoundHubWanIfNames(null);
           }
         }
+        const effectiveHubInv =
+          parseHubInventoryFromConfig(base) ||
+          statusHubInv ||
+          parseHubInventoryFromConfig(existingCfg) ||
+          hubStatusInventory;
         const lockedChanges = [
           ...lockedLanFieldChanges(base, values.lanConfigs, {
             boundLanIfNames: boundLanForDispatch,
@@ -1634,7 +1705,10 @@ const PEWizard: React.FC = () => {
           // Spoke 只有单 WAN（wanDev），没有 hubWanInventory；否则会误报“WAN 不可删除”
           ...lockedWanFieldChanges(
             base,
-            wanRowsForLockCheck(isHubPe, values.hubWanInventory, values.wanDev) as any,
+            wanRowsForLockCheck(isHubPe, values.hubWanInventory, values.wanDev, values.wanIpv6) as any,
+            isHubPe
+              ? { boundWanIfNames: boundWanForDispatch, existingHubInventory: effectiveHubInv }
+              : undefined,
           ),
         ];
         if (lockedChanges.length) {
@@ -1646,9 +1720,10 @@ const PEWizard: React.FC = () => {
         }
         const patched = applyPeWizardReferencedChanges(base, values, {
           isHubPe,
-          existingHubInventory: parseHubInventoryFromConfig(base) || parseHubInventoryFromConfig(existingCfg),
+          existingHubInventory: effectiveHubInv,
           fullCfg: buildConfigFromValues(values),
           boundLanIfNames: boundLanForDispatch,
+          ...(isHubPe ? { boundWanIfNames: boundWanForDispatch } : {}),
         });
         if (patched.blockedReasons?.length) {
           message.error(
@@ -1860,7 +1935,7 @@ const PEWizard: React.FC = () => {
                           display: isWanLocked(idx) ? 'block' : 'none',
                         }}
                       >
-                        {wanLockTip}
+                        {hubWanLockTip(idx)}
                       </div>
                       <Form.Item
                         {...field}

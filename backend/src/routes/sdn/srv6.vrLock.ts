@@ -112,6 +112,77 @@ const ifaceIpv4Host = (cfg: Record<string, unknown>, ifName: string): string => 
   return '';
 };
 
+const hasIfaceInConfig = (cfg: Record<string, unknown>, ifName: string): boolean => {
+  if (!ifName) return false;
+  for (const k of Object.keys(cfg)) {
+    if (!k.startsWith('interfaces_') && !k.startsWith('subinterfaces_')) continue;
+    const arr = cfg[k];
+    if (!Array.isArray(arr)) continue;
+    for (const it of arr) {
+      if (it && typeof it === 'object' && ifNamesMatch((it as Record<string, unknown>).name, ifName)) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
+
+const ifaceIpv6Host = (cfg: Record<string, unknown>, ifName: string): string => {
+  if (!ifName) return '';
+  for (const k of Object.keys(cfg)) {
+    if (!k.startsWith('interfaces_') && !k.startsWith('subinterfaces_')) continue;
+    const arr = cfg[k];
+    if (!Array.isArray(arr)) continue;
+    for (const it of arr) {
+      if (!it || typeof it !== 'object') continue;
+      if (!ifNamesMatch((it as Record<string, unknown>).name, ifName)) continue;
+      return trimIpHost(
+        (it as Record<string, unknown>).ipv6_static ?? (it as Record<string, unknown>).ipv6,
+      ).toLowerCase();
+    }
+  }
+  return '';
+};
+
+/** Hub：已绑定 WAN 的口名 / 公网 IPv6 相对提交配置的差异（不锁定未绑定的额外 WAN） */
+export const hubBoundWanIdentityDiffs = (
+  nextCfg: Record<string, unknown>,
+  boundWanIf: string | undefined,
+  expectedPublicIpv6?: string,
+): string[] => {
+  const want = String(boundWanIf || '').trim();
+  if (!want) return [];
+  const diffs: string[] = [];
+  const expectedHost = trimIpHost(expectedPublicIpv6).toLowerCase();
+
+  const inv = nextCfg[TOWER_HUB_INVENTORY_KEY];
+  if (inv && typeof inv === 'object' && !Array.isArray(inv)) {
+    const wan = (inv as { wan?: unknown }).wan;
+    if (Array.isArray(wan)) {
+      const hit = wan.find(
+        (row) => row && typeof row === 'object' && ifNamesMatch((row as Record<string, unknown>).ifName, want),
+      ) as Record<string, unknown> | undefined;
+      if (!hit) {
+        diffs.push('wanIf');
+      } else if (expectedHost) {
+        const invV6 = trimIpHost(hit.ipv6).toLowerCase();
+        if (invV6 && invV6 !== expectedHost) diffs.push('publicIpv6');
+      }
+    }
+  }
+
+  if (!hasIfaceInConfig(nextCfg, want)) {
+    if (!diffs.includes('wanIf')) diffs.push('wanIf');
+  } else if (expectedHost) {
+    const fromIface = ifaceIpv6Host(nextCfg, want);
+    if (!fromIface || fromIface !== expectedHost) {
+      if (!diffs.includes('publicIpv6')) diffs.push('publicIpv6');
+    }
+  }
+
+  return diffs;
+};
+
 const lanConfigIpv4Host = (cfg: Record<string, unknown>, ifName: string): string => {
   const pe =
     cfg.pe && typeof cfg.pe === 'object' && !Array.isArray(cfg.pe)
@@ -266,6 +337,14 @@ export const assertSrv6VrConfigUpsertAllowed = async (
         (expected as { innerIp?: string }).innerIp,
       );
       extra.forEach((f) => {
+        if (!fields.includes(f)) fields.push(f);
+      });
+      const extraWan = hubBoundWanIdentityDiffs(
+        nextCfg,
+        tunnel.hubBindings?.wanIf,
+        (expected as { publicIpv6?: string }).publicIpv6,
+      );
+      extraWan.forEach((f) => {
         if (!fields.includes(f)) fields.push(f);
       });
     }
