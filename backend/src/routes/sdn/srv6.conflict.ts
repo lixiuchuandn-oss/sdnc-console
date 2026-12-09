@@ -186,13 +186,18 @@ const checkRdRtOverlap = (
         });
       }
       if (options?.skipRtRdValueOverlap) continue;
-      if (
-        (n.route_distinguisher && n.route_distinguisher === o.route_distinguisher) ||
-        (n.route_target && n.route_target === o.route_target)
-      ) {
+      if (n.route_distinguisher && n.route_distinguisher === o.route_distinguisher) {
         conflicts.push({
           code: 'C-R2',
-          message: `路由标识 ${n.route_distinguisher || n.route_target} 与隧道「${ref.tunnelName}」重复`,
+          message: `路由标识（RD）${n.route_distinguisher} 与隧道「${ref.tunnelName}」重复`,
+          tunnelId: ref.tunnelId,
+          tunnelName: ref.tunnelName,
+        });
+      }
+      if (n.route_target && n.route_target === o.route_target) {
+        conflicts.push({
+          code: 'C-R2',
+          message: `路由目标（RT）${n.route_target} 与隧道「${ref.tunnelName}」重复（独立专网模式下各隧道须使用不同 RT，如需共用专网请改选「共用客户侧」）`,
           tunnelId: ref.tunnelId,
           tunnelName: ref.tunnelName,
         });

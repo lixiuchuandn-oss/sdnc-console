@@ -277,4 +277,43 @@ describe('srv6.conflict', () => {
     expect(primary).toHaveLength(1);
     expect(primary[0].code).toBe('C-N1');
   });
+
+  it('C-R2 distinguishes RT overlap from RD overlap without misleading RD value', () => {
+    const existing = ref('test1-1205', {
+      rdRt: [{ bgpIndex: 1, route_distinguisher: '200:2', route_target: '200:200' }],
+    });
+    const newContrib: Srv6EndpointInjectedDelta = {
+      rdRt: [{ bgpIndex: 2, route_distinguisher: '200:400', route_target: '200:200' }],
+    };
+    const conflicts = detectContributionConflicts(newContrib, [existing], baseline, {
+      hubPeSlot: true,
+      hubVrfMode: 'DEDICATED_VRF',
+    });
+    const cr2 = conflicts.filter((c) => c.code === 'C-R2');
+    expect(cr2).toHaveLength(1);
+    expect(cr2[0].message).toContain('路由目标（RT）200:200');
+    expect(cr2[0].message).not.toContain('200:400');
+  });
+
+  it('C-R2 reports RD overlap and both collisions independently', () => {
+    const existing = ref('T1', {
+      rdRt: [{ bgpIndex: 1, route_distinguisher: '200:2', route_target: '200:200' }],
+    });
+    const rdOnly = detectContributionConflicts(
+      { rdRt: [{ bgpIndex: 2, route_distinguisher: '200:2', route_target: '200:300' }] },
+      [existing],
+      baseline,
+    ).filter((c) => c.code === 'C-R2');
+    expect(rdOnly).toHaveLength(1);
+    expect(rdOnly[0].message).toContain('路由标识（RD）200:2');
+
+    const both = detectContributionConflicts(
+      { rdRt: [{ bgpIndex: 2, route_distinguisher: '200:2', route_target: '200:200' }] },
+      [existing],
+      baseline,
+    ).filter((c) => c.code === 'C-R2');
+    expect(both).toHaveLength(2);
+    expect(both.some((c) => c.message.includes('路由标识（RD）200:2'))).toBe(true);
+    expect(both.some((c) => c.message.includes('路由目标（RT）200:200'))).toBe(true);
+  });
 });

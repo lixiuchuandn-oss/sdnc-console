@@ -21,8 +21,7 @@ import {
 } from './srv6Ipv6';
 import {
   buildSrv6RdRtMetaFromPeEndpoints,
-  extractRdRtFromPeConfigForVrf,
-  validateSrv6RdRtMeta,
+  diagnoseSrv6RdRtEndpoints,
   type Srv6RdRtMeta,
 } from './srv6RdRt';
 import {
@@ -1909,6 +1908,20 @@ const SRv6CreatePage: React.FC = () => {
       : formatPairedEndpointNotes(peAInjected.sid64Error, peBInjected.sid64Error);
   const sid64SkipNote = formatPairedEndpointNotes(peAInjected.sid64Skip, peBInjected.sid64Skip);
 
+  const rdRtDiagnosis = useMemo(() => {
+    const peAInnerIf = formValues?.peAInnerIf ?? form.getFieldValue('peAInnerIf');
+    const peBInnerIf = formValues?.peBInnerIf ?? form.getFieldValue('peBInnerIf');
+    const peAVrf = extractInterfaceVrf(peConfigs.peA, peAInnerIf);
+    const peBVrf = extractInterfaceVrf(peConfigs.peB, peBInnerIf);
+    return diagnoseSrv6RdRtEndpoints({
+      peACfg: peConfigs.peA,
+      peBCfg: peConfigs.peB,
+      peAVrf,
+      peBVrf,
+      fallbackMeta: rdRtMeta,
+    });
+  }, [form, formValues?.peAInnerIf, formValues?.peBInnerIf, peConfigs.peA, peConfigs.peB, rdRtMeta]);
+
   // CE 预览：仅注入 PE 内网 neighbor（与 ce2 一致：无 RD/RT、无 neighbor_disable_connected_check）
   const ceAPreviewCfg = useMemo(() => {
     const ceA = ceConfigs.ceA;
@@ -2166,29 +2179,21 @@ const SRv6CreatePage: React.FC = () => {
 
     const peAVrf = extractInterfaceVrf(peConfigs.peA, peAInnerIf);
     const peBVrf = extractInterfaceVrf(peConfigs.peB, peBInnerIf);
-    const aRdRt = extractRdRtFromPeConfigForVrf(peConfigs.peA, peAVrf);
-    const bRdRt = extractRdRtFromPeConfigForVrf(peConfigs.peB, peBVrf);
-    if (aRdRt.rt && bRdRt.rt && aRdRt.rt !== bRdRt.rt) {
-      message.error('两端 PE 所选 VRF 的 Route Target（RT）不一致，请在 PE 角色向导「BGP 配置（LAN）」中调整为相同 RT');
-      return false;
-    }
-    const fromPe = buildSrv6RdRtMetaFromPeEndpoints({
+    const diag = diagnoseSrv6RdRtEndpoints({
       peACfg: peConfigs.peA,
       peBCfg: peConfigs.peB,
       peAVrf,
       peBVrf,
+      fallbackMeta: editId ? rdRtMeta : null,
     });
-    if (fromPe) {
-      setRdRtMeta(fromPe);
-      return true;
+    if (diag.meta) {
+      setRdRtMeta(diag.meta);
     }
-    if (rdRtMeta && !validateSrv6RdRtMeta(rdRtMeta)) {
-      return true;
+    if (diag.issue) {
+      message.error(diag.issue.toastMessage);
+      return false;
     }
-    message.error(
-      '请在 PE 角色向导第 2 步「BGP 配置（LAN）」中为所选内网 VRF 配置 RD 与 RT，再返回本向导选择内网口',
-    );
-    return false;
+    return true;
   };
 
   /** 第 3 步：创建隧道记录 + 仅保存平台库（不下发设备）；下发在下一步向导中分步执行 */
@@ -2201,19 +2206,21 @@ const SRv6CreatePage: React.FC = () => {
     const values = form.getFieldsValue(true);
     const peAVrfForRd = extractInterfaceVrf(peConfigs.peA, values?.peAInnerIf);
     const peBVrfForRd = extractInterfaceVrf(peConfigs.peB, values?.peBInnerIf);
-    const rdRtForSave =
-      buildSrv6RdRtMetaFromPeEndpoints({
-        peACfg: peConfigs.peA,
-        peBCfg: peConfigs.peB,
-        peAVrf: peAVrfForRd,
-        peBVrf: peBVrfForRd,
-      }) || rdRtMeta;
-    if (validateSrv6RdRtMeta(rdRtForSave)) {
+    const rdRtDiag = diagnoseSrv6RdRtEndpoints({
+      peACfg: peConfigs.peA,
+      peBCfg: peConfigs.peB,
+      peAVrf: peAVrfForRd,
+      peBVrf: peBVrfForRd,
+      fallbackMeta: rdRtMeta,
+    });
+    if (rdRtDiag.issue || !rdRtDiag.meta) {
       message.error(
-        '请在 PE 角色向导第 2 步「BGP 配置（LAN）」中为所选内网 VRF 配置 RD 与 RT，再返回本向导',
+        rdRtDiag.issue?.toastMessage ||
+          '请在 PE 角色向导第 2 步「BGP 配置（LAN）」中为所选内网 VRF 配置 RD 与 RT，再返回本向导',
       );
       return;
     }
+    const rdRtForSave = rdRtDiag.meta;
     setRdRtMeta(rdRtForSave);
     commitPreview();
     const peA = values?.peA;
@@ -2705,12 +2712,12 @@ const SRv6CreatePage: React.FC = () => {
             />
           ) : null}
 
-          {!rdRtMeta || validateSrv6RdRtMeta(rdRtMeta) ? (
+          {rdRtDiagnosis.issue ? (
             <Alert
               type="warning"
               showIcon
-              message="尚未从 PE 读到完整 RD/RT"
-              description="请在各端 PE 角色向导第 2 步「LAN 侧配置 → BGP 配置（LAN）」中填写 Route Distinguisher（RD）与 Route Target（RT），且两端 RT 须一致；保存后再回到本向导选择内网口。"
+              message={rdRtDiagnosis.issue.title}
+              description={rdRtDiagnosis.issue.description}
             />
           ) : (
             <Alert

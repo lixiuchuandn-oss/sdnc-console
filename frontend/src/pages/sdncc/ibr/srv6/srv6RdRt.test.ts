@@ -1,5 +1,6 @@
 import {
   buildSrv6RdRtMetaFromPeEndpoints,
+  diagnoseSrv6RdRtEndpoints,
   extractRdRtFromPeConfigForVrf,
   isValidRdRtToken,
   validateSrv6RdRtMeta,
@@ -79,5 +80,49 @@ describe('srv6RdRt', () => {
     expect(
       buildSrv6RdRtMetaFromPeEndpoints({ peACfg, peBCfg: peBMismatch, peAVrf: 1, peBVrf: 2 }),
     ).toBeNull();
+  });
+
+  it('diagnoseSrv6RdRtEndpoints identifies same_rd, rt_mismatch, missing side, and valid state', () => {
+    const mkPe = (vrf: number, rd?: string, rt?: string) => ({
+      bgp: [{ vrf, address_family: [{ address_family: 'ipv4', modifiler: 'unicast', route_distinguisher: rd, route_target: rt }] }],
+    });
+
+    const sameRd = diagnoseSrv6RdRtEndpoints({
+      peACfg: mkPe(9999, '200:2', '200:200'),
+      peBCfg: mkPe(9999, '200:2', '200:200'),
+      peAVrf: 9999,
+      peBVrf: 9999,
+    });
+    expect(sameRd.issue?.code).toBe('same_rd');
+    expect(sameRd.issue?.title).toContain('200:2');
+    expect(sameRd.issue?.toastMessage).toContain('RD 不能相同');
+
+    const mismatch = diagnoseSrv6RdRtEndpoints({
+      peACfg: mkPe(9999, '200:1', '200:200'),
+      peBCfg: mkPe(9999, '200:2', '200:300'),
+      peAVrf: 9999,
+      peBVrf: 9999,
+    });
+    expect(mismatch.issue?.code).toBe('rt_mismatch');
+    expect(mismatch.issue?.description).toContain('200:200');
+    expect(mismatch.issue?.description).toContain('200:300');
+
+    const missing = diagnoseSrv6RdRtEndpoints({
+      peACfg: mkPe(9999, '200:1', '200:200'),
+      peBCfg: mkPe(9999, '', ''),
+      peAVrf: 9999,
+      peBVrf: 9999,
+    });
+    expect(missing.issue?.code).toBe('missing');
+    expect(missing.issue?.title).toContain('PE-B 缺少 RD/RT');
+
+    const ok = diagnoseSrv6RdRtEndpoints({
+      peACfg: mkPe(9999, '200:1', '200:200'),
+      peBCfg: mkPe(9999, '200:2', '200:200'),
+      peAVrf: 9999,
+      peBVrf: 9999,
+    });
+    expect(ok.issue).toBeNull();
+    expect(ok.meta).toEqual({ rtCommon: '200:200', rdMap: { peA: '200:1', peB: '200:2' } });
   });
 });

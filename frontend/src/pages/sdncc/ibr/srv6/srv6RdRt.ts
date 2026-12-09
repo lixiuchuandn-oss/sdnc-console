@@ -74,3 +74,90 @@ export const buildSrv6RdRtMetaFromPeEndpoints = (args: {
     rdMap: { peA: a.rd, peB: b.rd },
   };
 };
+
+export type Srv6RdRtIssue = {
+  code: 'missing' | 'rt_mismatch' | 'same_rd' | 'invalid_format';
+  title: string;
+  description: string;
+  toastMessage: string;
+};
+
+const formatEndpointMissingHint = (label: string, rd?: string, rt?: string): string | null => {
+  const missing: string[] = [];
+  if (!rd) missing.push('RD');
+  if (!rt) missing.push('RT');
+  return missing.length > 0 ? `${label} 缺少 ${missing.join('/')}` : null;
+};
+
+/** 结合两端 PE 配置与回退档案给出精确的 RD/RT 校验诊断与提示语 */
+export const diagnoseSrv6RdRtEndpoints = (args: {
+  peACfg?: unknown;
+  peBCfg?: unknown;
+  peAVrf?: unknown;
+  peBVrf?: unknown;
+  fallbackMeta?: Srv6RdRtMeta | null;
+}): { meta: Srv6RdRtMeta | null; issue: Srv6RdRtIssue | null } => {
+  const a = extractRdRtFromPeConfigForVrf(args.peACfg, args.peAVrf);
+  const b = extractRdRtFromPeConfigForVrf(args.peBCfg, args.peBVrf);
+
+  if (a.rt && b.rt && a.rt !== b.rt) {
+    return {
+      meta: null,
+      issue: {
+        code: 'rt_mismatch',
+        title: '两端 PE 的路由目标（RT）不一致',
+        description: `PE-A 当前 RT 为 ${a.rt}，PE-B 当前 RT 为 ${b.rt}。请前往 PE 角色向导第 2 步「LAN 侧配置 → BGP 配置（LAN）」将两端 RT 调整为一致后，再返回本向导。`,
+        toastMessage: `两端 PE 所选 VRF 的 Route Target（RT）不一致（PE-A: ${a.rt}，PE-B: ${b.rt}），请在 PE 角色向导「BGP 配置（LAN）」中调整为相同 RT`,
+      },
+    };
+  }
+
+  const meta = buildSrv6RdRtMetaFromPeEndpoints(args) ?? args.fallbackMeta ?? null;
+  if (!meta) {
+    const hints = [
+      args.peACfg ? formatEndpointMissingHint('PE-A', a.rd, a.rt) : null,
+      args.peBCfg ? formatEndpointMissingHint('PE-B', b.rd, b.rt) : null,
+    ].filter((x): x is string => Boolean(x));
+    const hintPrefix = hints.length > 0 ? `（${hints.join('，')}）` : '';
+    return {
+      meta: null,
+      issue: {
+        code: 'missing',
+        title: `尚未从 PE 读到完整 RD/RT${hintPrefix}`,
+        description:
+          '请在各端 PE 角色向导第 2 步「LAN 侧配置 → BGP 配置（LAN）」中填写 Route Distinguisher（RD）与 Route Target（RT），且两端 RT 须一致；保存后再回到本向导选择内网口。',
+        toastMessage:
+          '请在 PE 角色向导第 2 步「BGP 配置（LAN）」中为所选内网 VRF 配置 RD 与 RT，再返回本向导选择内网口',
+      },
+    };
+  }
+
+  const err = validateSrv6RdRtMeta(meta);
+  if (err) {
+    const peA = String(meta.rdMap?.peA ?? '').trim();
+    const peB = String(meta.rdMap?.peB ?? '').trim();
+    if (peA && peA === peB) {
+      return {
+        meta,
+        issue: {
+          code: 'same_rd',
+          title: `PE-A 与 PE-B 的 RD 不能相同（当前均为 ${peA}）`,
+          description:
+            '两端所选内网 VRF 当前配置的 Route Distinguisher（RD）相同，会导致 VPN 路由标识冲突。请前往任一端 PE 角色向导第 2 步「LAN 侧配置 → BGP 配置（LAN）」修改 RD 后，再返回本向导。',
+          toastMessage: `PE-A 与 PE-B 的 RD 不能相同（当前均为 ${peA}），请前往任一端 PE 角色向导第 2 步「BGP 配置（LAN）」修改 RD`,
+        },
+      };
+    }
+    return {
+      meta,
+      issue: {
+        code: 'invalid_format',
+        title: err,
+        description: '请前往 PE 角色向导第 2 步「LAN 侧配置 → BGP 配置（LAN）」检查并修正 RD / RT 配置。',
+        toastMessage: err,
+      },
+    };
+  }
+
+  return { meta, issue: null };
+};
