@@ -40,7 +40,7 @@ async function mapWithConcurrency<T, R>(
  */
 export async function syncVr2ConfigsToPlatform(
   uuids: string[],
-  options?: { concurrency?: number },
+  options?: { concurrency?: number; maxAttempts?: number; onlyMissingRole?: boolean },
 ): Promise<Vr2PlatformSyncResult> {
   const unique = [...new Set(uuids.map((u) => String(u || '').trim()).filter(Boolean))];
   const result: Vr2PlatformSyncResult = {
@@ -57,10 +57,28 @@ export async function syncVr2ConfigsToPlatform(
   }
 
   const configRepo = AppDataSource.getRepository(VRConfig);
-  const concurrency = options?.concurrency ?? 6;
+  let targetUuids = unique;
+  if (options?.onlyMissingRole) {
+    const existingRows = await configRepo.find({ select: ['uuid', 'role'] });
+    const roleByUuid = new Map<string, string>();
+    for (const row of existingRows) {
+      const id = String(row.uuid || '').trim();
+      const role = String(row.role || '').trim();
+      if (id && role) roleByUuid.set(id, role);
+    }
+    targetUuids = unique.filter((u) => !roleByUuid.has(u));
+    result.queried = targetUuids.length;
+    if (targetUuids.length === 0) {
+      result.ok = true;
+      return result;
+    }
+  }
 
-  await mapWithConcurrency(unique, concurrency, async (uuid) => {
-    const r = await getVR2QueryResult(uuid);
+  const concurrency = options?.concurrency ?? 10;
+  const maxAttempts = options?.maxAttempts ?? 1;
+
+  await mapWithConcurrency(targetUuids, concurrency, async (uuid) => {
+    const r = await getVR2QueryResult(uuid, { maxAttempts });
     if (r.transportError) {
       result.errors += 1;
       return;
@@ -84,9 +102,9 @@ export async function syncVr2ConfigsToPlatform(
     }
   });
 
-  result.ok = result.errors < unique.length;
+  result.ok = result.errors < targetUuids.length;
   if (!result.ok && result.updated === 0) {
-    result.error = `VR2 同步全部失败（${result.errors}/${unique.length}）`;
+    result.error = `VR2 同步全部失败（${result.errors}/${targetUuids.length}）`;
   }
   return result;
 }

@@ -196,10 +196,11 @@ vrConfigRoutes.post('/report-management-ip', async (req, res) => {
     }
 
     const ctx = getTenantContext(req as any);
-    const { vr_uuid, management_ip } = req.body || {};
+    const { vr_uuid, management_ip, nic_identity } = req.body || {};
     const result = await vrManagementService.reportManagementIp({
       vr_uuid,
       management_ip,
+      nic_identity,
       tenant_id: ctx?.tenantId,
     });
     return res.json({ code: 200, data: result });

@@ -347,20 +347,42 @@ export const setVRRole = async (
   return await apiPost('/api/vr-config/set-role', { uuid, role });
 };
 
+export const VR2_ROLES_BATCH_SIZE = 50;
+
 /**
- * 批量从 VR2 实时配置回读 IBR 角色（与 IBR Console VR2 面板同源）
+ * 批量从 VR2 实时配置回读 IBR 角色（与 IBR Console VR2 面板同源）。
+ * 后端 /roles-vr2 单次上限 50 个 UUID，超过时自动分片并发查询并合并。
  */
 export const getVRRolesFromVr2 = async (
   uuids: string[],
   options?: { skipCache?: boolean },
 ): Promise<Record<string, string>> => {
-  const ids = uuids.map((u) => String(u || '').trim()).filter(Boolean);
-  if (ids.length === 0) return {};
-  const qs = `?uuids=${encodeURIComponent(ids.join(','))}`;
-  const json = await apiRequest(`/api/vr-config/roles-vr2${qs}`, {
-    skipCache: options?.skipCache ?? true,
-  });
-  return (json?.data?.roles ?? {}) as Record<string, string>;
+  const uniqueIds = Array.from(new Set(uuids.map((u) => String(u || '').trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return {};
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += VR2_ROLES_BATCH_SIZE) {
+    chunks.push(uniqueIds.slice(i, i + VR2_ROLES_BATCH_SIZE));
+  }
+
+  const merged: Record<string, string> = {};
+  const concurrency = 2;
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, chunks.length) }, async () => {
+      while (cursor < chunks.length) {
+        const chunk = chunks[cursor++];
+        if (!chunk || chunk.length === 0) continue;
+        const qs = `?uuids=${encodeURIComponent(chunk.join(','))}`;
+        const json = await apiRequest(`/api/vr-config/roles-vr2${qs}`, {
+          skipCache: options?.skipCache ?? true,
+        });
+        const roles = (json?.data?.roles ?? {}) as Record<string, string>;
+        Object.assign(merged, roles);
+      }
+    }),
+  );
+  return merged;
 };
 
 /**

@@ -140,4 +140,24 @@ describe('syncVr2ConfigsToPlatform', () => {
     expect(r.noConfig).toBe(1);
     expect(save).not.toHaveBeenCalled();
   });
+
+  it('onlyMissingRole queries CSMCTL VR2 solely for VRs without a cached role', async () => {
+    const find = jest.fn(async () => [
+      { uuid: 'pe-has-role', role: 'SPOKE_PE' },
+      { uuid: 'pe-missing-role', role: '' },
+    ]);
+    AppDataSource.getRepository.mockReturnValue({ find, findOne, save, create });
+    rows.set('pe-has-role', { uuid: 'pe-has-role', config_json: LEDGER_JSON, role: 'SPOKE_PE' });
+    rows.set('pe-missing-role', { uuid: 'pe-missing-role', config_json: LEDGER_JSON, role: '' });
+
+    const r = await syncVr2ConfigsToPlatform(['pe-has-role', 'pe-missing-role'], {
+      onlyMissingRole: true,
+    });
+
+    expect(r.ok).toBe(true);
+    expect(r.queried).toBe(1);
+    expect(getVR2).toHaveBeenCalledTimes(1);
+    expect(getVR2).toHaveBeenCalledWith('pe-missing-role', { maxAttempts: 1 });
+    expect(rows.get('pe-missing-role')?.role).toBe('SPOKE_PE');
+  });
 });

@@ -30,6 +30,22 @@ function _ts16() {
   return (Date.now() + '000').slice(0, 16);
 }
 
+const sharedStrictHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 32,
+  rejectUnauthorized: true,
+});
+
+const sharedInsecureHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 32,
+  rejectUnauthorized: false,
+});
+
+function getSharedHttpsAgent(ignoreTls?: boolean): https.Agent {
+  return ignoreTls ? sharedInsecureHttpsAgent : sharedStrictHttpsAgent;
+}
+
 // Generic request helper
 export async function csmRequest(
   config: CsmConfig,
@@ -77,7 +93,7 @@ export async function csmRequest(
 
   if (!ak || !sk) throw new Error('Missing CSM credentials');
 
-  const agent = new https.Agent({ rejectUnauthorized: !ignoreTls });
+  const agent = getSharedHttpsAgent(ignoreTls);
 
   const sKeys = Object.keys(queryObj).sort();
 
@@ -159,7 +175,7 @@ export async function csmRequest(
       error.message?.includes('self-signed certificate')
     ) {
       csmLog.warn('Self-signed certificate detected, retrying with ignoreTls=true...');
-      const insecureAgent = new https.Agent({ rejectUnauthorized: false });
+      const insecureAgent = getSharedHttpsAgent(true);
 
       const retryHeaders: any = {
         tonce: tonceHeader,
@@ -434,7 +450,7 @@ export const csmAdminLogin = async (
       return /^https?:\/\//.test(s) ? s : `https://${s}`;
     }
   })();
-  const agent = new https.Agent({ rejectUnauthorized: !ignoreTls });
+  const agent = getSharedHttpsAgent(ignoreTls);
   const tryUrls = [
     String(loginPath || '/user/customUser'),
     '/csm/login',
@@ -578,7 +594,7 @@ export const csmWebSessionLogin = async (
 ): Promise<CsmWebSessionLoginResult> => {
   const base = csmWebBaseUrl(config, webPort);
   const path = '/csm/api/v1.0/customUserlogin';
-  const agent = new https.Agent({ rejectUnauthorized: !config.ignoreTls });
+  const agent = getSharedHttpsAgent(config.ignoreTls);
   try {
     const resp = await axios({
       method: 'POST',

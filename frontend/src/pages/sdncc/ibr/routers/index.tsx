@@ -179,10 +179,10 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
 
   const handleManualRefresh = async () => {
     setLoading(true);
-    message.loading({ content: '正在同步 IBR 数据（VR1/VR3/VR2）…', key: 'vr_sync' });
+    message.loading({ content: '正在同步 IBR 数据…', key: 'vr_sync' });
     try {
-      await apiPost('/api/vr-instances/refresh', {});
-      message.loading({ content: '正在加载列表与角色…', key: 'vr_sync' });
+      await apiPost('/api/vr-instances/refresh', { mode: 'fast' });
+      message.loading({ content: '正在加载列表…', key: 'vr_sync' });
       await fetchVRInstances(true);
       message.success({ content: '同步完成', key: 'vr_sync' });
     } catch (e) {
@@ -214,41 +214,52 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
 
     if (mergedList.length === 0 || gen !== listLoadGenRef.current) return;
 
-    setRolesLoading(true);
-    try {
-      const roleMap = await buildIbrVrRolesMapFromVr2(mergedList, { skipCache: true });
-      if (gen !== listLoadGenRef.current) return;
-      const applied = applyIbrVrRolesToRows(mergedList, roleMap);
-      setVrs(applied);
-      const resolved = Object.keys(roleMap).length;
-      if (forceList && resolved < mergedList.length) {
-        console.info(`[VR] 角色回读：${resolved}/${mergedList.length}（VR2 优先，无 VR2 时回退平台库）`);
+    // 仅当存在未缓存角色的实例时才按缺口回读 VR2，避免全量 N 次重复扫描
+    if (mergedList.some((row) => !ibrVrRowRole(row))) {
+      setRolesLoading(true);
+      try {
+        const roleMap = await buildIbrVrRolesMapFromVr2(mergedList, {
+          skipCache: true,
+          onlyMissing: true,
+        });
+        if (gen !== listLoadGenRef.current) return;
+        const applied = applyIbrVrRolesToRows(mergedList, roleMap);
+        setVrs(applied);
+        const resolved = Object.keys(roleMap).length;
+        if (forceList && resolved < mergedList.length) {
+          console.info(`[VR] 角色回读：${resolved}/${mergedList.length}（VR2 优先，无 VR2 时回退平台库）`);
+        }
+      } catch (error: unknown) {
+        if (gen !== listLoadGenRef.current) return;
+        console.warn('[VR] 角色回读失败', error);
+        if (forceList) {
+          message.warning('角色回读失败，列表仅显示缓存数据');
+        }
+      } finally {
+        if (gen === listLoadGenRef.current) setRolesLoading(false);
       }
-    } catch (error: unknown) {
-      if (gen !== listLoadGenRef.current) return;
-      console.warn('[VR] 角色回读失败', error);
-      if (forceList) {
-        message.warning('角色回读失败，列表仅显示缓存数据');
-      }
-    } finally {
-      if (gen === listLoadGenRef.current) setRolesLoading(false);
     }
 
-    try {
-      const withNic = await attachPaasNicIdentityToVrRows(mergedList, { skipCache: true });
-      if (gen !== listLoadGenRef.current) return;
-      setVrs((prev) => {
-        const byId = new Map(withNic.map((row) => [ibrVrRowId(row), row]));
-        return prev.map((row) => {
-          const next = byId.get(ibrVrRowId(row));
-          if (!next?.paasNicIdentity) return row;
-          return { ...row, paasNicIdentity: next.paasNicIdentity };
+    // 兼容未上报 nic_identity 的旧设备：后台异步按需补全，不阻塞列表与「同步完成」提示
+    void attachPaasNicIdentityToVrRows(mergedList, { skipCache: true, timeoutMs: 4000 })
+      .then((withNic) => {
+        if (gen !== listLoadGenRef.current) return;
+        setVrs((prev) => {
+          const byId = new Map(withNic.map((row) => [ibrVrRowId(row), row]));
+          let changed = false;
+          const nextRows = prev.map((row) => {
+            const next = byId.get(ibrVrRowId(row));
+            if (!next?.paasNicIdentity || row.paasNicIdentity) return row;
+            changed = true;
+            return { ...row, paasNicIdentity: next.paasNicIdentity };
+          });
+          return changed ? nextRows : prev;
         });
+      })
+      .catch((error: unknown) => {
+        if (gen !== listLoadGenRef.current) return;
+        console.warn('[VR] PaaS 网卡身份回读失败', error);
       });
-    } catch (error: unknown) {
-      if (gen !== listLoadGenRef.current) return;
-      console.warn('[VR] PaaS 网卡身份回读失败', error);
-    }
   };
 
   // 页面加载时：先远端拉取并入库一次

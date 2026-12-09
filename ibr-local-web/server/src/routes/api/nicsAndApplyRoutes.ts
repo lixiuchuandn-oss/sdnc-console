@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { readFileSync } from 'node:fs';
+import { kickManagementIpReport } from '../../lib/managementIpReporter.js';
 import { applyExtraLans, applyNetConfig, ensureNicRolesSnapshotFresh, resolveOsNicAttachPci, syncNicRolesSnapshot } from '../../services/network/netApply.js';
 import {
 	FACTORY_RESET_CONFIRM,
@@ -54,6 +55,9 @@ export function createNicsAndApplyRouter(): Router {
 				private_ip: req.body?.private_ip,
 				private_ipv6: req.body?.private_ipv6,
 			});
+			if ((result as { ok?: unknown })?.ok !== false) {
+				kickManagementIpReport('nic-apply');
+			}
 			res.json(result);
 		} catch (e) {
 			const msg = (e as Error).message || '配置失败';
@@ -135,6 +139,7 @@ export function createNicsAndApplyRouter(): Router {
 			res.status(500).json({ ok: false, logs, error: logs.find((l) => l.includes('网卡快照同步失败')) ?? '快照失败' });
 			return;
 		}
+		kickManagementIpReport('nic-apply');
 		res.json({ ok: true, logs, nic_roles: readNicRolesConf(paths) });
 	});
 
@@ -239,6 +244,7 @@ export function createNicsAndApplyRouter(): Router {
 			});
 			return;
 		}
+		kickManagementIpReport('nic-apply');
 		res.json({
 			ok: true,
 			logs: result.logs,

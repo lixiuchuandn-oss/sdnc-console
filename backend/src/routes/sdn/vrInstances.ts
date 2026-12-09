@@ -5,6 +5,7 @@ import { VRCacheExtended } from '../../entities/vRouter/VRCacheExtended';
 import { VRCacheDevice } from '../../entities/vRouter/VRCacheDevice';
 import { VRCacheService, type VrCacheSyncDiagnostics } from '../../services/vrouter/VRCacheService';
 import { extractRoleFromVr2Config } from '../../services/vrouter/ibrVrRoleResolve';
+import { parsePaasNicIdentityJson } from '../../services/vrouter/paasNicIdentityUtils';
 import {
   getVR2QueryResult,
   getVR3ListMeta,
@@ -53,7 +54,7 @@ function safeJsonParse<T = any>(raw: any, fallback: T): T {
   }
 }
 
-function mergeOne(params: {
+export function mergeOne(params: {
   uuid: string;
   basicRow?: VRCacheBasic | null;
   extendedRow?: VRCacheExtended | null;
@@ -115,6 +116,13 @@ function mergeOne(params: {
   }
   if (deviceData && typeof deviceData === 'object') {
     merged.vr_tower_vrctl = deviceData;
+    const paasNicIdentity = parsePaasNicIdentityJson(deviceData.paasNicIdentityJson);
+    if (paasNicIdentity) {
+      merged.paasNicIdentity = paasNicIdentity;
+      if (deviceData.paasNicIdentityUpdatedAt) {
+        merged.paas_nic_identity_updated_at = deviceData.paasNicIdentityUpdatedAt;
+      }
+    }
   }
   if (params.vr2Query != null) {
     merged._vr2_query = params.vr2Query;
@@ -155,7 +163,8 @@ function mergeOne(params: {
 /** 从 CSM 拉回 VR1/VR3、VR2→vr_config 回写、本地 device 镜像；失败侧清空，避免与对端不一致的旧快照 */
 vrInstancesRoutes.post('/refresh', async (req, res) => {
   try {
-    await VRCacheService.getInstance().syncAll();
+    const mode = req.body?.mode === 'fast' ? 'fast' : 'full';
+    await VRCacheService.getInstance().syncAll({ mode });
     const diagnostics = VRCacheService.getInstance().getLastSyncDiagnostics();
     res.json({
       message: 'ok',

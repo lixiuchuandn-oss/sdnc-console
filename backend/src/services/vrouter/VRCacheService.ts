@@ -55,12 +55,16 @@ export type VrCacheSyncDiagnostics = {
   vr3: VrCacheSyncPart;
   vr2: VrCacheSyncPart;
   device: VrCacheSyncPart;
+  vr2_mode?: 'full' | 'fast-background';
 };
 
 export class VRCacheService {
   private static instance: VRCacheService;
   /** 串行队列：同步进行中时新请求排队，避免「直接 return 什么都不做」导致手动刷新无效果 */
   private syncChain: Promise<void> = Promise.resolve();
+  private inFlightFullSync: Promise<void> | null = null;
+  private inFlightFastSync: Promise<void> | null = null;
+  private bgVr2Promise: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
   private lastSyncDiagnostics: VrCacheSyncDiagnostics | null = null;
 
@@ -96,17 +100,37 @@ export class VRCacheService {
     vrCacheLog.info('后台同步任务已停止。');
   }
 
-  public async syncAll(): Promise<void> {
+  public async syncAll(options?: { mode?: 'full' | 'fast' }): Promise<void> {
+    const mode = options?.mode === 'fast' ? 'fast' : 'full';
+    if (this.inFlightFullSync) {
+      return this.inFlightFullSync;
+    }
+    if (mode === 'fast' && this.inFlightFastSync) {
+      return this.inFlightFastSync;
+    }
+
     const job = async () => {
-      vrCacheLog.info('开始全量同步...');
+      vrCacheLog.info(`开始同步 (mode=${mode})...`);
       const syncedAt = new Date().toISOString();
       try {
         const [vr1, vr3] = await Promise.all([this.syncBasicCache(), this.syncExtendedCache()]);
         await this.reconcileVrCachesAfterSync(vr1, vr3);
-        const vr2 = await this.syncVr2PlatformCache(vr1);
+        const vr2 = await this.syncVr2PlatformCache(vr1, {
+          onlyMissingRole: mode === 'fast',
+        });
         const device = await this.syncDeviceCache();
-        this.lastSyncDiagnostics = { syncedAt, vr1, vr3, vr2, device };
-        vrCacheLog.info('全量同步完成。');
+        this.lastSyncDiagnostics = {
+          syncedAt,
+          vr1,
+          vr3,
+          vr2,
+          device,
+          vr2_mode: mode === 'fast' ? 'fast-background' : 'full',
+        };
+        vrCacheLog.info(`同步完成 (mode=${mode})。`);
+        if (mode === 'fast' && vr1.ok) {
+          this.triggerBackgroundFullVr2Refresh(vr1);
+        }
       } catch (err) {
         vrCacheLog.error('严重错误:', summarizeVrCacheError(err));
       }
@@ -117,7 +141,41 @@ export class VRCacheService {
       () => undefined,
       () => undefined,
     );
-    await p;
+    const tracked = p.finally(() => {
+      if (mode === 'full') {
+        if (this.inFlightFullSync === tracked) this.inFlightFullSync = null;
+      } else if (this.inFlightFastSync === tracked) {
+        this.inFlightFastSync = null;
+      }
+    });
+    if (mode === 'full') {
+      this.inFlightFullSync = tracked;
+    } else {
+      this.inFlightFastSync = tracked;
+    }
+    await tracked;
+  }
+
+  private triggerBackgroundFullVr2Refresh(vr1: VrCacheSyncPart): void {
+    if (this.bgVr2Promise) return;
+    this.bgVr2Promise = (async () => {
+      try {
+        const vr2 = await this.syncVr2PlatformCache(vr1, { onlyMissingRole: false });
+        const device = await this.syncDeviceCache();
+        if (this.lastSyncDiagnostics) {
+          this.lastSyncDiagnostics = {
+            ...this.lastSyncDiagnostics,
+            vr2,
+            device,
+            vr2_mode: 'full',
+          };
+        }
+      } catch (err) {
+        vrCacheLog.warn('后台全量 VR2 角色同步失败:', summarizeVrCacheError(err));
+      } finally {
+        this.bgVr2Promise = null;
+      }
+    })();
   }
 
   /**
@@ -281,7 +339,10 @@ export class VRCacheService {
   }
 
   /** VR1 成功后：从 CSM VR2 回写 vr_config，再刷新 device 镜像 */
-  private async syncVr2PlatformCache(vr1: VrCacheSyncPart): Promise<VrCacheSyncPart> {
+  private async syncVr2PlatformCache(
+    vr1: VrCacheSyncPart,
+    options?: { onlyMissingRole?: boolean },
+  ): Promise<VrCacheSyncPart> {
     const part: VrCacheSyncPart = { ok: false };
     if (!vr1.ok) {
       part.ok = true;
@@ -290,12 +351,16 @@ export class VRCacheService {
       return part;
     }
 
-    vrCacheLog.info('开始同步 VR2 配置...');
+    vrCacheLog.info(
+      options?.onlyMissingRole ? '开始快速补全缺失 VR2 角色...' : '开始同步 VR2 配置...',
+    );
     try {
       const basicRepo = AppDataSource.getRepository(VRCacheBasic);
       const basics = await basicRepo.find();
       const uuids = basics.map((b) => String(b.uuid || '').trim()).filter(Boolean);
-      const r = await syncVr2ConfigsToPlatform(uuids);
+      const r = await syncVr2ConfigsToPlatform(uuids, {
+        onlyMissingRole: options?.onlyMissingRole,
+      });
       part.rowCount = r.updated;
       part.skipped_no_config = r.noConfig;
       part.skipped_srv6_ledger = r.skippedLedger;

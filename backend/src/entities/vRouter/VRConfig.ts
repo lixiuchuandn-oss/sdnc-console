@@ -68,6 +68,13 @@ export class VRConfig {
   @Column({ type: 'varchar', length: 64, nullable: true })
   managementIp?: string;
 
+  /** 设备 PaaS 上报的轻量 WAN/LAN 身份 JSON（避免列表页逐台实时查 /status） */
+  @Column({ type: 'text', nullable: true })
+  paasNicIdentityJson?: string | null;
+
+  @Column({ type: 'datetime', nullable: true })
+  paasNicIdentityUpdatedAt?: Date | null;
+
   @CreateDateColumn({ type: 'datetime' })
   created_at!: Date;
 

@@ -189,10 +189,15 @@ export async function fetchIbrDeviceLogs(vrUuid: string): Promise<string> {
 
 export async function fetchIbrDeviceStatus(
 	vrUuid: string,
-	options?: { skipCache?: boolean },
+	options?: { skipCache?: boolean; timeoutMs?: number },
 ): Promise<IbrDeviceStatusResp> {
+	const timeoutMs =
+		typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+			? Math.round(options.timeoutMs)
+			: null;
+	const qs = timeoutMs ? `?timeout_ms=${timeoutMs}` : '';
 	const res = await apiRequest(
-		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/status`,
+		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/status${qs}`,
 		{ skipCache: options?.skipCache ?? true },
 	);
 	return unwrapData<IbrDeviceStatusResp>(res);

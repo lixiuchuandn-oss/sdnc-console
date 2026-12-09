@@ -4,6 +4,7 @@ import {
   ibrLocalWebClient,
   getManagementIpForVr,
 } from '../../services/vrouter/ibrLocalWebClient';
+import { savePaasNicIdentityForVr } from '../../services/vrouter/vrManagementService';
 import { logger } from '../../utils/logger';
 
 const deviceOpsLog = logger.child('VR-DeviceOps');
@@ -66,8 +67,14 @@ export function registerVrDeviceOpsRoutes(router: Router): void {
   router.get('/:uuid/device/status', async (req, res) => {
     try {
       const uuid = String(req.params.uuid || '').trim();
+      const rawTimeoutMs = Number(req.query.timeout_ms);
+      const timeoutMs =
+        Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+          ? Math.max(1000, Math.min(30_000, Math.round(rawTimeoutMs)))
+          : undefined;
       const managementIp = await getManagementIpForVr(uuid);
-      const data = await ibrLocalWebClient.status(managementIp);
+      const data = await ibrLocalWebClient.status(managementIp, { timeoutMs });
+      void savePaasNicIdentityForVr(uuid, data).catch(() => undefined);
       return res.json({ code: 200, msg: 'ok', data });
     } catch (err) {
       return mapDeviceOpsError(res, err);

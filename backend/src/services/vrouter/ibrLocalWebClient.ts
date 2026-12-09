@@ -171,11 +171,8 @@ export async function ibrLocalWebNorthRequest<T = unknown>(params: {
         }
         throw err;
       }
-      lastError = wrapTransportError(params.managementIp, err);
-      if (i < urlCandidates.length - 1) {
-        continue;
-      }
-      throw lastError;
+      // 传输层错误（超时 / 连接拒绝等）说明设备不可达，不再尝试旧 /api 路径以免耗时翻倍。
+      throw wrapTransportError(params.managementIp, err);
     }
   }
 
@@ -552,12 +549,15 @@ export const ibrLocalWebClient = {
     return this.resetRegistrationIdentity(managementIp, uuid);
   },
 
-  async status(managementIp: string): Promise<Record<string, unknown>> {
+  async status(
+    managementIp: string,
+    options?: { timeoutMs?: number },
+  ): Promise<Record<string, unknown>> {
     return ibrLocalWebNorthRequest<Record<string, unknown>>({
       managementIp,
       method: 'GET',
       path: '/status',
-      timeoutMs: 30_000,
+      timeoutMs: options?.timeoutMs ?? 30_000,
     });
   },
 

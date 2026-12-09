@@ -33,10 +33,11 @@ export function registerPublicVrManagementRoutes(app: Express): void {
         return res.status(401).json({ message: secretErr });
       }
 
-      const { vr_uuid, management_ip } = req.body || {};
+      const { vr_uuid, management_ip, nic_identity } = req.body || {};
       const result = await vrManagementService.reportManagementIp({
         vr_uuid,
         management_ip,
+        nic_identity,
       });
       return res.json({ code: 200, data: result });
     } catch (err: unknown) {

@@ -52,8 +52,8 @@ export async function resolveVrRolesFromVr2(
   const roles: Record<string, string> = {};
   if (unique.length === 0) return roles;
 
-  await mapWithConcurrency(unique, options?.concurrency ?? 8, async (uuid) => {
-    const r = await getVR2QueryResult(uuid);
+  await mapWithConcurrency(unique, options?.concurrency ?? 10, async (uuid) => {
+    const r = await getVR2QueryResult(uuid, { maxAttempts: 1 });
     const role = extractRoleFromVr2Config(r.config);
     if (role) roles[uuid] = role;
     return null;

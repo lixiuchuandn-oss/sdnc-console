@@ -3,6 +3,7 @@ import { VRConfig } from '../../entities/vRouter/VRConfig';
 import { logger } from '../../utils/logger';
 import { bindBgpRouterIdFromManagementIp } from './bgpRouterIdFromMgmt';
 import { normalizeManagementIp } from './managementIpUtils';
+import { normalizePaasNicIdentity } from './paasNicIdentityUtils';
 
 const vrMgmLog = logger.child('VR-Mgmt');
 
@@ -29,6 +30,7 @@ export interface BindResult {
 export interface ReportManagementIpPayload {
   vr_uuid: string;
   management_ip: string;
+  nic_identity?: unknown;
   /** 租户用户上报时写入/校验归属 */
   tenant_id?: string | null;
 }
@@ -36,6 +38,7 @@ export interface ReportManagementIpPayload {
 export interface ReportManagementIpResult {
   vr_unique_id: string;
   management_ip: string;
+  paas_nic_identity_updated?: boolean;
   updated_at: string;
 }
 
@@ -157,6 +160,19 @@ export const vrManagementService = {
     const previousManagementIp = String(record.managementIp ?? '').trim() || null;
     record.managementIp = managementIp;
 
+    let nicIdentityUpdated = false;
+    if (payload.nic_identity !== undefined) {
+      const normalizedIdentity = normalizePaasNicIdentity(payload.nic_identity);
+      if (normalizedIdentity) {
+        const nextJson = JSON.stringify(normalizedIdentity);
+        if (record.paasNicIdentityJson !== nextJson) {
+          record.paasNicIdentityJson = nextJson;
+          nicIdentityUpdated = true;
+        }
+        record.paasNicIdentityUpdatedAt = new Date();
+      }
+    }
+
     const bind = bindBgpRouterIdFromManagementIp(
       record.config_json,
       managementIp,
@@ -177,7 +193,31 @@ export const vrManagementService = {
     return {
       vr_unique_id: record.uuid,
       management_ip: managementIp,
+      paas_nic_identity_updated: nicIdentityUpdated,
       updated_at: record.updated_at.toISOString(),
     };
   },
 };
+
+/** 兼容未升级上报器的旧设备：代理 /device/status 成功时顺便回填轻量 WAN/LAN 身份到本地缓存。 */
+export async function savePaasNicIdentityForVr(
+  vrUuid: string,
+  rawStatusOrIdentity: unknown,
+): Promise<boolean> {
+  const uuid = String(vrUuid || '').trim();
+  if (!uuid) return false;
+  const normalized = normalizePaasNicIdentity(rawStatusOrIdentity);
+  if (!normalized) return false;
+
+  const nextJson = JSON.stringify(normalized);
+  const repository = AppDataSource.getRepository(VRConfig);
+  const record = await repository.findOne({ where: { uuid } });
+  if (!record) return false;
+  if (record.paasNicIdentityJson === nextJson) return false;
+
+  record.paasNicIdentityJson = nextJson;
+  record.paasNicIdentityUpdatedAt = new Date();
+  await repository.save(record);
+  await syncVrCacheDeviceFromConfig(record);
+  return true;
+}

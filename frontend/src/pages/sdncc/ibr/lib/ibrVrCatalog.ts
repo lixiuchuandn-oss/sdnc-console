@@ -79,12 +79,14 @@ export function normalizeVrRoleLabel(role: string): string {
 
 /**
  * 批量回读 IBR 角色：VR2 实时优先，缺失时回退平台 vr_config / VR1 缓存（与 HA 组校验同源）。
+ * onlyMissing=true 时仅对尚无缓存 role 的行查询 CSMCTL VR2。
  */
 export async function buildIbrVrRolesMapFromVr2(
   vrs: IbrVrRow[],
-  options?: { skipCache?: boolean },
+  options?: { skipCache?: boolean; onlyMissing?: boolean },
 ): Promise<Record<string, string>> {
-  const ids = [...new Set(vrs.map(ibrVrRowId).filter(Boolean))];
+  const targetRows = options?.onlyMissing ? vrs.filter((vr) => !ibrVrRowRole(vr)) : vrs;
+  const ids = [...new Set(targetRows.map(ibrVrRowId).filter(Boolean))];
   let vr2Roles: Record<string, string> = {};
   if (ids.length > 0) {
     try {

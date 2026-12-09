@@ -246,7 +246,10 @@ export async function fetchAllVR3RowsFromCsm(
 /**
  * VR2 单次查询：解析后的配置体、业务错误、传输错误、原始 HTTP JSON（供路由聚合与排障）。
  */
-export async function getVR2QueryResult(uuid: string): Promise<{
+export async function getVR2QueryResult(
+  uuid: string,
+  options?: { maxAttempts?: number; retryDelayMs?: number },
+): Promise<{
   config: any | null;
   csmBizError: CsmVrBizError | null;
   transportError: string | null;
@@ -264,11 +267,13 @@ export async function getVR2QueryResult(uuid: string): Promise<{
 
   const config = csmVrConfig();
   const query = { uuid: u };
+  const maxAttempts = Math.max(1, Math.min(options?.maxAttempts ?? 3, 5));
+  const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 1000);
 
   let lastError: unknown = null;
   let lastRaw: unknown = null;
 
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
     try {
       const raw = await csmRequest(config, PATH_VR2_CONFIG, query, 'GET');
       lastRaw = raw;
@@ -311,8 +316,10 @@ export async function getVR2QueryResult(uuid: string): Promise<{
     } catch (e: unknown) {
       lastError = e;
       const msg = e instanceof Error ? e.message : String(e);
-      vrCtlLog.debug(`VR2 query attempt ${i + 1}/3 failed (${u}): ${msg}`);
-      await new Promise((r) => setTimeout(r, 1000));
+      vrCtlLog.debug(`VR2 query attempt ${i + 1}/${maxAttempts} failed (${u}): ${msg}`);
+      if (i + 1 < maxAttempts && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
     }
   }
 

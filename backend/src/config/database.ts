@@ -97,3 +97,37 @@ export async function ensureVrConfigRolePreSnapshotColumn() {
     throw error;
   }
 }
+
+/** 兼容旧库：vr_config.paasNicIdentityJson / paasNicIdentityUpdatedAt */
+export async function ensureVrConfigPaasNicIdentityColumns() {
+  try {
+    if (!AppDataSource.isInitialized) {
+      dbLog.warn('数据库未初始化，跳过 vr_config.paasNicIdentity 检查');
+      return;
+    }
+    const tables = await AppDataSource.query(
+      `SELECT name FROM sqlite_master WHERE type='table' AND name='vr_config'`,
+    );
+    if (!Array.isArray(tables) || tables.length === 0) return;
+    const cols = await AppDataSource.query(`PRAGMA table_info(vr_config)`);
+    const names = new Set(
+      Array.isArray(cols) ? cols.map((c: { name?: string }) => String(c.name || '')) : [],
+    );
+    if (!names.has('paasNicIdentityJson')) {
+      dbLog.info('为 vr_config 表添加 paasNicIdentityJson 列...');
+      await AppDataSource.query(`ALTER TABLE "vr_config" ADD COLUMN "paasNicIdentityJson" text`);
+    }
+    if (!names.has('paasNicIdentityUpdatedAt')) {
+      dbLog.info('为 vr_config 表添加 paasNicIdentityUpdatedAt 列...');
+      await AppDataSource.query(
+        `ALTER TABLE "vr_config" ADD COLUMN "paasNicIdentityUpdatedAt" datetime`,
+      );
+    }
+  } catch (error) {
+    dbLog.error(
+      'vr_config.paasNicIdentity 迁移失败:',
+      error instanceof Error ? error.message : String(error),
+    );
+    throw error;
+  }
+}
