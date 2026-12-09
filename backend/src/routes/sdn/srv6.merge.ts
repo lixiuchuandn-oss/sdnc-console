@@ -9,7 +9,7 @@ import {
   parseHubInventoryFromBaseline,
   stripTowerExtensionsFromDeviceBaseline,
 } from './srv6.hubInventory';
-import { stripHaVrrpSlice } from '../../utils/stripVrrpOwnedFields';
+import { stripForeignDomains } from '../../utils/vrConfigDomains';
 
 export type ConfigJson = Record<string, unknown>;
 
@@ -281,6 +281,6 @@ export const mergeBaselineWithContributions = (
   if (!Array.isArray(result.ipv6_route)) {
     result.ipv6_route = [];
   }
-  // SRv6 公式不拥有 HA VRRP：旧基线冻过的 auth_pass/priority 不得进入下发意图
-  return stripHaVrrpSlice(result) as ConfigJson;
+  // SRv6 公式不拥有邻域（HA VRRP / ACL / NAT / IPsec）：旧基线冻过的切片不得进入下发意图
+  return stripForeignDomains(result, 'srv6') as ConfigJson;
 };

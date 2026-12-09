@@ -1,9 +1,9 @@
 /**
- * SRv6 账本/公式对账忽略：
- * - HA VRRP（顶层 vrrp[] 与接口行 vrrp）
- * - 接口 ipv6_nd_proxy（PE 向导/窄通道全量 POST 负责启停；SRv6 账本不拥有、不校正）
- * 不修改入参。
+ * SRv6 账本/公式对账忽略（HA VRRP 兼容层；通用多域隔离实现见 vrConfigDomains.ts）。
+ * - freezeSrv6BaselineJson 已委托给 vrConfigDomains（剥离全部非 SRv6 邻域）
+ * - stripHaVrrpSlice / stitchHaVrrpSlice / stripVrrpOwnedFields 保持既有 VRRP 语义向后兼容
  */
+export { freezeSrv6BaselineJson } from './vrConfigDomains';
 
 const isIfaceArrayKey = (key: string): boolean =>
   key === 'interface' ||
@@ -36,20 +36,6 @@ export const stripHaVrrpSlice = (config: unknown): unknown => {
   });
   delete out.vrrp;
   return out;
-};
-
-/**
- * 冻结进 srv6BaselineJson 前去掉 HA VRRP，避免删隧道/recompute 把旧口令、priority 等盖回设备。
- * 解析失败则原样返回（调用方仍会因 JSON 非法在别处失败）。
- */
-export const freezeSrv6BaselineJson = (raw: string): string => {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return raw;
-    return JSON.stringify(stripHaVrrpSlice(parsed));
-  } catch {
-    return raw;
-  }
 };
 
 const deepClone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;

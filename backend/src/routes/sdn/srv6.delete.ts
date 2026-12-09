@@ -3,7 +3,7 @@ import { SRv6Tunnel } from '../../entities/vRouter/SRv6Tunnel';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
 import { pushVRConfig } from '../../services/vrouter/vrConfigDeploy';
 import type { Srv6EndpointSlot } from '../../entities/vRouter/srv6Tunnel.types';
-import { stitchHaVrrpSlice } from '../../utils/stripVrrpOwnedFields';
+import { stitchForeignDomains } from '../../utils/vrConfigDomains';
 import { parseSrv6Baseline } from './srv6.baseline';
 import { resetSrv6BaselineWhenNoTunnels } from './srv6.baseline';
 import { recomputeVrEffectiveConfig } from './srv6.recompute';
@@ -105,15 +105,15 @@ export const revertSrv6TunnelInjections = async (tunnel: SRv6Tunnel): Promise<Re
   const pushed: PreparedRevert[] = [];
   for (const item of prepared) {
     try {
-      const pushResult = await pushVRConfig({
+      await pushVRConfig({
         vrId: item.vrId,
         domain: 'srv6',
         platformConfig: item.nextConfig as Record<string, unknown>,
         acknowledgeDrift: true,
         persistPlatform: false,
       });
-      // 设备下发已按 H0 保留现网 VRRP；写库用公式 + 合并稿 VRRP，避免共享账本被剥光
-      item.ledgerConfig = stitchHaVrrpSlice(item.nextConfig, pushResult.mergedConfig);
+      // 设备下发保留现网邻域；写回账本从原账本缝回邻域，避免设备旧邻域倒灌进平台库
+      item.ledgerConfig = stitchForeignDomains(item.nextConfig, item.originalConfig, 'srv6');
       pushed.push(item);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -144,7 +144,7 @@ export const revertSrv6TunnelInjections = async (tunnel: SRv6Tunnel): Promise<Re
     await AppDataSource.transaction(async (manager) => {
       for (const item of prepared) {
         item.record.config_json = JSON.stringify(
-          item.ledgerConfig ?? stitchHaVrrpSlice(item.nextConfig, item.originalConfig),
+          item.ledgerConfig ?? stitchForeignDomains(item.nextConfig, item.originalConfig, 'srv6'),
         );
         await manager.save(VRConfig, item.record);
       }

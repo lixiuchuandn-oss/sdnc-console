@@ -291,20 +291,55 @@ describe('vrConfigDeploy', () => {
     expect(conflicts[0].key).toBe('acl');
   });
 
-  it('detectDeployDrift reports platform stale for srv6 without blocking other domains', () => {
+  it('detectDeployDrift does not flag non-srv6 domains (acl/nat/ipsec/vrrp) when pushing srv6', () => {
     const device = {
       acl: [{ acl_id: 99 }],
+      nat: [{ name: 'n1' }],
+      nat_address_group: [{ group_id: 7, static_mapping: [] }],
+      ipsec: [{ ID: 'vpn-old' }],
       bgp: [{ asn: 1 }],
     };
     const platform = {
       bgp: [{ asn: 429 }],
       acl: [],
+      nat_address_group: [],
     };
     const conflicts = detectDeployDrift(device, platform, 'srv6');
     const blockers = getBlockingDriftConflicts(conflicts);
     expect(blockers.some((c) => c.key === 'bgp')).toBe(true);
-    expect(conflicts.some((c) => c.kind === 'PLATFORM_STALE' && c.key === 'acl')).toBe(true);
-    expect(blockers.some((c) => c.key === 'acl')).toBe(false);
+    expect(conflicts.some((c) => c.key === 'acl')).toBe(false);
+    expect(conflicts.some((c) => c.key === 'nat')).toBe(false);
+    expect(conflicts.some((c) => c.key === 'nat_address_group')).toBe(false);
+    expect(conflicts.some((c) => c.key === 'ipsec')).toBe(false);
+  });
+
+  it('merge srv6 preserves device interface acl/nat fields and ignores them in detectDeployDrift', () => {
+    const device = {
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          ipv4_static: '11.1.1.11/24',
+          acl: [{ acl_id: 2000, direction: 'in' }],
+          nat_outbound: [{ acl_id: 2001 }],
+        },
+      ],
+      bgp: [{ asn: 65001 }],
+    };
+    const platform = {
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          ipv4_static: '11.1.1.11/24',
+          acl: [{ acl_id: 999, direction: 'out' }],
+        },
+      ],
+      bgp: [{ asn: 65001 }],
+    };
+    expect(getBlockingDriftConflicts(detectDeployDrift(device, platform, 'srv6'))).toEqual([]);
+    const merged = mergeDeviceWithPlatformSlice(device, platform, 'srv6');
+    const row = (merged.interfaces_GigabitEthernet as Record<string, unknown>[])[0];
+    expect(row.acl).toEqual([{ acl_id: 2000, direction: 'in' }]);
+    expect(row.nat_outbound).toEqual([{ acl_id: 2001 }]);
   });
 
   it('detectDeployDrift skips srv6 when platform only injects extra neighbors/routes', () => {

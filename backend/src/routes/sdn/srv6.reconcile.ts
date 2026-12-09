@@ -6,7 +6,7 @@ import {
   diffConfigSemantic,
   formatConfigSemanticDiffs,
 } from '../../utils/configSemanticEqual';
-import { stitchHaVrrpSlice, stripVrrpOwnedFields } from '../../utils/stripVrrpOwnedFields';
+import { stitchForeignDomains, stripForeignDomains } from '../../utils/vrConfigDomains';
 import { withSqliteWriteLock } from '../../utils/sqliteWriteLock';
 import { parseSrv6Baseline } from './srv6.baseline';
 import { listAliveContributionsForVr, recomputeVrEffectiveConfig } from './srv6.recompute';
@@ -45,12 +45,15 @@ export type Srv6ReconcileReport = {
 
 export const jsonEqual = (a: unknown, b: unknown): boolean => configBusinessEqual(a, b);
 
-/** SRv6 账本 ≟ 公式：忽略 HA VRRP（H0 下发会把设备 vrrp 写回账本，但不属于隧道公式） */
+const stripForSrv6Ledger = (cfg: unknown): unknown =>
+  stripForeignDomains(cfg, 'srv6', { includeCompareOnlyIfaceFields: true });
+
+/** SRv6 账本 ≟ 公式：忽略非 SRv6 邻域（VRRP/ACL/NAT/IPsec）与接口 ipv6_nd_proxy */
 export const srv6LedgerEqual = (a: unknown, b: unknown): boolean =>
-  configBusinessEqual(stripVrrpOwnedFields(a), stripVrrpOwnedFields(b));
+  configBusinessEqual(stripForSrv6Ledger(a), stripForSrv6Ledger(b));
 
 const describeLedgerDrift = (actual: unknown, expected: unknown): string => {
-  const diffs = diffConfigSemantic(stripVrrpOwnedFields(actual), stripVrrpOwnedFields(expected));
+  const diffs = diffConfigSemantic(stripForSrv6Ledger(actual), stripForSrv6Ledger(expected));
   if (!diffs.length) {
     return '平台账本与「向导基线 + 存活隧道叠加」不一致';
   }
@@ -132,7 +135,7 @@ export const reconcileSrv6Vr = async (
     item.issues.push({
       code: 'ORPHAN_BASELINE_DRIFT',
       message: `当前无存活隧道，但平台账本与向导基线不一致：${formatConfigSemanticDiffs(
-        diffConfigSemantic(stripVrrpOwnedFields(actual), stripVrrpOwnedFields(baseline)),
+        diffConfigSemantic(stripForSrv6Ledger(actual), stripForSrv6Ledger(baseline)),
         { leftLabel: '账本', rightLabel: '基线', limit: 4 },
       )}`,
     });
@@ -164,8 +167,8 @@ export const reconcileSrv6Vr = async (
         await withSqliteWriteLock(`srv6-vr:${id}`, async () => {
           const row = await vrRepo().findOne({ where: { uuid: id } });
           if (!row) return;
-          // 基线无 VRRP；缝上当前账本 HA 片，避免对账修复抹掉邻域
-          row.config_json = JSON.stringify(stitchHaVrrpSlice(baseline, actual));
+          // 基线无邻域；缝上当前账本邻域（VRRP/ACL/NAT/IPsec），避免对账修复抹掉或复活旧基线邻域
+          row.config_json = JSON.stringify(stitchForeignDomains(baseline, actual, 'srv6'));
           await vrRepo().save(row);
         });
         item.repairActions.push('无存活隧道：已将平台账本写回向导基线（未下发设备，未改基线）');

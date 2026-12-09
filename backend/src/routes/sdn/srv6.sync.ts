@@ -3,7 +3,7 @@ import { SRv6Tunnel } from '../../entities/vRouter/SRv6Tunnel';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
 import type { Srv6EndpointSlot } from '../../entities/vRouter/srv6Tunnel.types';
 import { configBusinessEqual } from '../../utils/configSemanticEqual';
-import { stitchHaVrrpSlice, stripVrrpOwnedFields } from '../../utils/stripVrrpOwnedFields';
+import { stitchForeignDomains, stripForeignDomains } from '../../utils/vrConfigDomains';
 import { withSqliteWriteLock } from '../../utils/sqliteWriteLock';
 import { captureSrv6BaselinesForTunnel } from './srv6.baseline';
 import { mergeBaselineWithContributions } from './srv6.merge';
@@ -45,8 +45,8 @@ export const persistSrv6VrEffectiveConfig = async (
       (err as Error & { statusCode: number }).statusCode = 404;
       throw err;
     }
-    // 公式无 VRRP；写回共享账本时缝上原账本 HA 片，避免抹掉邻域
-    const ledger = stitchHaVrrpSlice(effective, parseConfigJson(record.config_json));
+    // 公式无邻域；写回共享账本时缝上原账本邻域（VRRP/ACL/NAT/IPsec），避免抹掉或复活旧邻域
+    const ledger = stitchForeignDomains(effective, parseConfigJson(record.config_json), 'srv6');
     record.config_json = JSON.stringify(ledger);
     await vrRepo().save(record);
     return ledger;
@@ -91,7 +91,10 @@ export const assertSrv6VrConfigInvariant = async (vrUuid: string): Promise<void>
     throw err;
   }
 
-  if (!configBusinessEqual(stripVrrpOwnedFields(actual), stripVrrpOwnedFields(expected))) {
+  const stripLedger = (cfg: unknown) =>
+    stripForeignDomains(cfg, 'srv6', { includeCompareOnlyIfaceFields: true });
+
+  if (!configBusinessEqual(stripLedger(actual), stripLedger(expected))) {
     const err = new Error('平台账本与「向导基线 + 存活隧道叠加」不一致');
     (err as Error & { statusCode: number }).statusCode = 409;
     throw err;
@@ -105,7 +108,9 @@ export const effectiveConfigMatches = (
   contributions: Parameters<typeof mergeBaselineWithContributions>[1],
 ): boolean => {
   const expected = mergeBaselineWithContributions(baseline, contributions);
-  return configBusinessEqual(stripVrrpOwnedFields(actual), stripVrrpOwnedFields(expected));
+  const stripLedger = (cfg: unknown) =>
+    stripForeignDomains(cfg, 'srv6', { includeCompareOnlyIfaceFields: true });
+  return configBusinessEqual(stripLedger(actual), stripLedger(expected));
 };
 
 /** 列出某 VR 当前存活贡献（供 upsert 分支判断） */

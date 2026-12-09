@@ -8,16 +8,18 @@ import {
   hasDestructiveSemanticDiff,
 } from '../../utils/configSemanticEqual';
 import { logger } from '../../utils/logger';
+import {
+  SRV6_FOREIGN_TOP_KEYS,
+  isIfaceArrayKey,
+  omitNonSrv6IfaceFields,
+  overlayDomainSlice,
+  preserveDeviceForeignIfaceFieldsOnSrv6Overlay,
+} from '../../utils/vrConfigDomains';
 import { vrController } from './vrController';
 
 const deployLog = logger.child('VR-Config-Deploy');
 
 export type VrConfigDeployDomain = 'acl' | 'nat' | 'ipsec' | 'srv6' | 'vrrp';
-
-/** SRv6 下发不得覆盖的邻域（含 HA VRRP） */
-const OTHER_FEATURE_KEYS = new Set(['acl', 'nat', 'nat_address_group', 'ipsec', 'vrrp']);
-/** 平台库滞后提示：VRRP 由 HA 组管理，不提示为「滞后」 */
-const SRV6_STALE_HINT_KEYS = new Set(['acl', 'nat', 'nat_address_group', 'ipsec']);
 
 /**
  * SRv6 隧道贡献可单独「长出」的顶层 key（基线未必有）。
@@ -67,73 +69,6 @@ export const isConfigValueEmpty = (value: unknown): boolean => {
 };
 
 const deepClone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-
-const isIfaceArrayKey = (key: string): boolean =>
-  key === 'interface' ||
-  key === 'interfaces' ||
-  key.startsWith('interfaces_') ||
-  key.startsWith('subinterfaces_');
-
-const ifaceNameOf = (row: unknown): string => {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) return '';
-  return String((row as Record<string, unknown>).name ?? '').trim();
-};
-
-/** 与 haGroupVrrpMaterialize.ifaceNamesEqual 对齐：折叠空白差异 */
-const ifaceNamesEqualLoose = (a: string, b: string): boolean => {
-  const left = a.trim().toLowerCase().replace(/\s+/g, ' ');
-  const right = b.trim().toLowerCase().replace(/\s+/g, ' ');
-  if (!left || !right) return false;
-  if (left === right) return true;
-  return left.replace(/\s/g, '') === right.replace(/\s/g, '');
-};
-
-const ifaceHasVrrp = (row: Record<string, unknown>): boolean => {
-  const v = row.vrrp;
-  if (Array.isArray(v)) return v.length > 0;
-  return v != null && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0;
-};
-
-const ifaceNdProxyOf = (row: Record<string, unknown>): string =>
-  String(row.ipv6_nd_proxy ?? '').trim();
-
-/**
- * SRv6 覆盖会整表替换 interfaces_*。VRRP 只认设备现网：丢掉公式/基线里的接口 vrrp，
- * 再按接口名拷设备片（设备没有则不下发该字段）。禁止用冻结基线里的旧 auth_pass / priority 盖回。
- * 顶层 vrrp 在 OTHER_FEATURE_KEYS，overlay 不会动。
- * ipv6_nd_proxy：SRv6 切片不带该字段时保留设备值（防隧道下发冲掉）；
- * 启停/改 SID 由 PE 向导全量或隧道引用下的 ND Proxy 窄通道负责，不经本函数清除。
- */
-const preserveDeviceIfaceVrrpOnSrv6Overlay = (
-  deviceConfig: VrConfigJson,
-  merged: VrConfigJson,
-): void => {
-  for (const key of Object.keys(merged)) {
-    if (!isIfaceArrayKey(key)) continue;
-    const mergedIfaces = merged[key];
-    const deviceIfaces = deviceConfig[key];
-    if (!Array.isArray(mergedIfaces) || !Array.isArray(deviceIfaces)) continue;
-    const deviceRows = deviceIfaces.filter(
-      (row): row is Record<string, unknown> =>
-        Boolean(row && typeof row === 'object' && !Array.isArray(row) && ifaceNameOf(row)),
-    );
-    merged[key] = mergedIfaces.map((row) => {
-      if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
-      const cur = row as Record<string, unknown>;
-      const { vrrp: _formulaVrrp, ...withoutFormulaVrrp } = cur;
-      const curName = ifaceNameOf(cur);
-      const prev = deviceRows.find((d) => ifaceNamesEqualLoose(ifaceNameOf(d), curName));
-      let next: Record<string, unknown> = withoutFormulaVrrp;
-      if (prev && ifaceHasVrrp(prev)) {
-        next = { ...next, vrrp: deepClone(prev.vrrp) };
-      }
-      if (!ifaceNdProxyOf(next) && prev && ifaceNdProxyOf(prev)) {
-        next = { ...next, ipv6_nd_proxy: prev.ipv6_nd_proxy };
-      }
-      return next;
-    });
-  }
-};
 
 /** 去掉 CSM 包装字段与平台扩展，再下发 */
 export const stripMeta = (obj: unknown): VrConfigJson => {
@@ -234,6 +169,30 @@ export const saveVRConfigToDB = async (uuid: string, config: VrConfigJson): Prom
   await vrConfigRepo().save(record);
 };
 
+export const saveDomainSliceToDB = async (
+  uuid: string,
+  merged: VrConfigJson,
+  domain: Exclude<VrConfigDeployDomain, 'vrrp'>,
+): Promise<void> => {
+  let record = await vrConfigRepo().findOne({ where: { uuid } });
+  if (!record) {
+    record = vrConfigRepo().create({ uuid, config_json: JSON.stringify(merged) });
+    await vrConfigRepo().save(record);
+    return;
+  }
+  let existingDb: VrConfigJson = {};
+  try {
+    const parsed = JSON.parse(record.config_json) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      existingDb = parsed as VrConfigJson;
+    }
+  } catch {
+    existingDb = {};
+  }
+  record.config_json = JSON.stringify(overlayDomainSlice(existingDb, merged, domain));
+  await vrConfigRepo().save(record);
+};
+
 /** 从 CSMCTL 读取设备当前配置（下发底稿） */
 export const getVRConfigFromDevice = async (uuid: string): Promise<VrConfigJson> => {
   const resp = await vrController.getVRConfig(uuid);
@@ -274,7 +233,7 @@ export const mergeDeviceWithPlatformSlice = (
 
   if (domain === 'srv6') {
     for (const [key, value] of Object.entries(platformConfig)) {
-      if (META_KEYS.has(key) || OTHER_FEATURE_KEYS.has(key)) continue;
+      if (META_KEYS.has(key) || SRV6_FOREIGN_TOP_KEYS.has(key)) continue;
       result[key] = deepClone(value);
     }
     // 兜底：意图未带贡献引入型顶层 key（历史路径 / 旧账本）时仍清空设备残留
@@ -283,7 +242,7 @@ export const mergeDeviceWithPlatformSlice = (
         result[key] = deepClone(empty);
       }
     }
-    preserveDeviceIfaceVrrpOnSrv6Overlay(deviceConfig, result);
+    preserveDeviceForeignIfaceFieldsOnSrv6Overlay(deviceConfig, result);
     return result;
   }
 
@@ -315,10 +274,12 @@ export const getOverlayKeysForDomain = (
   platform: VrConfigJson,
 ): string[] => {
   if (domain === 'srv6') {
-    const keys = Object.keys(platform).filter((k) => !META_KEYS.has(k) && !OTHER_FEATURE_KEYS.has(k));
+    const keys = Object.keys(platform).filter(
+      (k) => !META_KEYS.has(k) && !SRV6_FOREIGN_TOP_KEYS.has(k),
+    );
     // 贡献引入型 key：意图缺省时仍会清空设备，必须纳入漂移检测，禁止静默 wipe
     for (const { key } of SRV6_CONTRIBUTION_INTRODUCED_TOP_KEYS) {
-      if (META_KEYS.has(key) || OTHER_FEATURE_KEYS.has(key)) continue;
+      if (META_KEYS.has(key) || SRV6_FOREIGN_TOP_KEYS.has(key)) continue;
       if (!keys.includes(key)) keys.push(key);
     }
     return keys;
@@ -334,23 +295,6 @@ const srv6IntroducedEmpty = (key: string): unknown | undefined => {
   return hit ? hit.empty : undefined;
 };
 
-/** SRv6 漂移比较忽略接口上的 vrrp / ipv6_nd_proxy（非 SRv6 切片字段） */
-const omitIfaceVrrp = (value: unknown): unknown => {
-  if (!Array.isArray(value)) return value;
-  return value.map((row) => {
-    if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
-    const rec = row as Record<string, unknown>;
-    if (
-      !Object.prototype.hasOwnProperty.call(rec, 'vrrp') &&
-      !Object.prototype.hasOwnProperty.call(rec, 'ipv6_nd_proxy')
-    ) {
-      return row;
-    }
-    const { vrrp: _vrrp, ipv6_nd_proxy: _ndProxy, ...rest } = rec;
-    return rest;
-  });
-};
-
 const normalizeSliceForCompare = (
   domain: VrConfigDeployDomain,
   key: string,
@@ -360,7 +304,7 @@ const normalizeSliceForCompare = (
     return normalizeIpsecSliceForDevice(value);
   }
   if (domain === 'srv6' && isIfaceArrayKey(key)) {
-    return omitIfaceVrrp(value);
+    return omitNonSrv6IfaceFields(value);
   }
   return value;
 };
@@ -411,20 +355,6 @@ export const detectDeployDrift = (
       key,
       message: detail ? `${head}：${detail}` : head,
     });
-  }
-
-  if (domain === 'srv6') {
-    for (const key of SRV6_STALE_HINT_KEYS) {
-      if (!Object.prototype.hasOwnProperty.call(device, key)) continue;
-      if (isConfigValueEmpty(device[key])) continue;
-      if (jsonConfigEqual(device[key], platform[key])) continue;
-
-      conflicts.push({
-        kind: 'PLATFORM_STALE',
-        key,
-        message: `设备「${key}」与平台库不一致；本次 SRv6 下发会保留设备现网值，但平台库已滞后`,
-      });
-    }
   }
 
   return conflicts;
@@ -544,6 +474,19 @@ const resolveSkipPush = (explicit?: boolean): boolean => {
   return String(process.env.SKIP_VR_PUSH || '').trim() === '1';
 };
 
+const persistAfterPush = async (
+  vrId: string,
+  merged: VrConfigJson,
+  domain: VrConfigDeployDomain,
+  preMergedConfig?: VrConfigJson,
+): Promise<void> => {
+  if (preMergedConfig || domain === 'vrrp') {
+    await saveVRConfigToDB(vrId, merged);
+    return;
+  }
+  await saveDomainSliceToDB(vrId, merged, domain);
+};
+
 /**
  * 统一下发网关：读设备 → 分域 merge → 清洗 → updateVRConfig → 回写平台库。
  */
@@ -608,7 +551,7 @@ export const pushVRConfig = async (options: PushVRConfigOptions): Promise<PushVR
   const cleanConfig = sanitizeConfig(stripMeta(deepClone(merged)));
 
   if (skipPush) {
-    if (persistPlatform) await saveVRConfigToDB(vrId, merged);
+    if (persistPlatform) await persistAfterPush(vrId, merged, domain, preMergedConfig);
     return { status: 'skipped', mergedConfig: merged, driftWarnings };
   }
 
@@ -617,7 +560,7 @@ export const pushVRConfig = async (options: PushVRConfigOptions): Promise<PushVR
   const respData = updateResp.data || {};
   assertCsmUpdateSuccess(respData);
 
-  if (persistPlatform) await saveVRConfigToDB(vrId, merged);
+  if (persistPlatform) await persistAfterPush(vrId, merged, domain, preMergedConfig);
   return {
     status: 'success',
     mergedConfig: merged,

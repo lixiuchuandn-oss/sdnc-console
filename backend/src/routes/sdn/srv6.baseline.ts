@@ -2,7 +2,7 @@ import { IsNull } from 'typeorm';
 import { AppDataSource } from '../../config/database';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
 import type { Srv6EndpointSlot } from '../../entities/vRouter/srv6Tunnel.types';
-import { freezeSrv6BaselineJson, stripHaVrrpSlice } from '../../utils/stripVrrpOwnedFields';
+import { freezeSrv6BaselineJson, stripForeignDomains } from '../../utils/vrConfigDomains';
 import { withSqliteWriteLock } from '../../utils/sqliteWriteLock';
 import { listAliveContributionsForVr } from './srv6.recompute';
 
@@ -63,7 +63,7 @@ export const parseSrv6Baseline = (record: VRConfig): Record<string, unknown> | n
   try {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return stripHaVrrpSlice(parsed) as Record<string, unknown>;
+    return stripForeignDomains(parsed, 'srv6') as Record<string, unknown>;
   } catch {
     return null;
   }

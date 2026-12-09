@@ -1,5 +1,6 @@
 import { jsonEqual, srv6LedgerEqual } from './srv6.reconcile';
 import { mergeBaselineWithContributions } from './srv6.merge';
+import { stitchForeignDomains } from '../../utils/vrConfigDomains';
 
 describe('srv6.reconcile', () => {
   it('jsonEqual compares business semantics (meta, key order, neighbor order ignored)', () => {
@@ -83,5 +84,66 @@ describe('srv6.reconcile', () => {
     };
     expect(jsonEqual(ledger, formula)).toBe(false);
     expect(srv6LedgerEqual(ledger, formula)).toBe(true);
+  });
+
+  it('srv6LedgerEqual ignores nat_address_group/nat/acl/ipsec and interface acl/nat fields', () => {
+    const ledger = {
+      bgp: [{ asn: 65001 }],
+      nat: [{ name: 'n1' }],
+      nat_address_group: [{ group_id: 1, static_mapping: [] }],
+      acl: [{ acl_id: 100 }],
+      ipsec: [{ ID: 'vpn-1' }],
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          ipv6_static: '2100::100/64',
+          acl: [{ acl_id: 100, direction: 'in' }],
+          nat_outbound: [{ acl_id: 200 }],
+        },
+      ],
+    };
+    const formula = {
+      bgp: [{ asn: 65001 }],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/7/0', ipv6_static: '2100::100/64' },
+      ],
+    };
+    expect(srv6LedgerEqual(ledger, formula)).toBe(true);
+  });
+
+  it('mergeBaselineWithContributions strips legacy nat/acl/ipsec frozen in baseline and stitch preserves clean ledger', () => {
+    const dirtyBaseline = {
+      bgp: [{ asn: 65001, address_family: [] }],
+      nat_address_group: [{ group_id: 9, range: ['10.0.0.0/24'], static_mapping: [] }],
+      acl: [{ acl_id: 10 }],
+      ipsec: [{ ID: 'old-vpn' }],
+      interfaces_GigabitEthernet: [
+        {
+          name: 'GigabitEthernet 0/7/0',
+          ipv6_static: '2100::100/64',
+          acl: [{ acl_id: 10, direction: 'in' }],
+          nat_server: [{ inside: '10.0.0.2' }],
+        },
+      ],
+    };
+    const expected = mergeBaselineWithContributions(dirtyBaseline, []);
+    expect(expected.nat_address_group).toBeUndefined();
+    expect(expected.acl).toBeUndefined();
+    expect(expected.ipsec).toBeUndefined();
+    expect((expected.interfaces_GigabitEthernet as Record<string, unknown>[])[0].acl).toBeUndefined();
+    expect((expected.interfaces_GigabitEthernet as Record<string, unknown>[])[0].nat_server).toBeUndefined();
+
+    // 账本里已删除 nat_address_group（仅保留 acl）时，回刷不会把旧基线的 nat_address_group 复活写回
+    const currentLedger = {
+      bgp: [{ asn: 65001, address_family: [] }],
+      acl: [{ acl_id: 20 }],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/7/0', ipv6_static: '2100::100/64' },
+      ],
+    };
+    const repairedLedger = stitchForeignDomains(expected, currentLedger, 'srv6');
+    expect(repairedLedger.nat_address_group).toBeUndefined();
+    expect(repairedLedger.ipsec).toBeUndefined();
+    expect(repairedLedger.acl).toEqual([{ acl_id: 20 }]);
   });
 });
