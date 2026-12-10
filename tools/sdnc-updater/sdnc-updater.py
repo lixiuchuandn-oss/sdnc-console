@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SDNC 宿主机轻量升级守护进程（Phase 1：UDS 控制面 + 双组件持久化热补丁闭环）。
+"""SDNC 宿主机轻量升级守护进程（支持持久化热补丁与整镜像大版本升级）。
 
 仅依赖 Python 3.8+ 标准库，不向 Web 容器暴露 /var/run/docker.sock。
 """
@@ -29,15 +29,85 @@ import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-UPDATER_VERSION = "1.0.0-phase1"
+UPDATER_VERSION = "1.1.0-phase2"
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 DEFAULT_MIN_HOTFIX_FREE_BYTES = 1 * 1024 * 1024 * 1024  # 1 GiB
+DEFAULT_MIN_IMAGE_FREE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+DEFAULT_IMAGE_DISK_BUFFER_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+DEFAULT_IMAGE_DISK_MULTIPLIER = 3
 DEFAULT_GC_TTL_SECONDS = 24 * 3600
 DEFAULT_BACKUP_RETENTION = 3
 
 TERMINAL_JOB_STATES = {"SUCCEEDED", "FAILED", "ROLLED_BACK", "ROLLBACK_FAILED"}
+
+
+def _parse_semver(ver: str) -> Tuple[Tuple[int, ...], str]:
+    raw = str(ver or "").strip()
+    if raw.startswith(("v", "V")):
+        raw = raw[1:]
+    core, _, pre = raw.partition("-")
+    nums: List[int] = []
+    for part in core.split("."):
+        m = re.match(r"^(\d+)", part.strip())
+        nums.append(int(m.group(1)) if m else 0)
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums), pre
+
+
+def compare_semver(a: str, b: str) -> int:
+    """比较版本号大小：a < b 返回 -1，a == b 返回 0，a > b 返回 1。"""
+    ca, pa = _parse_semver(a)
+    cb, pb = _parse_semver(b)
+    if ca != cb:
+        return -1 if ca < cb else 1
+    if pa == pb:
+        return 0
+    # 无预发布后缀版本高于带预发布后缀（如 1.1.0 > 1.1.0-rc.1）
+    if not pa:
+        return 1
+    if not pb:
+        return -1
+    sa = [int(x) if x.isdigit() else x for x in pa.split(".")]
+    sb = [int(x) if x.isdigit() else x for x in pb.split(".")]
+    for xa, xb in zip(sa, sb):
+        if xa == xb:
+            continue
+        if isinstance(xa, int) and isinstance(xb, int):
+            return -1 if xa < xb else 1
+        return -1 if str(xa) < str(xb) else 1
+    return -1 if len(sa) < len(sb) else (1 if len(sa) > len(sb) else 0)
+
+
+def update_env_file_atomic(env_file: Path, updates: Dict[str, str]) -> None:
+    """原子更新 .env 中的指定键值，保留其余注释与配置项。"""
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    lines: List[str] = []
+    if env_file.exists():
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+
+    remaining = dict(updates)
+    new_lines: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            new_lines.append(line)
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        if key in remaining:
+            new_lines.append(f"{key}={remaining.pop(key)}")
+        else:
+            new_lines.append(line)
+
+    for key, val in remaining.items():
+        new_lines.append(f"{key}={val}")
+
+    content = "\n".join(new_lines) + "\n"
+    tmp_path = env_file.with_name(f".{env_file.name}.tmp-{uuid.uuid4().hex[:6]}")
+    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.replace(env_file)
 
 
 def utc_now_iso() -> str:
@@ -142,6 +212,9 @@ class UpdaterConfig:
     console_health_url: str = "http://127.0.0.1:5001/health"
     console_checkpoint_url: str = "http://127.0.0.1:5001/api/system/upgrade/internal/checkpoint"
     min_hotfix_free_bytes: int = DEFAULT_MIN_HOTFIX_FREE_BYTES
+    min_image_free_bytes: int = DEFAULT_MIN_IMAGE_FREE_BYTES
+    image_disk_buffer_bytes: int = DEFAULT_IMAGE_DISK_BUFFER_BYTES
+    image_disk_multiplier: int = DEFAULT_IMAGE_DISK_MULTIPLIER
     backup_retention: int = DEFAULT_BACKUP_RETENTION
     gc_ttl_seconds: int = DEFAULT_GC_TTL_SECONDS
     csmctl_verify_timeout_sec: float = 90.0
@@ -169,6 +242,9 @@ class UpdaterConfig:
                 "http://127.0.0.1:5001/api/system/upgrade/internal/checkpoint",
             ),
             min_hotfix_free_bytes=int(os.environ.get("MIN_HOTFIX_FREE_BYTES", str(DEFAULT_MIN_HOTFIX_FREE_BYTES))),
+            min_image_free_bytes=int(os.environ.get("MIN_IMAGE_FREE_BYTES", str(DEFAULT_MIN_IMAGE_FREE_BYTES))),
+            image_disk_buffer_bytes=int(os.environ.get("IMAGE_DISK_BUFFER_BYTES", str(DEFAULT_IMAGE_DISK_BUFFER_BYTES))),
+            image_disk_multiplier=max(1, int(os.environ.get("IMAGE_DISK_MULTIPLIER", str(DEFAULT_IMAGE_DISK_MULTIPLIER)))),
             backup_retention=max(1, int(os.environ.get("BACKUP_RETENTION", str(DEFAULT_BACKUP_RETENTION)))),
             gc_ttl_seconds=max(60, int(os.environ.get("GC_TTL_SECONDS", str(DEFAULT_GC_TTL_SECONDS)))),
         )
@@ -210,7 +286,7 @@ class RuntimeAdapter:
 
     def get_service_container_id(self, service: str) -> Optional[str]:
         try:
-            out = self._run(self._compose_cmd("ps", "-q", service), timeout=20).strip()
+            out = self._run(self._compose_cmd("ps", "-a", "-q", service), timeout=20).strip()
             return out.splitlines()[0].strip() if out else None
         except Exception:
             return None
@@ -312,6 +388,34 @@ class RuntimeAdapter:
     def restart_service(self, service: str) -> None:
         self._run(self._compose_cmd("restart", service), timeout=120)
 
+    def recreate_service(self, service: str) -> None:
+        self._run(self._compose_cmd("up", "-d", "--no-deps", "--pull", "never", service), timeout=180)
+
+    def load_image_tar(self, tar_path: Path) -> str:
+        return self._run(["docker", "load", "-i", str(tar_path)], timeout=600)
+
+    def image_exists(self, repo_tag: str) -> bool:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", repo_tag],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def remove_image(self, repo_tag: str) -> bool:
+        proc = subprocess.run(
+            ["docker", "image", "rm", repo_tag],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode == 0
+
     def backup_console_sqlite(self, dest_file: Path) -> bool:
         cid = self.get_service_container_id(self.cfg.console_service)
         if not cid:
@@ -327,6 +431,59 @@ class RuntimeAdapter:
             check=False,
         )
         return proc.returncode == 0 and dest_file.exists()
+
+    def backup_console_sqlite_cold(self, dest_file: Path) -> bool:
+        """先刷新 WAL 并停机，再从数据卷冷备一致性的 data.sqlite 快照。"""
+        cid = self.get_service_container_id(self.cfg.console_service)
+        if not cid:
+            return False
+        self.checkpoint_console_sqlite()
+        self.stop_service(self.cfg.console_service)
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            ["docker", "cp", f"{cid}:/opt/sdnc/data/data.sqlite", str(dest_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        return proc.returncode == 0 and dest_file.exists()
+
+    def restore_console_sqlite_cold(self, src_file: Path) -> bool:
+        """停机并清理 WAL/SHM 残余后，把备份 data.sqlite 写回 sdnc-console 数据卷。"""
+        if not src_file.exists():
+            return False
+        cid = self.get_service_container_id(self.cfg.console_service)
+        if not cid:
+            return False
+        self.stop_service(self.cfg.console_service)
+        subprocess.run(
+            self._compose_cmd(
+                "run",
+                "--rm",
+                "--no-deps",
+                "--entrypoint",
+                "sh",
+                self.cfg.console_service,
+                "-c",
+                "rm -f /opt/sdnc/data/data.sqlite-wal /opt/sdnc/data/data.sqlite-shm",
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        proc = subprocess.run(
+            ["docker", "cp", str(src_file), f"{cid}:/opt/sdnc/data/data.sqlite"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        return proc.returncode == 0
 
     def probe_console_health(self) -> Tuple[bool, Dict[str, Any]]:
         req = urllib.request.Request(self.cfg.console_health_url, method="GET")
@@ -425,11 +582,54 @@ class UpgradeEngine:
             if len(keep_ids) >= self.cfg.backup_retention:
                 break
         keep_set = set(keep_ids)
+
+        # 收集仍需保留的镜像 tag（当前运行中容器镜像 + 保留备份引用的镜像）
+        retained_images: Set[str] = set()
+        for comp in ("console", "csmctl"):
+            try:
+                rt = self.adapter.get_component_runtime_info(comp)
+                if rt.get("image"):
+                    retained_images.add(str(rt["image"]))
+            except Exception:
+                pass
+        for kid in keep_set:
+            meta_p = self.cfg.backup_root / kid / "meta.json"
+            if meta_p.exists():
+                try:
+                    m = json.loads(meta_p.read_text(encoding="utf-8"))
+                    for k in ("previousImages", "targetImages"):
+                        imgs = m.get(k)
+                        if isinstance(imgs, dict):
+                            for tag in imgs.values():
+                                if tag:
+                                    retained_images.add(str(tag))
+                except Exception:
+                    pass
+
+        candidate_remove_tags: Set[str] = set()
         for entry in self.cfg.backup_root.iterdir():
             if entry.name in ("history.jsonl", "jobs"):
                 continue
             if entry.is_dir() and entry.name not in keep_set:
+                meta_p = entry / "meta.json"
+                if meta_p.exists():
+                    try:
+                        m = json.loads(meta_p.read_text(encoding="utf-8"))
+                        for k in ("previousImages", "targetImages"):
+                            imgs = m.get(k)
+                            if isinstance(imgs, dict):
+                                for tag in imgs.values():
+                                    if tag:
+                                        candidate_remove_tags.add(str(tag))
+                    except Exception:
+                        pass
                 shutil.rmtree(entry, ignore_errors=True)
+
+        for tag in sorted(candidate_remove_tags - retained_images):
+            try:
+                self.adapter.remove_image(tag)
+            except Exception:
+                pass
 
     def _write_job(self, job: Dict[str, Any]) -> None:
         path = self._job_file(job["jobId"])
@@ -458,6 +658,7 @@ class UpgradeEngine:
             "action": job.get("action", "apply"),
             "bundleId": job.get("bundleId"),
             "bundleType": job.get("bundleType"),
+            "targetJobId": job.get("targetJobId"),
             "targetVersion": job.get("targetVersion"),
             "baseVersion": job.get("baseVersion"),
             "components": job.get("components", []),
@@ -506,6 +707,46 @@ class UpgradeEngine:
                 return True, None
         return False, "当前两组件均运行在镜像基线且无历史热补丁快照"
 
+    def _detect_rollback_target(self) -> Tuple[bool, str, Optional[str], Optional[str]]:
+        """判定当前可执行的回滚通道：hotfix / image / none。"""
+        has_active_hotfix = any(
+            (self.cfg.hotfix_root / comp / "active" / "patch-meta.json").exists()
+            or (self.cfg.hotfix_root / comp / "previous" / "patch-meta.json").exists()
+            for comp in ("console", "csmctl")
+        )
+        history = self.get_history(page=1, page_size=100)["items"]
+        rolled_back_targets: Set[str] = set()
+        for item in history:
+            if item.get("action") == "rollback" and item.get("state") == "ROLLED_BACK":
+                tj = item.get("targetJobId")
+                if isinstance(tj, str) and tj:
+                    rolled_back_targets.add(tj)
+                continue
+            if item.get("action") == "apply" and item.get("state") == "SUCCEEDED":
+                if item.get("bundleType") == "image" and not has_active_hotfix:
+                    jid = str(item.get("jobId") or "")
+                    if jid in rolled_back_targets:
+                        break
+                    if not item.get("rollbackSupported", True):
+                        return (
+                            False,
+                            "none",
+                            None,
+                            "最近一次整镜像升级含不可逆变更（rollbackSupported=false），不支持自动或手工回滚",
+                        )
+                    bdir = self.cfg.backup_root / jid
+                    if jid and (bdir / "meta.json").exists() and (bdir / "env.bak").exists():
+                        return (
+                            True,
+                            "image",
+                            jid,
+                            f"可回滚至整镜像升级前快照（任务 {jid}，将同步恢复升级前 SQLite 数据库与镜像）",
+                        )
+                break
+
+        can_hf, hf_reason = self._has_rollback_snapshot()
+        return can_hf, ("hotfix" if can_hf else "none"), None, hf_reason
+
     def get_status(self) -> Dict[str, Any]:
         self.cleanup_expired_work()
         console_info = self.adapter.get_component_runtime_info("console")
@@ -514,7 +755,7 @@ class UpgradeEngine:
         with self._lock:
             if self._active_job_id:
                 active_job = self.get_job(self._active_job_id)
-        can_rollback, rollback_reason = self._has_rollback_snapshot()
+        can_rollback, rb_mode, rb_target_job, rollback_reason = self._detect_rollback_target()
         history = self.get_history(page=1, page_size=1)["items"]
         return {
             "updaterAvailable": True,
@@ -529,6 +770,8 @@ class UpgradeEngine:
             "activeJob": active_job,
             "lastHistory": history[0] if history else None,
             "canRollback": can_rollback and active_job is None,
+            "rollbackMode": rb_mode,
+            "rollbackTargetJobId": rb_target_job,
             "rollbackHint": rollback_reason,
         }
 
@@ -575,11 +818,10 @@ class UpgradeEngine:
             bundle_type = manifest.get("bundleType")
             if bundle_type not in ("hotfix", "image"):
                 errors.append(f"不支持的 bundleType: {bundle_type}")
-            elif bundle_type == "image":
-                errors.append("当前第一阶段仅启用热补丁（hotfix）通道，整镜像升级包请待第二阶段启用")
 
             target_version = str(manifest.get("targetVersion") or "").strip()
             base_version = str(manifest.get("baseVersion") or "").strip()
+            min_from_version = str(manifest.get("minFromVersion") or "").strip()
             if not target_version:
                 errors.append("manifest.json 缺少 targetVersion")
             if bundle_type == "hotfix" and not base_version:
@@ -609,6 +851,7 @@ class UpgradeEngine:
                 expected_sha = str(art.get("sha256") or "").strip().lower()
                 comp = art.get("component")
                 kind = art.get("kind")
+                repo_tag = str(art.get("repoTag") or "").strip() or None
                 try:
                     parts = _validate_archive_relpath(rel_path)
                     art_file = ensure_within(staging_res, staging_res.joinpath(*parts))
@@ -622,17 +865,21 @@ class UpgradeEngine:
                 if expected_sha and actual_sha.lower() != expected_sha:
                     errors.append(f"artifact SHA256 校验失败: {rel_path}")
                     continue
+                if bundle_type == "image" and kind in ("console-image-tar", "csmctl-image-tar") and not repo_tag:
+                    errors.append(f"整镜像 artifact 缺少 repoTag: {rel_path}")
+                    continue
                 verified_artifacts.append(
                     {
                         "component": comp,
                         "kind": kind,
                         "path": rel_path,
+                        "repoTag": repo_tag,
                         "sizeBytes": art_file.stat().st_size,
                         "sha256": actual_sha,
                     }
                 )
 
-            # 按组件比对当前运行镜像 version 与 depLockSha256
+            # 按组件比对当前运行镜像版本 / 依赖指纹或整镜像升迁规则
             runtime_comp: Dict[str, Dict[str, Any]] = {}
             dep_hashes = manifest.get("dependencyLockHash") if isinstance(manifest.get("dependencyLockHash"), dict) else {}
             for comp in components:
@@ -643,24 +890,48 @@ class UpgradeEngine:
                 cur_ver = str(rt.get("imageVersion") or "").strip()
                 if rt.get("containerStatus") != "running":
                     errors.append(f"组件 {comp} 当前未处于运行状态（{rt.get('containerStatus')}）")
-                elif base_version and cur_ver and cur_ver != base_version:
-                    errors.append(f"组件 {comp} 基础版本不兼容：运行中 {cur_ver}，补丁要求 {base_version}")
+                elif bundle_type == "hotfix":
+                    if base_version and cur_ver and cur_ver != base_version:
+                        errors.append(f"组件 {comp} 基础版本不兼容：运行中 {cur_ver}，补丁要求 {base_version}")
+                elif bundle_type == "image":
+                    if cur_ver and target_version and compare_semver(target_version, cur_ver) < 0:
+                        errors.append(
+                            f"组件 {comp} 禁止通过普通通道跨版本降级（当前 {cur_ver} > 目标 {target_version}），如需回退请使用回滚功能"
+                        )
+                    if cur_ver and min_from_version and compare_semver(cur_ver, min_from_version) < 0:
+                        errors.append(
+                            f"组件 {comp} 当前版本 {cur_ver} 低于最低可升级基线 {min_from_version}"
+                        )
+                    if rt.get("activeHotfix"):
+                        warnings.append(f"组件 {comp} 当前已激活热补丁，整镜像升级将自动归档旧热补丁")
 
-                expected_dep = str(dep_hashes.get(comp) or "").strip()
-                live_dep = str(rt.get("depLockSha256") or "").strip()
-                if expected_dep and live_dep and expected_dep != live_dep:
-                    errors.append(f"组件 {comp} 依赖锁指纹发生变化，禁止打热补丁，请改用整镜像升级")
-                elif expected_dep and not live_dep:
-                    warnings.append(f"运行中 {comp} 容器未包含 .image-meta.json 依赖指纹，跳过依赖哈希比对")
+                if bundle_type == "hotfix":
+                    expected_dep = str(dep_hashes.get(comp) or "").strip()
+                    live_dep = str(rt.get("depLockSha256") or "").strip()
+                    if expected_dep and live_dep and expected_dep != live_dep:
+                        errors.append(f"组件 {comp} 依赖锁指纹发生变化，禁止打热补丁，请改用整镜像升级")
+                    elif expected_dep and not live_dep:
+                        warnings.append(f"运行中 {comp} 容器未包含 .image-meta.json 依赖指纹，跳过依赖哈希比对")
+                    if not any(a["component"] == comp for a in verified_artifacts):
+                        errors.append(f"组件 {comp} 未提供任何有效交付文件")
+                elif bundle_type == "image":
+                    expected_kind = "console-image-tar" if comp == "console" else "csmctl-image-tar"
+                    if not any(a["component"] == comp and a["kind"] == expected_kind for a in verified_artifacts):
+                        errors.append(f"组件 {comp} 缺少有效整镜像 tar 文件（期望 kind={expected_kind}）")
 
-                # 确保组件至少存在一个对应 artifact
-                if not any(a["component"] == comp for a in verified_artifacts):
-                    errors.append(f"组件 {comp} 未提供任何有效交付文件")
-
+            bundle_size = bundle_path.stat().st_size
+            required_free = (
+                max(
+                    self.cfg.min_image_free_bytes,
+                    bundle_size * self.cfg.image_disk_multiplier + self.cfg.image_disk_buffer_bytes,
+                )
+                if bundle_type == "image"
+                else self.cfg.min_hotfix_free_bytes
+            )
             free_bytes = self.adapter.free_disk_bytes(self.cfg.hotfix_root)
-            if free_bytes < self.cfg.min_hotfix_free_bytes:
+            if free_bytes < required_free:
                 errors.append(
-                    f"宿主机可用磁盘空间不足（当前 {free_bytes // (1024 * 1024)} MiB，要求 >= {self.cfg.min_hotfix_free_bytes // (1024 * 1024)} MiB）"
+                    f"宿主机可用磁盘空间不足（当前 {free_bytes // (1024 * 1024)} MiB，要求 >= {required_free // (1024 * 1024)} MiB）"
                 )
 
             return {
@@ -668,14 +939,16 @@ class UpgradeEngine:
                 "errors": errors,
                 "warnings": warnings,
                 "bundleId": bundle_id,
-                "bundleSizeBytes": bundle_path.stat().st_size,
+                "bundleSizeBytes": bundle_size,
                 "freeDiskBytes": free_bytes,
+                "requiredFreeDiskBytes": required_free,
                 "manifest": {
                     "schemaVersion": manifest.get("schemaVersion"),
                     "product": manifest.get("product"),
                     "bundleType": bundle_type,
                     "targetVersion": target_version,
                     "baseVersion": base_version,
+                    "minFromVersion": min_from_version or None,
                     "baseImageBuildId": manifest.get("baseImageBuildId"),
                     "components": components,
                     "rollbackSupported": bool(manifest.get("rollbackSupported", True)),
@@ -721,9 +994,9 @@ class UpgradeEngine:
         return job
 
     def start_rollback_job(self, operator: str, job_id: Optional[str] = None) -> Dict[str, Any]:
-        can_rb, reason = self._has_rollback_snapshot()
+        can_rb, rb_mode, rb_target_job, reason = self._detect_rollback_target()
         if not can_rb:
-            raise ValueError(reason or "当前无可回滚的热补丁快照")
+            raise ValueError(reason or "当前无可回滚的历史快照")
         jid = validate_safe_id(job_id or f"rb-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}", "jobId")
         with self._lock:
             if self._active_job_id is not None:
@@ -734,7 +1007,8 @@ class UpgradeEngine:
             "jobId": jid,
             "action": "rollback",
             "bundleId": None,
-            "bundleType": "hotfix",
+            "bundleType": rb_mode,
+            "targetJobId": rb_target_job,
             "operator": operator,
             "state": "ROLLING_BACK",
             "progress": 10,
@@ -746,11 +1020,11 @@ class UpgradeEngine:
             "updatedAt": utc_now_iso(),
             "finishedAt": None,
             "error": None,
-            "logs": [f"[{utc_now_iso()}] 已接收回滚任务，发起人：{operator}"],
+            "logs": [f"[{utc_now_iso()}] 已接收{('整镜像' if rb_mode == 'image' else '热补丁')}回滚任务，发起人：{operator}"],
         }
         self._write_job(job)
 
-        t = threading.Thread(target=self._run_manual_rollback_job, args=(job,), daemon=True)
+        t = threading.Thread(target=self._run_manual_rollback_job, args=(job, rb_mode, rb_target_job), daemon=True)
         t.start()
         return job
 
@@ -864,6 +1138,81 @@ class UpgradeEngine:
             time.sleep(self.cfg.verify_poll_interval_sec)
         return False, f"sdnc-console 健康验收超时或版本未生效: {last_detail}"
 
+    def _archive_component_hotfix(self, comp: str, job_id: str) -> bool:
+        comp_root = self.cfg.hotfix_root / comp
+        archive_dir = comp_root / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        archived = False
+        for slot in ("active", "previous"):
+            src = comp_root / slot
+            if src.exists():
+                dst = archive_dir / f"{job_id}-{slot}"
+                if dst.exists():
+                    shutil.rmtree(dst, ignore_errors=True)
+                src.replace(dst)
+                archived = True
+        return archived
+
+    def _restore_hotfix_snapshot_from_backup(self, backup_dir: Path, components: List[str]) -> None:
+        hf_snap = backup_dir / "hotfix-snapshot"
+        for comp in components:
+            comp_root = self.cfg.hotfix_root / comp
+            for slot in ("active", "previous"):
+                cur = comp_root / slot
+                if cur.exists():
+                    shutil.rmtree(cur, ignore_errors=True)
+                snap_slot = hf_snap / comp / slot
+                if snap_slot.exists():
+                    shutil.copytree(snap_slot, cur, dirs_exist_ok=True)
+
+    def _verify_csmctl_image(self, target_version: str, expected_image: Optional[str]) -> Tuple[bool, str]:
+        deadline = time.time() + self.cfg.csmctl_verify_timeout_sec
+        last_detail: Dict[str, Any] = {}
+        while time.time() < deadline:
+            rt_info = self.adapter.get_component_runtime_info("csmctl")
+            ok, detail = self.adapter.probe_csmctl_runtime()
+            last_detail = {"runtimeInfo": {"image": rt_info.get("image"), "status": rt_info.get("containerStatus")}, **detail}
+            if ok and rt_info.get("containerStatus") == "running":
+                rt = detail.get("runtimeMeta") or {}
+                img_match = (not expected_image) or (rt_info.get("image") == expected_image)
+                if img_match and rt.get("imageVersion") == target_version and rt.get("activeHotfixVersion") is None:
+                    return True, f"sdnc-csmctl 整镜像验收通过（版本 {target_version}，镜像 {rt_info.get('image')}）"
+            time.sleep(self.cfg.verify_poll_interval_sec)
+        return False, f"sdnc-csmctl 整镜像健康验收超时或版本/镜像未匹配: {last_detail}"
+
+    def _verify_console_image(
+        self,
+        target_version: str,
+        expected_image: Optional[str],
+        expect_csmctl_reachable: bool,
+    ) -> Tuple[bool, str]:
+        deadline = time.time() + self.cfg.console_verify_timeout_sec
+        last_detail: Dict[str, Any] = {}
+        consecutive_ok = 0
+        while time.time() < deadline:
+            rt_info = self.adapter.get_component_runtime_info("console")
+            ok, body = self.adapter.probe_console_health()
+            last_detail = {"image": rt_info.get("image"), **body}
+            if ok and rt_info.get("containerStatus") == "running":
+                upgrade_info = body.get("upgrade") if isinstance(body.get("upgrade"), dict) else {}
+                csm_dep = ((body.get("dependencies") or {}).get("csmctl") or {}) if isinstance(body.get("dependencies"), dict) else {}
+                csm_ok = (not expect_csmctl_reachable) or bool(csm_dep.get("reachable", True))
+                img_match = (not expected_image) or (rt_info.get("image") == expected_image)
+                if (
+                    img_match
+                    and upgrade_info.get("imageVersion") == target_version
+                    and upgrade_info.get("activeHotfixVersion") is None
+                    and csm_ok
+                ):
+                    consecutive_ok += 1
+                    if consecutive_ok >= 2:
+                        return True, f"sdnc-console 连续两次整镜像健康验收通过（版本 {target_version}，镜像 {rt_info.get('image')}）"
+                    time.sleep(self.cfg.console_stable_gap_sec)
+                    continue
+            consecutive_ok = 0
+            time.sleep(self.cfg.verify_poll_interval_sec)
+        return False, f"sdnc-console 整镜像健康验收超时或版本/镜像未匹配: {last_detail}"
+
     def _run_apply_job(self, job: Dict[str, Any]) -> None:
         affected_components: List[str] = []
         backup_dir = self.cfg.backup_root / job["jobId"]
@@ -881,6 +1230,10 @@ class UpgradeEngine:
                 raise ValueError("；".join(report["errors"]))
 
             affected_components = list(job["components"])
+            if job["bundleType"] == "image":
+                self._run_image_apply_job(job, report, backup_dir)
+                return
+
             self._set_stage(job, "BACKING_UP", 30, f"创建快照目录并备份当前运行状态 → {backup_dir}")
             backup_dir.mkdir(parents=True, exist_ok=True)
             hf_snap = backup_dir / "hotfix-snapshot"
@@ -982,19 +1335,256 @@ class UpgradeEngine:
             with self._lock:
                 self._active_job_id = None
 
-    def _run_manual_rollback_job(self, job: Dict[str, Any]) -> None:
-        affected: List[str] = []
-        for comp in ("csmctl", "console"):
-            comp_root = self.cfg.hotfix_root / comp
-            if (comp_root / "previous" / "patch-meta.json").exists() or (comp_root / "active" / "patch-meta.json").exists():
-                affected.append(comp)
-        job["components"] = affected
+    def _run_image_apply_job(self, job: Dict[str, Any], report: Dict[str, Any], backup_dir: Path) -> None:
+        affected_components: List[str] = list(job["components"])
+        target_images: Dict[str, str] = {
+            str(art["component"]): str(art["repoTag"])
+            for art in (report.get("artifacts") or [])
+            if art.get("component") and art.get("repoTag")
+        }
+        runtime_comp = report.get("runtimeComponents") or {}
+        previous_images: Dict[str, str] = {
+            comp: str((runtime_comp.get(comp) or {}).get("image"))
+            for comp in affected_components
+            if (runtime_comp.get(comp) or {}).get("image")
+        }
+        previous_versions: Dict[str, str] = {
+            comp: str((runtime_comp.get(comp) or {}).get("imageVersion") or "")
+            for comp in affected_components
+            if (runtime_comp.get(comp) or {}).get("imageVersion")
+        }
+
+        console_stopped_for_backup = False
+        switched_env = False
         try:
+            self._set_stage(job, "BACKING_UP", 30, f"创建整镜像升级备份快照（含 .env 与一致性 SQLite）→ {backup_dir}")
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            hf_snap = backup_dir / "hotfix-snapshot"
+            hf_snap.mkdir(parents=True, exist_ok=True)
+            for comp in affected_components:
+                for slot in ("active", "previous"):
+                    src_slot = self.cfg.hotfix_root / comp / slot
+                    if src_slot.exists():
+                        shutil.copytree(src_slot, hf_snap / comp / slot, dirs_exist_ok=True)
+
+            if self.cfg.env_file.exists():
+                shutil.copy2(self.cfg.env_file, backup_dir / "env.bak")
+            else:
+                synth_lines: List[str] = [f"COMPOSE_PROJECT_NAME={self.cfg.compose_project_name}"]
+                if previous_images.get("console"):
+                    synth_lines.append(f"SDNC_CONSOLE_IMAGE={previous_images['console']}")
+                if previous_images.get("csmctl"):
+                    synth_lines.append(f"SDNC_CSMCTL_IMAGE={previous_images['csmctl']}")
+                (backup_dir / "env.bak").write_text("\n".join(synth_lines) + "\n", encoding="utf-8")
+            if self.cfg.compose_file.exists():
+                shutil.copy2(self.cfg.compose_file, backup_dir / "docker-compose.yml.bak")
+
+            if "console" in affected_components:
+                console_stopped_for_backup = True
+                if self.adapter.backup_console_sqlite_cold(backup_dir / "data.sqlite"):
+                    self._append_log(job, "已停止 sdnc-console 并完成 SQLite 一致性冷备 data.sqlite")
+                else:
+                    self._append_log(job, "未导出 data.sqlite（可能首次未初始化数据卷）")
+
+            (backup_dir / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "jobId": job["jobId"],
+                        "action": "apply",
+                        "bundleType": "image",
+                        "targetVersion": job["targetVersion"],
+                        "baseVersion": job["baseVersion"],
+                        "components": affected_components,
+                        "rollbackSupported": job["rollbackSupported"],
+                        "previousImages": previous_images,
+                        "previousVersions": previous_versions,
+                        "targetImages": target_images,
+                        "createdAt": utc_now_iso(),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            self._set_stage(job, "APPLYING", 50, "正在导入整镜像 tar 包并切换编排版本...")
+            bundle_path = self._bundle_path(job["bundleId"])
+            with tempfile.TemporaryDirectory(dir=str(self.cfg.work_root / "uploads")) as tmp:
+                staging = Path(tmp)
+                self._extract_bundle_to_temp(bundle_path, staging)
+                for art in report["artifacts"]:
+                    comp = art.get("component")
+                    if comp not in affected_components:
+                        continue
+                    tar_file = ensure_within(staging, staging.joinpath(*_validate_archive_relpath(art["path"])))
+                    self._append_log(job, f"开始导入镜像 {art['path']} (tag={art['repoTag']})...")
+                    self.adapter.load_image_tar(tar_file)
+                    if not self.adapter.image_exists(art["repoTag"]):
+                        raise RuntimeError(f"镜像导入完成但未检测到目标 Tag: {art['repoTag']}")
+                    self._append_log(job, f"镜像 {art['repoTag']} 导入并校验就绪")
+
+            env_updates: Dict[str, str] = {}
+            if "console" in target_images:
+                env_updates["SDNC_CONSOLE_IMAGE"] = target_images["console"]
+            if "csmctl" in target_images:
+                env_updates["SDNC_CSMCTL_IMAGE"] = target_images["csmctl"]
+            update_env_file_atomic(self.cfg.env_file, env_updates)
+            switched_env = True
+            self._append_log(job, f"已原子更新 {self.cfg.env_file.name}: {env_updates}")
+
+            for comp in affected_components:
+                if self._archive_component_hotfix(comp, job["jobId"]):
+                    self._append_log(job, f"已将 {comp} 旧基线热补丁归档至 archive/{job['jobId']}-*")
+
+            self._set_stage(job, "RESTARTING", 70, f"按顺序重建业务容器: {', '.join(affected_components)}")
+            try:
+                if "csmctl" in affected_components:
+                    self.adapter.recreate_service(self.cfg.csmctl_service)
+                    self._append_log(job, f"已重建 {self.cfg.csmctl_service}")
+                if "console" in affected_components:
+                    self.adapter.recreate_service(self.cfg.console_service)
+                    self._append_log(job, f"已重建 {self.cfg.console_service}")
+            except Exception as rec_exc:
+                raise RuntimeError(f"容器重建失败: {rec_exc}") from rec_exc
+
+            self._set_stage(job, "VERIFYING", 85, "等待新镜像容器恢复并校验版本号与依赖连通...")
+            if "csmctl" in affected_components:
+                ok_csm, msg_csm = self._verify_csmctl_image(str(job["targetVersion"]), target_images.get("csmctl"))
+                self._append_log(job, msg_csm)
+                if not ok_csm:
+                    raise RuntimeError(msg_csm)
+            if "console" in affected_components:
+                ok_con, msg_con = self._verify_console_image(
+                    str(job["targetVersion"]),
+                    target_images.get("console"),
+                    expect_csmctl_reachable=("csmctl" in affected_components),
+                )
+                self._append_log(job, msg_con)
+                if not ok_con:
+                    raise RuntimeError(msg_con)
+
+            job["finishedAt"] = utc_now_iso()
+            self._set_stage(job, "SUCCEEDED", 100, f"整镜像升级成功！当前版本: {job['targetVersion']}")
+            self.delete_bundle(job["bundleId"])
+        except Exception as exc:
+            if not switched_env:
+                if console_stopped_for_backup and "console" in affected_components:
+                    try:
+                        self.adapter.recreate_service(self.cfg.console_service)
+                    except Exception:
+                        pass
+                raise
+            if job.get("rollbackSupported", True):
+                self._append_log(job, f"整镜像升级异常，触发自动回滚：{exc}")
+                self._perform_image_rollback_steps(job, backup_dir, affected_components, str(exc), manual=False)
+            else:
+                manual_msg = (
+                    f"{exc}；本次升级标记为不可自动回滚（rollbackSupported=false），已保留现场。"
+                    f"请登录宿主机查看备份目录 {backup_dir}（含 data.sqlite 与 env.bak）执行人工应急恢复。"
+                )
+                job["error"] = manual_msg
+                job["finishedAt"] = utc_now_iso()
+                self._set_stage(job, "FAILED", 100, manual_msg)
+
+    def _run_manual_rollback_job(
+        self,
+        job: Dict[str, Any],
+        rb_mode: str = "hotfix",
+        rb_target_job: Optional[str] = None,
+    ) -> None:
+        try:
+            if rb_mode == "image" and rb_target_job:
+                bdir = self.cfg.backup_root / rb_target_job
+                meta_p = bdir / "meta.json"
+                if not meta_p.exists():
+                    raise FileNotFoundError(f"找不到整镜像备份元数据: {meta_p}")
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                components = list(meta.get("components") or [])
+                job["components"] = components
+                prev_versions = meta.get("previousVersions") if isinstance(meta.get("previousVersions"), dict) else {}
+                prev_ver = next((str(v) for v in prev_versions.values() if v), None)
+                job["targetVersion"] = prev_ver or meta.get("baseVersion") or "previous-image"
+                self._perform_image_rollback_steps(job, bdir, components, reason=None, manual=True)
+                return
+
+            affected: List[str] = []
+            for comp in ("csmctl", "console"):
+                comp_root = self.cfg.hotfix_root / comp
+                if (comp_root / "previous" / "patch-meta.json").exists() or (comp_root / "active" / "patch-meta.json").exists():
+                    affected.append(comp)
+            job["components"] = affected
             self._perform_rollback_steps(job, affected, reason=None, manual=True)
+        except Exception as exc:
+            job["error"] = f"回滚失败: {exc}"
+            job["finishedAt"] = utc_now_iso()
+            self._set_stage(job, "ROLLBACK_FAILED", 100, f"回滚失败：{exc}")
         finally:
             self._record_history(job)
             with self._lock:
                 self._active_job_id = None
+
+    def _perform_image_rollback_steps(
+        self,
+        job: Dict[str, Any],
+        backup_dir: Path,
+        components: List[str],
+        reason: Optional[str],
+        manual: bool = False,
+    ) -> None:
+        self._set_stage(job, "ROLLING_BACK", 90, f"开始回滚整镜像、热补丁快照与 SQLite 数据库（备份源：{backup_dir.name}）...")
+        try:
+            env_bak = backup_dir / "env.bak"
+            if env_bak.exists():
+                self.cfg.env_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(env_bak, self.cfg.env_file)
+                self._append_log(job, f"已恢复 {self.cfg.env_file.name}")
+
+            self._restore_hotfix_snapshot_from_backup(backup_dir, components)
+            self._append_log(job, "已恢复升级前 hotfix 快照")
+
+            sqlite_bak = backup_dir / "data.sqlite"
+            if "console" in components and sqlite_bak.exists():
+                if self.adapter.restore_console_sqlite_cold(sqlite_bak):
+                    self._append_log(job, "已停机恢复升级前 SQLite 数据库快照 data.sqlite")
+                else:
+                    raise RuntimeError("恢复升级前 data.sqlite 失败")
+
+            if "csmctl" in components:
+                self.adapter.recreate_service(self.cfg.csmctl_service)
+            if "console" in components:
+                self.adapter.recreate_service(self.cfg.console_service)
+
+            if "console" in components:
+                deadline = time.time() + self.cfg.console_verify_timeout_sec
+                recovered = False
+                while time.time() < deadline:
+                    ok, _ = self.adapter.probe_console_health()
+                    if ok:
+                        recovered = True
+                        break
+                    time.sleep(self.cfg.verify_poll_interval_sec)
+                if not recovered:
+                    raise RuntimeError("回滚重建后 sdnc-console 健康探测仍未通过")
+            if "csmctl" in components:
+                deadline = time.time() + self.cfg.csmctl_verify_timeout_sec
+                recovered_csm = False
+                while time.time() < deadline:
+                    ok, _ = self.adapter.probe_csmctl_runtime()
+                    if ok:
+                        recovered_csm = True
+                        break
+                    time.sleep(self.cfg.verify_poll_interval_sec)
+                if not recovered_csm:
+                    raise RuntimeError("回滚重建后 sdnc-csmctl 运行态仍异常")
+
+            job["error"] = reason
+            job["finishedAt"] = utc_now_iso()
+            final_msg = "手工整镜像回滚完成且服务与数据库已恢复" if manual else f"已自动回滚至原镜像并恢复数据库（原失败原因：{reason}）"
+            self._set_stage(job, "ROLLED_BACK", 100, final_msg)
+        except Exception as rb_exc:
+            job["error"] = f"{reason + '；' if reason else ''}整镜像回滚失败: {rb_exc}"
+            job["finishedAt"] = utc_now_iso()
+            self._set_stage(job, "ROLLBACK_FAILED", 100, f"整镜像回滚失败，请管理员介入检查 {backup_dir}：{rb_exc}")
 
     def _perform_rollback_steps(
         self,

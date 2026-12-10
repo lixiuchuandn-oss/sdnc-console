@@ -118,26 +118,116 @@ def create_hotfix_zip(
     return out_zip
 
 
+def create_image_upgrade_bundle(
+    out_path: Path,
+    *,
+    target_version: str = "1.1.0",
+    min_from_version: str = "1.0.3",
+    components: list = None,
+    rollback_supported: bool = True,
+    as_targz: bool = True,
+) -> Path:
+    if components is None:
+        components = ["console", "csmctl"]
+    artifacts = []
+    files = {}
+    for comp in components:
+        repo_tag = f"sdnc/{comp}:{target_version}"
+        kind = "console-image-tar" if comp == "console" else "csmctl-image-tar"
+        rel = f"images/sdnc-{comp}-{target_version}.tar"
+        raw = json.dumps({"repoTag": repo_tag, "version": target_version}).encode("utf-8")
+        files[rel] = raw
+        artifacts.append(
+            {
+                "component": comp,
+                "kind": kind,
+                "repoTag": repo_tag,
+                "path": rel,
+                "sizeBytes": len(raw),
+                "sha256": sha256_bytes(raw),
+            }
+        )
+
+    manifest = {
+        "schemaVersion": 2,
+        "product": "sdnc",
+        "bundleType": "image",
+        "targetVersion": target_version,
+        "baseVersion": min_from_version,
+        "minFromVersion": min_from_version,
+        "baseImageBuildId": "build-img-1",
+        "components": components,
+        "rollbackSupported": rollback_supported,
+        "builtAt": "2026-12-10T09:00:00Z",
+        "gitCommit": "def5678",
+        "releaseNotes": f"image upgrade {target_version}",
+        "dependencyLockHash": {},
+        "artifacts": artifacts,
+        "signature": None,
+    }
+
+    if as_targz:
+        with tarfile.open(out_path, "w:gz") as tf:
+            m_bytes = json.dumps(manifest).encode("utf-8")
+            ti = tarfile.TarInfo(name="manifest.json")
+            ti.size = len(m_bytes)
+            tf.addfile(ti, io.BytesIO(m_bytes))
+            for k, v in files.items():
+                ti2 = tarfile.TarInfo(name=k)
+                ti2.size = len(v)
+                tf.addfile(ti2, io.BytesIO(v))
+    else:
+        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest))
+            for k, v in files.items():
+                zf.writestr(k, v)
+    return out_path
+
+
 class FakeAdapter(sdnc_updater.RuntimeAdapter):
     def __init__(self, cfg, fail_health: bool = False):
         super().__init__(cfg)
         self.fail_health = fail_health
         self.restarted = []
+        self.recreated = []
+        self.loaded_tars = []
+        self.removed_images = []
+        self.available_images = {"sdnc/console:1.0.3", "sdnc/csmctl:1.0.3"}
         self.current_console_version = "1.0.3"
         self.current_csmctl_version = "1.0.3"
+        self.current_console_image = "sdnc/console:1.0.3"
+        self.current_csmctl_image = "sdnc/csmctl:1.0.3"
+        self.console_db_bytes = b"SQLite format 3\x00v1.0.3-data"
         self.console_dep = "dep-console-hash"
         self.csmctl_dep = "dep-csmctl-hash"
+
+    def _sync_images_from_env(self):
+        if not self.cfg.env_file.exists():
+            return
+        for ln in self.cfg.env_file.read_text(encoding="utf-8").splitlines():
+            if ln.startswith("SDNC_CONSOLE_IMAGE="):
+                img = ln.split("=", 1)[1].strip()
+                self.current_console_image = img
+                if ":" in img:
+                    self.current_console_version = img.rsplit(":", 1)[1]
+            elif ln.startswith("SDNC_CSMCTL_IMAGE="):
+                img = ln.split("=", 1)[1].strip()
+                self.current_csmctl_image = img
+                if ":" in img:
+                    self.current_csmctl_version = img.rsplit(":", 1)[1]
 
     def get_component_runtime_info(self, component: str):
         active_meta = self.cfg.hotfix_root / component / "active" / "patch-meta.json"
         hf = json.loads(active_meta.read_text(encoding="utf-8")) if active_meta.exists() else None
+        img = self.current_console_image if component == "console" else self.current_csmctl_image
+        ver = self.current_console_version if component == "console" else self.current_csmctl_version
         return {
             "component": component,
             "service": f"sdnc-{component}",
             "containerId": f"cid-{component}",
             "containerStatus": "running",
-            "image": f"sdnc/{component}:1.0.3",
-            "imageVersion": self.current_console_version if component == "console" else self.current_csmctl_version,
+            "image": img,
+            "imageVersion": ver,
             "imageBuildId": "build-1",
             "depLockSha256": self.console_dep if component == "console" else self.csmctl_dep,
             "activeHotfix": hf,
@@ -145,18 +235,47 @@ class FakeAdapter(sdnc_updater.RuntimeAdapter):
 
     def backup_console_sqlite(self, dest_file: Path) -> bool:
         dest_file.parent.mkdir(parents=True, exist_ok=True)
-        dest_file.write_bytes(b"SQLite format 3\x00mock")
+        dest_file.write_bytes(self.console_db_bytes)
+        return True
+
+    def backup_console_sqlite_cold(self, dest_file: Path) -> bool:
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        dest_file.write_bytes(self.console_db_bytes)
+        return True
+
+    def restore_console_sqlite_cold(self, src_file: Path) -> bool:
+        if not src_file.exists():
+            return False
+        self.console_db_bytes = src_file.read_bytes()
+        return True
+
+    def load_image_tar(self, tar_path: Path) -> str:
+        self.loaded_tars.append(tar_path.name)
+        meta = json.loads(tar_path.read_text(encoding="utf-8"))
+        self.available_images.add(meta["repoTag"])
+        return f"Loaded image: {meta['repoTag']}"
+
+    def image_exists(self, repo_tag: str) -> bool:
+        return repo_tag in self.available_images
+
+    def remove_image(self, repo_tag: str) -> bool:
+        self.removed_images.append(repo_tag)
+        self.available_images.discard(repo_tag)
         return True
 
     def restart_service(self, service: str) -> None:
         self.restarted.append(service)
+
+    def recreate_service(self, service: str) -> None:
+        self.recreated.append(service)
+        self._sync_images_from_env()
 
     def probe_csmctl_runtime(self):
         if self.fail_health:
             return False, {"error": "csmctl crashed"}
         active_meta = self.cfg.hotfix_root / "csmctl" / "active" / "patch-meta.json"
         ver = json.loads(active_meta.read_text(encoding="utf-8")).get("targetVersion") if active_meta.exists() else None
-        return True, {"runtimeMeta": {"activeHotfixVersion": ver}}
+        return True, {"runtimeMeta": {"imageVersion": self.current_csmctl_version, "activeHotfixVersion": ver}}
 
     def probe_console_health(self):
         if self.fail_health:
@@ -166,7 +285,7 @@ class FakeAdapter(sdnc_updater.RuntimeAdapter):
         return True, {
             "status": "OK",
             "dependencies": {"csmctl": {"reachable": True}},
-            "upgrade": {"activeHotfixVersion": ver},
+            "upgrade": {"imageVersion": self.current_console_version, "activeHotfixVersion": ver},
         }
 
 
@@ -175,16 +294,27 @@ class TestSdncUpdater(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
         self.cfg = sdnc_updater.UpdaterConfig(
+            env_file=root / "compose" / ".env",
+            compose_file=root / "compose" / "docker-compose.yml",
             hotfix_root=root / "hotfix",
             backup_root=root / "backups",
             work_root=root / "work",
             sock_path=root / "updater.sock",
             token="test-secret-token",
+            min_image_free_bytes=1024,
+            image_disk_buffer_bytes=1024,
+            image_disk_multiplier=2,
             csmctl_verify_timeout_sec=1.0,
             console_verify_timeout_sec=1.0,
             verify_poll_interval_sec=0.05,
             console_stable_gap_sec=0.05,
         )
+        self.cfg.env_file.parent.mkdir(parents=True, exist_ok=True)
+        self.cfg.env_file.write_text(
+            "COMPOSE_PROJECT_NAME=sdnc-console\nSDNC_CONSOLE_IMAGE=sdnc/console:1.0.3\nSDNC_CSMCTL_IMAGE=sdnc/csmctl:1.0.3\n",
+            encoding="utf-8",
+        )
+        self.cfg.compose_file.write_text("services:\n  sdnc-console:\n    image: ${SDNC_CONSOLE_IMAGE}\n", encoding="utf-8")
         self.adapter = FakeAdapter(self.cfg)
         self.engine = sdnc_updater.UpgradeEngine(self.cfg, adapter=self.adapter)
 
@@ -283,6 +413,148 @@ class TestSdncUpdater(unittest.TestCase):
         self.assertEqual(bad_job["state"], "ROLLED_BACK")
         c_meta = json.loads((self.cfg.hotfix_root / "console" / "active" / "patch-meta.json").read_text("utf-8"))
         self.assertEqual(c_meta["targetVersion"], "1.0.3-hf.1")
+
+    def test_image_preflight_validation_checks_downgrade_min_from_and_disk(self):
+        create_image_upgrade_bundle(
+            self.cfg.work_root / "bundles" / "img-downgrade.tar.gz",
+            target_version="1.0.2",
+            min_from_version="1.0.0",
+        )
+        rep_down = self.engine.inspect_bundle("img-downgrade.tar.gz")
+        self.assertFalse(rep_down["compatible"])
+        self.assertTrue(any("降级" in e for e in rep_down["errors"]))
+
+        create_image_upgrade_bundle(
+            self.cfg.work_root / "bundles" / "img-minfrom.tar.gz",
+            target_version="1.1.0",
+            min_from_version="1.0.5",
+        )
+        rep_min = self.engine.inspect_bundle("img-minfrom.tar.gz")
+        self.assertFalse(rep_min["compatible"])
+        self.assertTrue(any("最低可升级基线" in e for e in rep_min["errors"]))
+
+        create_image_upgrade_bundle(
+            self.cfg.work_root / "bundles" / "img-ok.tar.gz",
+            target_version="1.1.0",
+            min_from_version="1.0.3",
+        )
+        orig_min = self.engine.cfg.min_image_free_bytes
+        self.engine.cfg.min_image_free_bytes = 10**15
+        try:
+            rep_disk = self.engine.inspect_bundle("img-ok.tar.gz")
+            self.assertFalse(rep_disk["compatible"])
+            self.assertTrue(any("磁盘空间不足" in e for e in rep_disk["errors"]))
+        finally:
+            self.engine.cfg.min_image_free_bytes = orig_min
+
+    def test_image_upgrade_archives_hotfix_and_supports_manual_rollback_with_sqlite(self):
+        # 先给 console 打一个热补丁
+        create_hotfix_zip(self.cfg.work_root / "bundles" / "hf1.zip", target_version="1.0.3-hf.1", components=["console"])
+        self._wait_job(self.engine.start_apply_job("hf1.zip", operator="alice", job_id="job-hf1")["jobId"])
+        self.assertTrue((self.cfg.hotfix_root / "console" / "active" / "patch-meta.json").exists())
+
+        # 执行 1.1.0 整镜像升级（tar.gz），先预检提示将归档旧热补丁
+        create_image_upgrade_bundle(
+            self.cfg.work_root / "bundles" / "img-110.tar.gz",
+            target_version="1.1.0",
+            min_from_version="1.0.3",
+        )
+        rep = self.engine.inspect_bundle("img-110.tar.gz")
+        self.assertTrue(rep["compatible"])
+        self.assertTrue(any("归档旧热补丁" in w for w in rep["warnings"]))
+
+        job_img = self._wait_job(self.engine.start_apply_job("img-110.tar.gz", operator="alice", job_id="job-img-1")["jobId"])
+        self.assertEqual(job_img["state"], "SUCCEEDED")
+        self.assertEqual(self.adapter.current_console_version, "1.1.0")
+        self.assertEqual(self.adapter.current_csmctl_version, "1.1.0")
+        self.assertEqual(self.adapter.recreated, ["sdnc-csmctl", "sdnc-console"])
+        self.assertFalse((self.cfg.hotfix_root / "console" / "active" / "patch-meta.json").exists())
+        self.assertTrue((self.cfg.hotfix_root / "console" / "archive" / "job-img-1-active" / "patch-meta.json").exists())
+
+        st = self.engine.get_status()
+        self.assertTrue(st["canRollback"])
+        self.assertEqual(st["rollbackMode"], "image")
+        self.assertEqual(st["rollbackTargetJobId"], "job-img-1")
+
+        img_meta = json.loads((self.cfg.backup_root / "job-img-1" / "meta.json").read_text("utf-8"))
+        self.assertEqual((img_meta.get("previousVersions") or {}).get("console"), "1.0.3")
+
+        # 模拟新版本运行期间 SQLite 已被新业务污染，手工回滚需恢复到升级前冷备
+        self.adapter.console_db_bytes = b"SQLite format 3\x00dirty-v1.1.0"
+        rb = self._wait_job(self.engine.start_rollback_job(operator="alice", job_id="rb-img-1")["jobId"])
+        self.assertEqual(rb["state"], "ROLLED_BACK")
+        self.assertEqual(rb["targetVersion"], "1.0.3")
+        self.assertEqual(self.adapter.current_console_version, "1.0.3")
+        self.assertEqual(self.adapter.current_csmctl_version, "1.0.3")
+        self.assertEqual(self.adapter.console_db_bytes, b"SQLite format 3\x00v1.0.3-data")
+        self.assertTrue((self.cfg.hotfix_root / "console" / "active" / "patch-meta.json").exists())
+
+        # 回滚完成后不应再重复指向已回滚的 job-img-1 作为镜像回滚目标
+        st_after = self.engine.get_status()
+        self.assertEqual(st_after["rollbackMode"], "hotfix")
+
+    def test_image_auto_rollback_and_non_rollbackable_failure_boundary(self):
+        # 1) rollbackSupported=True 且新镜像验收失败 → 自动回滚镜像 + env + data.sqlite
+        class FailNewImageAdapter(FakeAdapter):
+            def probe_console_health(self):
+                if self.current_console_version == "1.2.0":
+                    return False, {"error": "v1.2.0 crashed"}
+                return super().probe_console_health()
+
+        self.engine.adapter = FailNewImageAdapter(self.cfg)
+        self.engine.adapter.console_db_bytes = b"SQLite format 3\x00before-1.2.0"
+        create_image_upgrade_bundle(
+            self.cfg.work_root / "bundles" / "img-120-bad.zip",
+            target_version="1.2.0",
+            min_from_version="1.0.3",
+            rollback_supported=True,
+            as_targz=False,
+        )
+        # 模拟升级过程中 sqlite 被新镜像改坏，但冷备保存在 backup_dir/data.sqlite
+        orig_recreate = self.engine.adapter.recreate_service
+
+        def dirty_on_120(service: str):
+            orig_recreate(service)
+            if service == "sdnc-console" and self.engine.adapter.current_console_version == "1.2.0":
+                self.engine.adapter.console_db_bytes = b"SQLite format 3\x00corrupted-by-1.2.0"
+
+        self.engine.adapter.recreate_service = dirty_on_120
+        bad_rb = self._wait_job(self.engine.start_apply_job("img-120-bad.zip", operator="alice", job_id="job-img-bad")["jobId"])
+        self.assertEqual(bad_rb["state"], "ROLLED_BACK")
+        self.assertEqual(self.engine.adapter.current_console_version, "1.0.3")
+        self.assertEqual(self.engine.adapter.console_db_bytes, b"SQLite format 3\x00before-1.2.0")
+
+        # 2) rollbackSupported=False 且验收失败 → 不自动回滚，保留现场并置为 FAILED
+        create_image_upgrade_bundle(
+            self.cfg.work_root / "bundles" / "img-120-noorb.tar.gz",
+            target_version="1.2.0",
+            min_from_version="1.0.3",
+            rollback_supported=False,
+        )
+        no_rb = self._wait_job(
+            self.engine.start_apply_job("img-120-noorb.tar.gz", operator="alice", job_id="job-img-norb")["jobId"]
+        )
+        self.assertEqual(no_rb["state"], "FAILED")
+        self.assertIn("不可自动回滚", no_rb["error"])
+        self.assertEqual(self.engine.adapter.current_console_version, "1.2.0")
+
+    def test_backup_retention_prunes_old_backups_and_unreferenced_images(self):
+        # 成功连续执行 4 轮升级，backup_retention=3 时应淘汰最旧备份与无引用旧镜像
+        for idx, ver in enumerate(["1.1.0", "1.2.0", "1.3.0", "1.4.0"], start=1):
+            bname = f"img-{ver}.tar.gz"
+            create_image_upgrade_bundle(
+                self.cfg.work_root / "bundles" / bname,
+                target_version=ver,
+                min_from_version="1.0.3",
+            )
+            res = self._wait_job(self.engine.start_apply_job(bname, operator="alice", job_id=f"job-keep-{idx}")["jobId"])
+            self.assertEqual(res["state"], "SUCCEEDED")
+
+        # 最早的第一轮 job-keep-1 备份目录已被回收，且旧基线 sdnc/console:1.0.3 不再被运行容器和保留备份引用，应被清理
+        self.assertFalse((self.cfg.backup_root / "job-keep-1").exists())
+        self.assertTrue((self.cfg.backup_root / "job-keep-4").exists())
+        self.assertIn("sdnc/console:1.0.3", self.adapter.removed_images)
+        self.assertNotIn("sdnc/console:1.4.0", self.adapter.removed_images)
 
 
 if __name__ == "__main__":

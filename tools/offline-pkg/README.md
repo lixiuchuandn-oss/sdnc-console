@@ -27,7 +27,7 @@ bash install.sh
 - 本机没有 Docker 时，脚本用包内 deb 安装并拉起 `docker.socket` / `docker`。不要改走在线 `apt install docker`。
 - 端口：控制台 `5001`，CSMCTL `8016`，Mongo `27017`。安装前确认未被占用。
 - 验收：`curl -sS http://127.0.0.1:5001/health` 返回 `"status":"OK"`，且 `dependencies.csmctl.reachable` 为 true。
-- 浏览器：`http://<管理机>:5001`，默认 `admin` / `admin123`。首次安装会从 `compose/env.example` 生成 `.env`，生产环境修改其中的 `JWT_SECRET` 后重新 `docker compose up -d`。
+- 浏览器：`http://<管理机>:5001`，默认 `admin` / `admin123`。首次安装会把编排固定落位到 `/opt/sdnc-stack/compose/`（`docker-compose.yml` 与 `.env`，固化 `COMPOSE_PROJECT_NAME`、镜像 Tag 与随机 `SDNC_UPDATER_TOKEN`），并注册拉起宿主机升级守护服务 `sdnc-updater.service`，生产环境修改 `.env` 中的 `JWT_SECRET` 后执行 `docker compose up -d`。
 - 卸载：`bash uninstall.sh`（默认保留数据卷）。
 
 ## 02 设备 PaaS Console

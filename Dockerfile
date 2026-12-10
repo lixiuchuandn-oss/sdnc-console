@@ -57,6 +57,7 @@ COPY --from=frontend-build /build/frontend/build ./public
 COPY frontend/package-lock.json ./frontend-package-lock.json.tmp
 COPY docker/console-entrypoint.sh ./entrypoint.sh
 ARG IMAGE_BUILD_ID=local
+ARG PLATFORM_VERSION=
 RUN set -eux; \
   sed -i 's/\r$//' ./entrypoint.sh; \
   chmod +x ./entrypoint.sh; \
@@ -67,13 +68,14 @@ RUN set -eux; \
     const h = crypto.createHash("sha256"); \
     h.update(fs.readFileSync("./package-lock.json")); \
     h.update(fs.readFileSync("./frontend-package-lock.json.tmp")); \
+    const platVer = String(process.argv[2] || "").trim(); \
     fs.writeFileSync("./.image-meta.json", JSON.stringify({ \
       component: "console", \
-      imageVersion: pkg.version || "unknown", \
+      imageVersion: platVer || pkg.version || "unknown", \
       imageBuildId: process.argv[1], \
       depLockSha256: h.digest("hex") \
     }, null, 2)); \
-  ' "$IMAGE_BUILD_ID"; \
+  ' "$IMAGE_BUILD_ID" "$PLATFORM_VERSION"; \
   rm -f ./frontend-package-lock.json.tmp
 
 ENV NODE_ENV=production

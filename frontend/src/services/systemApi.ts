@@ -132,6 +132,8 @@ export type UpgradeStatusDto = {
   activeJob: UpgradeJobDto | null;
   lastHistory: Record<string, unknown> | null;
   canRollback: boolean;
+  rollbackMode?: 'hotfix' | 'image' | 'none';
+  rollbackTargetJobId?: string | null;
   rollbackHint: string | null;
 };
 
@@ -150,12 +152,14 @@ export type UpgradePreflightReportDto = {
   bundleId: string;
   bundleSizeBytes: number;
   freeDiskBytes: number;
+  requiredFreeDiskBytes?: number;
   manifest: {
     schemaVersion: number;
     product: string;
     bundleType: string;
     targetVersion: string;
     baseVersion: string;
+    minFromVersion?: string | null;
     baseImageBuildId?: string;
     components: string[];
     rollbackSupported: boolean;
@@ -167,6 +171,7 @@ export type UpgradePreflightReportDto = {
     component: string;
     kind: string;
     path: string;
+    repoTag?: string | null;
     sizeBytes: number;
     sha256: string;
   }>;

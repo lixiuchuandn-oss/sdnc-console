@@ -47,6 +47,8 @@ export type OfflineUpgradeCombinedStatus = {
   activeJob: UpdaterJobDto | null;
   lastHistory: Record<string, unknown> | null;
   canRollback: boolean;
+  rollbackMode?: 'hotfix' | 'image' | 'none';
+  rollbackTargetJobId?: string | null;
   rollbackHint: string | null;
 };
 
@@ -123,6 +125,8 @@ export class OfflineUpgradeService {
         activeJob: null,
         lastHistory: null,
         canRollback: false,
+        rollbackMode: 'none',
+        rollbackTargetJobId: null,
         rollbackHint: '宿主机升级服务尚未接通',
       };
     }
@@ -148,6 +152,8 @@ export class OfflineUpgradeService {
         activeJob: st.activeJob,
         lastHistory: st.lastHistory,
         canRollback: st.canRollback,
+        rollbackMode: st.rollbackMode || (st.canRollback ? 'hotfix' : 'none'),
+        rollbackTargetJobId: st.rollbackTargetJobId ?? null,
         rollbackHint: st.rollbackHint,
       };
     } catch (err) {
@@ -162,6 +168,8 @@ export class OfflineUpgradeService {
         activeJob: null,
         lastHistory: null,
         canRollback: false,
+        rollbackMode: 'none',
+        rollbackTargetJobId: null,
         rollbackHint: msg,
       };
     }

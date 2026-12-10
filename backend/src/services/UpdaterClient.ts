@@ -56,6 +56,8 @@ export type UpdaterStatusDto = {
   activeJob: UpdaterJobDto | null;
   lastHistory: Record<string, unknown> | null;
   canRollback: boolean;
+  rollbackMode?: 'hotfix' | 'image' | 'none';
+  rollbackTargetJobId?: string | null;
   rollbackHint: string | null;
 };
 
@@ -66,12 +68,14 @@ export type UpdaterPreflightReportDto = {
   bundleId: string;
   bundleSizeBytes: number;
   freeDiskBytes: number;
+  requiredFreeDiskBytes?: number;
   manifest: {
     schemaVersion: number;
     product: string;
     bundleType: string;
     targetVersion: string;
     baseVersion: string;
+    minFromVersion?: string | null;
     baseImageBuildId?: string;
     components: string[];
     rollbackSupported: boolean;
@@ -83,6 +87,7 @@ export type UpdaterPreflightReportDto = {
     component: string;
     kind: string;
     path: string;
+    repoTag?: string | null;
     sizeBytes: number;
     sha256: string;
   }>;
@@ -198,7 +203,7 @@ export class UpdaterClient {
   }
 
   static inspectBundle(bundleId: string): Promise<UpdaterPreflightReportDto> {
-    return this.request<UpdaterPreflightReportDto>('POST', '/v1/inspect', { bundleId }, 120_000);
+    return this.request<UpdaterPreflightReportDto>('POST', '/v1/inspect', { bundleId }, 300_000);
   }
 
   static deleteBundle(bundleId: string): Promise<{ deleted: boolean }> {

@@ -5,6 +5,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
+STACK_ROOT="/opt/sdnc-stack"
+COMPOSE_DIR="$STACK_ROOT/compose"
+STACK_COMPOSE_FILE="$COMPOSE_DIR/docker-compose.yml"
+STACK_ENV_FILE="$COMPOSE_DIR/.env"
+UPDATER_INSTALL_DIR="/opt/sdnc-updater"
+UPDATER_ENV_FILE="/etc/sdnc-updater/updater.env"
+UPDATER_SOCK="/run/sdnc-updater/updater.sock"
+
 log() { echo "[01-install] $*"; }
 die() { echo "[01-install] ERROR: $*" >&2; exit 1; }
 
@@ -93,16 +101,129 @@ load_images() {
   log "image tags verified"
 }
 
-up_stack() {
-  if [[ ! -f "$ROOT/.env" ]]; then
-    cp -f "$ROOT/compose/env.example" "$ROOT/.env"
-    log "created .env from compose/env.example — change JWT_SECRET for production"
+generate_token() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import secrets; print(secrets.token_hex(32))'
+    return 0
   fi
+  od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
+  echo
+}
+
+upsert_env_kv() {
+  local file="$1"
+  local key="$2"
+  local val="$3"
+  if grep -qE "^${key}=" "$file" 2>/dev/null; then
+    sed -i "s|^${key}=.*|${key}=${val}|" "$file"
+  else
+    printf '%s=%s\n' "$key" "$val" >> "$file"
+  fi
+}
+
+prepare_stack_layout() {
+  mkdir -p \
+    "$COMPOSE_DIR" \
+    "$STACK_ROOT/hotfix/console" \
+    "$STACK_ROOT/hotfix/csmctl" \
+    "$STACK_ROOT/backups" \
+    "$STACK_ROOT/updater-work" \
+    /var/run/sdnc-updater \
+    /run/sdnc-updater
+
+  cp -f "$ROOT/compose/docker-compose.yml" "$STACK_COMPOSE_FILE"
+
+  if [[ ! -f "$STACK_ENV_FILE" ]]; then
+    if [[ -f "$ROOT/.env" ]]; then
+      cp -f "$ROOT/.env" "$STACK_ENV_FILE"
+      log "migrated existing $ROOT/.env to $STACK_ENV_FILE"
+    else
+      cp -f "$ROOT/compose/env.example" "$STACK_ENV_FILE"
+      log "created $STACK_ENV_FILE from compose/env.example — change JWT_SECRET for production"
+    fi
+  fi
+
+  local cur_project cur_console cur_csmctl cur_token
+  cur_project="$(grep -E '^COMPOSE_PROJECT_NAME=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  cur_console="$(grep -E '^SDNC_CONSOLE_IMAGE=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  cur_csmctl="$(grep -E '^SDNC_CSMCTL_IMAGE=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  cur_token="$(grep -E '^SDNC_UPDATER_TOKEN=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+
+  COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-${cur_project:-sdnc-console}}"
+  SDNC_CONSOLE_IMAGE="${SDNC_CONSOLE_IMAGE:-${cur_console:-sdnc/console:1.0.3}}"
+  SDNC_CSMCTL_IMAGE="${SDNC_CSMCTL_IMAGE:-${cur_csmctl:-sdnc/csmctl:1.0.3}}"
+  SDNC_UPDATER_TOKEN="${SDNC_UPDATER_TOKEN:-$cur_token}"
+  if [[ -z "$SDNC_UPDATER_TOKEN" ]]; then
+    SDNC_UPDATER_TOKEN="$(generate_token)"
+  fi
+
+  upsert_env_kv "$STACK_ENV_FILE" "COMPOSE_PROJECT_NAME" "$COMPOSE_PROJECT_NAME"
+  upsert_env_kv "$STACK_ENV_FILE" "SDNC_CONSOLE_IMAGE" "$SDNC_CONSOLE_IMAGE"
+  upsert_env_kv "$STACK_ENV_FILE" "SDNC_CSMCTL_IMAGE" "$SDNC_CSMCTL_IMAGE"
+  upsert_env_kv "$STACK_ENV_FILE" "SDNC_UPDATER_TOKEN" "$SDNC_UPDATER_TOKEN"
+  chmod 0600 "$STACK_ENV_FILE"
+}
+
+install_sdnc_updater() {
+  local updater_src=""
+  if [[ -f "$ROOT/updater/sdnc-updater.py" && -f "$ROOT/updater/sdnc-updater.service" ]]; then
+    updater_src="$ROOT/updater"
+  elif [[ -f "$ROOT/../../sdnc-updater/sdnc-updater.py" && -f "$ROOT/../../sdnc-updater/sdnc-updater.service" ]]; then
+    updater_src="$(cd "$ROOT/../../sdnc-updater" && pwd)"
+  fi
+
+  if [[ -z "$updater_src" ]]; then
+    log "WARNING: updater/ payload not found in package; skipping sdnc-updater systemd setup"
+    return 0
+  fi
+
+  require_cmd python3
+  python3 -c 'import sys; assert sys.version_info >= (3, 8)' 2>/dev/null || die "sdnc-updater requires Python >= 3.8"
+
+  mkdir -p "$UPDATER_INSTALL_DIR" /etc/sdnc-updater
+  cp -f "$updater_src/sdnc-updater.py" "$UPDATER_INSTALL_DIR/sdnc-updater.py"
+  chmod +x "$UPDATER_INSTALL_DIR/sdnc-updater.py"
+  cp -f "$updater_src/sdnc-updater.service" /etc/systemd/system/sdnc-updater.service
+
+  cat > "$UPDATER_ENV_FILE" <<EOF
+COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME}
+COMPOSE_FILE=${STACK_COMPOSE_FILE}
+ENV_FILE=${STACK_ENV_FILE}
+HOTFIX_ROOT=${STACK_ROOT}/hotfix
+BACKUP_ROOT=${STACK_ROOT}/backups
+WORK_ROOT=${STACK_ROOT}/updater-work
+SOCK_PATH=${UPDATER_SOCK}
+SOCK_MODE=0660
+SDNC_UPDATER_TOKEN=${SDNC_UPDATER_TOKEN}
+EOF
+  chmod 0600 "$UPDATER_ENV_FILE"
+
+  systemctl daemon-reload
+  systemctl enable sdnc-updater.service >/dev/null 2>&1 || true
+  systemctl restart sdnc-updater.service
+
+  local i
+  for i in $(seq 1 20); do
+    if [[ -S "$UPDATER_SOCK" ]]; then
+      if [[ ! -S /var/run/sdnc-updater/updater.sock ]]; then
+        ln -sfn "$UPDATER_SOCK" /var/run/sdnc-updater/updater.sock || true
+      fi
+      log "sdnc-updater ready at $UPDATER_SOCK"
+      return 0
+    fi
+    sleep 0.5
+  done
+  log "WARNING: $UPDATER_SOCK not detected yet; check: systemctl status sdnc-updater"
+}
+
+up_stack() {
   ensure_compose
-  export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-sdnc-console}"
-  log "compose project=$COMPOSE_PROJECT_NAME up -d (pull never, no build, no registry)"
+  prepare_stack_layout
+  install_sdnc_updater
+  export COMPOSE_PROJECT_NAME
+  log "compose project=$COMPOSE_PROJECT_NAME dir=$COMPOSE_DIR up -d (pull never, no build, no registry)"
   # Never fall back to a pull-capable path — offline customer simulation
-  "${COMPOSE[@]}" -f "$ROOT/compose/docker-compose.yml" --env-file "$ROOT/.env" \
+  "${COMPOSE[@]}" -p "$COMPOSE_PROJECT_NAME" -f "$STACK_COMPOSE_FILE" --env-file "$STACK_ENV_FILE" \
     up -d --pull never --no-build
 }
 

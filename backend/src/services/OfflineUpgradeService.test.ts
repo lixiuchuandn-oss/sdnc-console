@@ -96,4 +96,50 @@ describe('OfflineUpgradeService', () => {
     const job2 = await OfflineUpgradeService.applyBundle('bundle-2.zip', 'admin');
     expect(job2.bundleId).toBe('bundle-2.zip');
   });
+
+  it('forwards image rollbackMode and rollbackTargetJobId from updater getStatus', async () => {
+    process.env.SDNC_UPDATER_SOCK = '/tmp/fake-updater.sock';
+    jest.spyOn(UpdaterClient, 'getStatus').mockResolvedValueOnce({
+      updaterAvailable: true,
+      updaterVersion: '1.1.0-phase2',
+      composeProjectName: 'sdnc-console',
+      freeDiskBytes: 20 * 1024 * 1024 * 1024,
+      minHotfixFreeBytes: 1024 * 1024 * 1024,
+      components: {
+        console: {
+          component: 'console',
+          service: 'sdnc-console',
+          containerId: 'c1',
+          containerStatus: 'running',
+          image: 'sdnc/console:1.1.0',
+          imageVersion: '1.1.0',
+          imageBuildId: 'b1',
+          depLockSha256: 'd1',
+          activeHotfix: null,
+        },
+        csmctl: {
+          component: 'csmctl',
+          service: 'sdnc-csmctl',
+          containerId: 'c2',
+          containerStatus: 'running',
+          image: 'sdnc/csmctl:1.1.0',
+          imageVersion: '1.1.0',
+          imageBuildId: 'b2',
+          depLockSha256: 'd2',
+          activeHotfix: null,
+        },
+      },
+      activeJob: null,
+      lastHistory: null,
+      canRollback: true,
+      rollbackMode: 'image',
+      rollbackTargetJobId: 'job-img-1',
+      rollbackHint: '可回滚至整镜像升级前快照',
+    });
+
+    const st = await OfflineUpgradeService.getStatus();
+    expect(st.canRollback).toBe(true);
+    expect(st.rollbackMode).toBe('image');
+    expect(st.rollbackTargetJobId).toBe('job-img-1');
+  });
 });

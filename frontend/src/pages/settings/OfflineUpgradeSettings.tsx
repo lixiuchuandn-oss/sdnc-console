@@ -4,6 +4,7 @@ import {
   App,
   Button,
   Card,
+  Checkbox,
   Col,
   Descriptions,
   Progress,
@@ -51,7 +52,7 @@ const STATE_LABEL: Record<string, { text: string; color: string }> = {
   PENDING: { text: '等待执行', color: 'default' },
   VALIDATING: { text: '校验兼容', color: 'processing' },
   BACKING_UP: { text: '备份快照', color: 'processing' },
-  APPLYING: { text: '写入补丁', color: 'processing' },
+  APPLYING: { text: '写入/导入镜像', color: 'processing' },
   RESTARTING: { text: '重启服务', color: 'processing' },
   VERIFYING: { text: '健康验收', color: 'processing' },
   SUCCEEDED: { text: '升级成功', color: 'success' },
@@ -102,6 +103,7 @@ const OfflineUpgradeSettings: React.FC = () => {
   const [uploadPercent, setUploadPercent] = useState(0);
   const [uploadStageText, setUploadStageText] = useState('');
   const [preflight, setPreflight] = useState<UpgradePreflightReportDto | null>(null);
+  const [ackNonRollback, setAckNonRollback] = useState(false);
   const [activeJob, setActiveJob] = useState<UpgradeJobDto | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
 
@@ -241,6 +243,7 @@ const OfflineUpgradeSettings: React.FC = () => {
       setUploadPercent(96);
       const report = await completeUpgradeUpload(init.uploadId);
       setUploadPercent(100);
+      setAckNonRollback(false);
       setPreflight(report);
       setWizardStep(1);
     } catch (e: any) {
@@ -256,6 +259,7 @@ const OfflineUpgradeSettings: React.FC = () => {
       await deleteUpgradeBundle(preflight.bundleId).catch(() => {});
     }
     setPreflight(null);
+    setAckNonRollback(false);
     setSelectedFile(null);
     setUploadPercent(0);
     setWizardStep(0);
@@ -295,10 +299,13 @@ const OfflineUpgradeSettings: React.FC = () => {
   };
 
   const handleTriggerRollback = () => {
+    const isImageRollback = status?.rollbackMode === 'image';
     modal.confirm({
-      title: '确认回滚到上一可运行版本？',
+      title: isImageRollback ? '确认执行整镜像升级回滚？' : '确认回滚到上一可运行版本？',
       icon: <RollbackOutlined />,
-      content: '宿主机将恢复上一版热补丁快照（或退回基础镜像），并重启受影响容器且重新执行健康验收。',
+      content: isImageRollback
+        ? '宿主机将停机恢复升级前一致性的 SQLite 数据库快照（data.sqlite）、还原旧镜像 Tag 与历史热补丁快照，并按序重建受影响容器与执行健康验收。'
+        : '宿主机将恢复上一版热补丁快照（或退回镜像基线），并重启受影响容器且重新执行健康验收。',
       okText: '确认回滚',
       okButtonProps: { danger: true },
       cancelText: '取消',
@@ -403,7 +410,7 @@ const OfflineUpgradeSettings: React.FC = () => {
           type="info"
           showIcon
           message="容器化离线升级说明"
-          description="支持 sdnc-console 与 sdnc-csmctl 双组件持久化热补丁（容器重建不丢失，失败自动回滚）。建议在业务低峰期操作；若正在执行 IBR 配置下发，升级提交将被自动保护拦截。"
+          description="支持 sdnc-console 与 sdnc-csmctl 双组件持久化热补丁及整镜像大版本升级（容器重建不丢失，可回滚版本失败自动恢复）。建议在业务低峰期操作；若正在执行 IBR 配置下发，升级提交将被自动保护拦截。"
         />
 
         {status && !status.updaterAvailable ? (
@@ -450,8 +457,9 @@ const OfflineUpgradeSettings: React.FC = () => {
           <Row gutter={[16, 12]}>
             <Col xs={24} md={12}>
               <Descriptions title="sdnc-console（控制台前后端）" column={1} size="small" bordered>
-                <Descriptions.Item label="基础镜像版本">
+                <Descriptions.Item label="基础镜像 / 版本">
                   {status?.consoleProbe.imageVersion || consoleComp?.imageVersion || '—'}
+                  {consoleComp?.image ? ` (${consoleComp.image})` : ''}
                 </Descriptions.Item>
                 <Descriptions.Item label="当前生效热补丁">
                   {status?.consoleProbe.activeHotfixVersion ? (
@@ -470,7 +478,10 @@ const OfflineUpgradeSettings: React.FC = () => {
             </Col>
             <Col xs={24} md={12}>
               <Descriptions title="sdnc-csmctl（IBR 控制面引擎）" column={1} size="small" bordered>
-                <Descriptions.Item label="基础镜像版本">{csmctlComp?.imageVersion || '—'}</Descriptions.Item>
+                <Descriptions.Item label="基础镜像 / 版本">
+                  {csmctlComp?.imageVersion || '—'}
+                  {csmctlComp?.image ? ` (${csmctlComp.image})` : ''}
+                </Descriptions.Item>
                 <Descriptions.Item label="当前生效热补丁">
                   {csmctlComp?.runtimeMeta?.activeHotfixVersion ? (
                     <Tag color="green">{csmctlComp.runtimeMeta.activeHotfixVersion}</Tag>
@@ -583,25 +594,66 @@ const OfflineUpgradeSettings: React.FC = () => {
 
                 <Descriptions bordered size="small" column={2}>
                   <Descriptions.Item label="升级模式">
-                    <Tag color="blue">{preflight.manifest.bundleType === 'hotfix' ? '持久化热补丁' : '整镜像升级'}</Tag>
+                    <Tag color={preflight.manifest.bundleType === 'image' ? 'purple' : 'blue'}>
+                      {preflight.manifest.bundleType === 'hotfix' ? '持久化热补丁' : '整镜像大版本升级'}
+                    </Tag>
                   </Descriptions.Item>
                   <Descriptions.Item label="覆盖组件">{preflight.manifest.components.join('、')}</Descriptions.Item>
                   <Descriptions.Item label="目标版本">{preflight.manifest.targetVersion}</Descriptions.Item>
-                  <Descriptions.Item label="基础版本要求">{preflight.manifest.baseVersion}</Descriptions.Item>
-                  <Descriptions.Item label="包大小 / 可用空间">
+                  <Descriptions.Item label={preflight.manifest.bundleType === 'image' ? '最低基线版本要求' : '基础版本要求'}>
+                    {preflight.manifest.bundleType === 'image'
+                      ? preflight.manifest.minFromVersion || preflight.manifest.baseVersion || '—'
+                      : preflight.manifest.baseVersion || '—'}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="包大小 / 可用空间（最低门槛）">
                     {formatBytes(preflight.bundleSizeBytes)} / {formatBytes(preflight.freeDiskBytes)}
+                    {preflight.requiredFreeDiskBytes ? `（需 ≥ ${formatBytes(preflight.requiredFreeDiskBytes)}）` : ''}
                   </Descriptions.Item>
                   <Descriptions.Item label="Git Commit / 回滚支持">
-                    {preflight.manifest.gitCommit || '—'} · {preflight.manifest.rollbackSupported ? '支持自动回滚' : '不可自动回滚'}
+                    {preflight.manifest.gitCommit || '—'} · {preflight.manifest.rollbackSupported ? '支持自动/手工回滚' : '不可自动回滚'}
                   </Descriptions.Item>
+                  {preflight.manifest.bundleType === 'image' ? (
+                    <Descriptions.Item label="目标容器镜像 Tag" span={2}>
+                      {preflight.artifacts
+                        .filter((a) => a.repoTag)
+                        .map((a) => `${a.component}: ${a.repoTag}`)
+                        .join(' ； ') || '—'}
+                    </Descriptions.Item>
+                  ) : null}
                   <Descriptions.Item label="更新说明" span={2}>
                     {preflight.manifest.releaseNotes || '—'}
                   </Descriptions.Item>
                 </Descriptions>
 
+                {preflight.compatible && preflight.manifest.bundleType === 'image' ? (
+                  <Alert
+                    type="info"
+                    showIcon
+                    message="整镜像升级注意事项"
+                    description="升级前将停机冷备 SQLite 数据库与旧 .env 快照；升级切换时将自动归档各已更新组件原有的旧基线热补丁，并重建对应容器。"
+                  />
+                ) : null}
+
+                {preflight.compatible && !preflight.manifest.rollbackSupported ? (
+                  <Alert
+                    type="error"
+                    showIcon
+                    message="高风险警告：该版本包含不可逆变更，禁用自动及手工回滚！"
+                    description={
+                      <Checkbox checked={ackNonRollback} onChange={(e) => setAckNonRollback(e.target.checked)}>
+                        我已知晓该升级不可自动回滚，并确认已完成外部备份与变更审批
+                      </Checkbox>
+                    }
+                  />
+                ) : null}
+
                 <Space>
                   <Button onClick={() => void handleCancelPreflight()}>取消并清理临时包</Button>
-                  <Button type="primary" disabled={!preflight.compatible} onClick={handleConfirmApply}>
+                  <Button
+                    type="primary"
+                    disabled={!preflight.compatible || (!preflight.manifest.rollbackSupported && !ackNonRollback)}
+                    onClick={handleConfirmApply}
+                  >
                     确认应用升级
                   </Button>
                 </Space>
@@ -657,7 +709,19 @@ const OfflineUpgradeSettings: React.FC = () => {
                     showIcon
                     icon={<CloseCircleOutlined />}
                     message={`操作失败 (${STATE_LABEL[activeJob.state]?.text || activeJob.state})`}
-                    description={activeJob.error || '请查看日志或登录宿主机检查 sdnc-updater 服务日志。'}
+                    description={
+                      activeJob.bundleType === 'image' && !activeJob.rollbackSupported ? (
+                        <div>
+                          <div>{activeJob.error || '整镜像升级失败。'}</div>
+                          <div style={{ marginTop: 6 }}>
+                            人工应急恢复目录：<code>{`/opt/sdnc-stack/backups/${activeJob.jobId}/`}</code>（包含{' '}
+                            <code>env.bak</code>、<code>data.sqlite</code> 与 <code>hotfix-snapshot/</code>），请勿强行降级容器。
+                          </div>
+                        </div>
+                      ) : (
+                        activeJob.error || '请查看日志或登录宿主机检查 sdnc-updater 服务日志。'
+                      )
+                    }
                   />
                 )}
 
@@ -687,6 +751,7 @@ const OfflineUpgradeSettings: React.FC = () => {
                     onClick={() => {
                       setActiveJob(null);
                       setPreflight(null);
+                      setAckNonRollback(false);
                       setSelectedFile(null);
                       setUploadPercent(0);
                       setWizardStep(0);
