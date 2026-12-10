@@ -12,6 +12,7 @@ import {
   validateWizardStepsThrough,
   warnFormValidationFailure,
 } from '../vrWizardFormUtils';
+import { peWizardCidrRule, peWizardHostIpRule } from '../peWizardWanRoutes';
 import {
   buildIpsecPresetVrConfigFromValues,
   stripIpsecPresetWizardPlatformBlocks,
@@ -324,6 +325,17 @@ const StandardWizard: React.FC = () => {
       console.warn('StandardWizard: fetchSrv6VrReferences failed:', e);
     }
     try {
+      await form.validateFields();
+    } catch (err) {
+      warnFormValidationFailure(err);
+      const first = (err as { errorFields?: { name?: (string | number)[] }[] })?.errorFields?.[0]?.name?.[0];
+      if (typeof first === 'string') {
+        if (STANDARD_STEP0_FIELDS.includes(first)) setCurrent(0);
+        else if (STANDARD_STEP1_FIELDS.includes(first)) setCurrent(1);
+      }
+      return;
+    }
+    try {
       setLoading(true);
       const values = form.getFieldsValue(true);
       const existing = (await getVRConfig(uuid, { skipCache: true })) || {};
@@ -478,13 +490,14 @@ const StandardWizard: React.FC = () => {
             <Form.Item
               name="wanIpv4"
               label="外网 IPv4 (CIDR)"
-              rules={[{ pattern: /^(?:(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\/([0-9]|[1-2]\d|3[0-2])$/, message: 'IPv4 CIDR 示例：1.2.3.4/24' }]}
+              rules={[peWizardCidrRule('ipv4', { label: '外网 IPv4 (CIDR)' })]}
             >
               <Input placeholder="例如：1.2.3.4/24" disabled={fingerprintLocked} />
             </Form.Item>
             <Form.Item
               name="wanIpv6"
               label="外网 IPv6 (CIDR)"
+              rules={[peWizardCidrRule('ipv6', { label: '外网 IPv6 (CIDR)' })]}
             >
               <Input placeholder="例如：2001:db8::1/64" />
             </Form.Item>
@@ -492,7 +505,7 @@ const StandardWizard: React.FC = () => {
               name="ipsecPublicIp"
               label="公网网关 (IPv4)"
               tooltip="用于生成默认路由 (0.0.0.0/0 via Gateway)"
-              rules={[{ pattern: /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/, message: '请输入合法的 IPv4 地址' }]}
+              rules={[peWizardHostIpRule('ipv4', { label: '公网网关 (IPv4)' })]}
             >
               <Input placeholder="例如：1.2.3.1（网关地址）" />
             </Form.Item>
@@ -537,13 +550,14 @@ const StandardWizard: React.FC = () => {
             <Form.Item
               name="lanIpv4"
               label="内网 IPv4 (CIDR)"
-              rules={[{ required: true, message: '请输入内网 IPv4' }, { pattern: /^(?:(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\/([0-9]|[1-2]\d|3[0-2])$/, message: 'IPv4 CIDR 示例：192.168.1.1/24' }]}
+              rules={[peWizardCidrRule('ipv4', { required: true, label: '内网 IPv4 (CIDR)' })]}
             >
               <Input placeholder="例如：192.168.1.1/24" disabled={fingerprintLocked} />
             </Form.Item>
             <Form.Item
               name="lanIpv6"
               label="内网 IPv6 (CIDR)"
+              rules={[peWizardCidrRule('ipv6', { label: '内网 IPv6 (CIDR)' })]}
             >
               <Input placeholder="例如：fd00::1/64" />
             </Form.Item>

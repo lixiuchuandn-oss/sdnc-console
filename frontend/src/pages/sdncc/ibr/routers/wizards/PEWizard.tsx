@@ -47,6 +47,8 @@ import {
   buildHubWanMirrorRowsFromDevice,
   buildWanStaticRoutesFromRows,
   peWizardCidrRule,
+  peWizardHostIpRule,
+  peWizardRouteCidrRule,
   pickIpv4RouteForWan,
   resolveHubWanRowsForPeWizardForm,
   wanIfNamesMatch,
@@ -346,7 +348,9 @@ function buildPeWizardStepFieldNames(
       rows.forEach((_: unknown, idx: number) => {
         names.push(
           ['hubWanInventory', idx, 'ifName'],
+          ['hubWanInventory', idx, 'ipv4'],
           ['hubWanInventory', idx, 'ipv6'],
+          ['hubWanInventory', idx, 'ipv4RouteDest'],
           ['hubWanInventory', idx, 'ipv6Dest'],
           ['hubWanInventory', idx, 'ipv6Via'],
         );
@@ -357,9 +361,11 @@ function buildPeWizardStepFieldNames(
       'locatorName',
       'sidPrefix',
       'wanDev',
+      'wanIpv4',
       'wanIpv6',
       'bgpAsn',
       'bgpRouterId',
+      'wanRouteDest',
       'ipv6Dest',
       'ipv6Via',
     ];
@@ -371,6 +377,8 @@ function buildPeWizardStepFieldNames(
       if (hub) {
         names.push(
           ['lanConfigs', idx, 'vrf'],
+          ['lanConfigs', idx, 'ipv4'],
+          ['lanConfigs', idx, 'ipv6'],
           ['lanConfigs', idx, 'asn'],
           ['lanConfigs', idx, 'routerId'],
           ['lanConfigs', idx, 'routeDistinguisher'],
@@ -379,6 +387,9 @@ function buildPeWizardStepFieldNames(
       } else {
         names.push(
           ['lanConfigs', idx, 'vrf'],
+          ['lanConfigs', idx, 'ipv4'],
+          ['lanConfigs', idx, 'ipv6'],
+          ['lanConfigs', idx, 'routerId'],
           ['lanConfigs', idx, 'routeDistinguisher'],
           ['lanConfigs', idx, 'routeTarget'],
         );
@@ -1582,6 +1593,25 @@ const PEWizard: React.FC = () => {
     const e = err as { errorFields?: { name: (string | number)[]; errors: string[] }[] };
     const name = e?.errorFields?.[0]?.name;
     if (!Array.isArray(name)) return;
+    const step0Roots = new Set([
+      'hubWanInventory',
+      'locatorName',
+      'sidPrefix',
+      'wanDev',
+      'wanIpv4',
+      'wanIpv6',
+      'bgpAsn',
+      'bgpRouterId',
+      'wanRouteDest',
+      'wanRoutePriority',
+      'ipv6Dest',
+      'ipv6Via',
+    ]);
+    if (name[0] === 'lanConfigs') {
+      if (current !== 1) setCurrent(1);
+    } else if (typeof name[0] === 'string' && step0Roots.has(name[0])) {
+      if (current !== 0) setCurrent(0);
+    }
     if (name[0] === 'hubWanInventory' && typeof name[1] === 'number') {
       setActiveWanTabKey(String(name[1]));
     }
@@ -1653,8 +1683,8 @@ const PEWizard: React.FC = () => {
     }
     try {
       await form.validateFields();
-    } catch {
-      message.warning('请先完善表单必填项');
+    } catch (err) {
+      focusPeWizardValidationError(err);
       return;
     }
     if (!ensureUniqueHubIfNames()) return;
@@ -1850,7 +1880,11 @@ const PEWizard: React.FC = () => {
               {isHubPublicAsnLocked(Boolean(tunnelRefNames)) ? (
                 <div style={{ color: '#d46b08', fontSize: 12, margin: '-4px 0 8px 0' }}>{wanLockTip}</div>
               ) : null}
-              <Form.Item name="bgpRouterId" label="Router-ID" rules={[{ required: true, message: '请输入 BGP Router-ID' }]}>
+              <Form.Item
+                name="bgpRouterId"
+                label="Router-ID"
+                rules={[peWizardHostIpRule('ipv4', { required: true, label: 'Router-ID', kind: 'routerId' })]}
+              >
                 <Input
                   placeholder="例如 200.1.1.2"
                   onChange={() => {
@@ -1962,6 +1996,7 @@ const PEWizard: React.FC = () => {
                         name={[field.name, 'ipv4RouteDest']}
                         label="IPv4 目的网段"
                         extra="填写后按本 WAN 口下发 `ip route … dev …`（无 via）"
+                        rules={[peWizardRouteCidrRule('ipv4', { label: 'IPv4 目的网段' })]}
                       >
                         <Input placeholder="例如 0.0.0.0/0" />
                       </Form.Item>
@@ -1991,10 +2026,7 @@ const PEWizard: React.FC = () => {
                               }
                             },
                           },
-                          {
-                            pattern: /^[0-9a-fA-F:]+\/([0-9]|[1-9]\d|1[01]\d|12[0-8])$/,
-                            message: '格式示例：::/0 或 2408:3333:1002::/64',
-                          },
+                          peWizardRouteCidrRule('ipv6', { label: 'IPv6 目的网段' }),
                         ]}
                       >
                         <Input placeholder="例如 ::/0" />
@@ -2016,7 +2048,7 @@ const PEWizard: React.FC = () => {
                               }
                             },
                           },
-                          { pattern: /^[0-9a-fA-F:]+$/, message: '请输入合法的 IPv6 网关地址（不带 /xx）' },
+                          peWizardHostIpRule('ipv6', { label: 'IPv6 网关' }),
                         ]}
                       >
                         <Input placeholder="例如 203::33（直连可留空；到对端PE跨网段须填）" />
@@ -2107,7 +2139,11 @@ const PEWizard: React.FC = () => {
           <Form.Item name="bgpAsn" label="ASN" rules={[{ required: true, message: '请输入 BGP ASN' }]}>
             <InputNumber style={{ width: '100%' }} min={1} placeholder="例如 100" disabled={spokeTunnelLocked} />
           </Form.Item>
-          <Form.Item name="bgpRouterId" label="Router-ID" rules={[{ required: true, message: '请输入 BGP Router-ID' }]}>
+          <Form.Item
+            name="bgpRouterId"
+            label="Router-ID"
+            rules={[peWizardHostIpRule('ipv4', { required: true, label: 'Router-ID', kind: 'routerId' })]}
+          >
             <Input
               placeholder="例如 200.1.1.2"
               onChange={() => {
@@ -2121,6 +2157,7 @@ const PEWizard: React.FC = () => {
             name="wanRouteDest"
             label="IPv4 目的网段"
             extra="填写后按 WAN 口下发 `ip route … dev …`（无 via）"
+            rules={[peWizardRouteCidrRule('ipv4', { label: 'IPv4 目的网段' })]}
           >
             <Input placeholder="例如 0.0.0.0/0" />
           </Form.Item>
@@ -2146,7 +2183,7 @@ const PEWizard: React.FC = () => {
                   }
                 },
               },
-              { pattern: /^[0-9a-fA-F:]+\/([0-9]|[1-9]\d|1[01]\d|12[0-8])$/, message: '格式示例：2408:3333:1002::/64' },
+              peWizardRouteCidrRule('ipv6', { label: 'IPv6 目的网段' }),
             ]}
           >
             <Input placeholder="例如 2408:3333:1002::/64" />
@@ -2166,7 +2203,7 @@ const PEWizard: React.FC = () => {
                   }
                 },
               },
-              { pattern: /^[0-9a-fA-F:]+$/, message: '请输入合法的 IPv6 网关地址（不带 /xx）' },
+              peWizardHostIpRule('ipv6', { label: 'IPv6 网关' }),
             ]}
           >
             <Input placeholder="例如 203::44（直连可留空；到对端PE跨网段须填，否则 SRv6 隧道可能创建失败）" />
@@ -2309,7 +2346,7 @@ const PEWizard: React.FC = () => {
                         key={`${field.key}-routerId`}
                         name={[field.name, 'routerId']}
                         label="BGP Router-ID"
-                        rules={isHubPe ? [{ required: true, message: '请输入 BGP Router-ID' }] : undefined}
+                        rules={[peWizardHostIpRule('ipv4', { required: isHubPe, label: 'BGP Router-ID', kind: 'routerId' })]}
                       >
                         <Input placeholder="例如 130.1.1.1" disabled={isLanBgpLocked(idx)} />
                       </Form.Item>

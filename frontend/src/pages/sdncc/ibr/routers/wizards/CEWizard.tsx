@@ -14,7 +14,7 @@ import { collectIfaceNamesForSelect, looksLikeIfaceName, pickDeviceBlobForLookup
 import { renderIfaceWizardSelectLabel } from '../vrWizardIfaceSelect';
 import { pickIfaceIpv4FromDevice, pickPrimaryIpv4Cidr } from '../vrIpv4Utils';
 import { pickIfaceIpv6FromDevice } from '../vrIpv6Utils';
-import { peWizardCidrRule } from '../peWizardWanRoutes';
+import { peWizardCidrRule, peWizardHostIpRule } from '../peWizardWanRoutes';
 import {
   handleWizardStepsChange,
   routerIdFromIpv4,
@@ -616,8 +616,13 @@ const CEWizard: React.FC = () => {
     }
     try {
       await form.validateFields();
-    } catch {
-      message.warning('请先完善表单必填项');
+    } catch (err) {
+      warnFormValidationFailure(err);
+      const first = (err as { errorFields?: { name?: (string | number)[] }[] })?.errorFields?.[0]?.name?.[0];
+      if (typeof first === 'string') {
+        if (CE_STEP0_FIELDS.includes(first)) setCurrent(0);
+        else if (CE_STEP1_FIELDS.includes(first)) setCurrent(1);
+      }
       return;
     }
     let pushedCfg: Record<string, unknown> | undefined;
@@ -767,10 +772,7 @@ const CEWizard: React.FC = () => {
             <Form.Item
               name="bgpRouterId"
               label="BGP Router-ID"
-              rules={[
-                { required: true, message: '请输入 Router-ID' },
-                { pattern: /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/, message: '请输入有效的 IPv4 地址' },
-              ]}
+              rules={[peWizardHostIpRule('ipv4', { required: true, label: 'BGP Router-ID', kind: 'routerId' })]}
               preserve
             >
               <Input

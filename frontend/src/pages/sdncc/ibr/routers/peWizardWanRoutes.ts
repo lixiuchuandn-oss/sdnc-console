@@ -1,3 +1,5 @@
+import { parseIpv6ToHextets } from '../srv6/srv6SidPrefix';
+
 /** Hub / PE 向导 · 每 WAN 口静态路由生成（P2） */
 
 export type WanRouteFormRow = {
@@ -13,9 +15,45 @@ export type WanRouteFormRow = {
   ndProxy?: boolean;
 };
 
+const IPV4_HOST_RE =
+  /^(?:(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$/;
 const IPV4_CIDR =
   /^(?:(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\/([0-9]|[1-2]\d|3[0-2])$/;
-const IPV6_CIDR = /^[0-9a-fA-F:]+\/([0-9]|[1-9]\d|1[01]\d|12[0-8])$/;
+const PREFIX_LEN_RE = /^(?:0|[1-9]\d*)$/;
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  if (!IPV4_HOST_RE.test(ip)) return null;
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return [parts[0], parts[1], parts[2], parts[3]];
+}
+
+function ipv4OctetsToUint32([a, b, c, d]: readonly [number, number, number, number]): number {
+  return (((a << 24) | (b << 16) | (c << 8) | d) >>> 0);
+}
+
+function ipv6HostBitsAllZero(hextets: readonly number[], plen: number): boolean {
+  for (let bit = plen; bit < 128; bit += 1) {
+    const wordIdx = bit >> 4;
+    const bitInWord = 15 - (bit & 15);
+    if ((((hextets[wordIdx] ?? 0) >> bitInWord) & 1) !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function splitCidr(t: string): { ipPart: string; plen: number } | null {
+  const parts = t.split('/');
+  if (parts.length !== 2) return null;
+  const [ipPart, plenPart] = parts;
+  if (!ipPart || !PREFIX_LEN_RE.test(plenPart)) return null;
+  const plen = Number(plenPart);
+  if (!Number.isInteger(plen)) return null;
+  return { ipPart, plen };
+}
 
 export const normalizePeWizardIpv4Cidr = (raw: unknown): string | undefined => {
   const t = String(raw ?? '').trim();
@@ -25,14 +63,16 @@ export const normalizePeWizardIpv4Cidr = (raw: unknown): string | undefined => {
 export const normalizePeWizardIpv6Cidr = (raw: unknown): string | undefined => {
   const t = String(raw ?? '').trim();
   if (!t || t.includes('.')) return undefined;
-  return IPV6_CIDR.test(t) ? t : undefined;
+  const split = splitCidr(t);
+  if (!split || split.plen < 0 || split.plen > 128) return undefined;
+  return parseIpv6ToHextets(split.ipPart) ? t : undefined;
 };
 
 export type PeWizardCidrFamily = 'ipv4' | 'ipv6';
 
 /**
  * 接口地址“地址/掩码”校验：返回错误文案，合法或（非必填时）为空返回 undefined。
- * 仅用于必须带掩码的接口地址；Router-ID、SID 前缀不要使用。
+ * 仅用于必须带掩码的接口地址；Router-ID、SID 前缀、静态路由目的网段不要使用。
  */
 export function validatePeWizardInterfaceCidr(
   raw: unknown,
@@ -42,10 +82,54 @@ export function validatePeWizardInterfaceCidr(
   const label = opts.label || (family === 'ipv4' ? 'IPv4 地址/掩码' : 'IPv6 地址/掩码');
   const t = String(raw ?? '').trim();
   if (!t) return opts.required ? `请输入${label}` : undefined;
-  const ok = family === 'ipv4' ? normalizePeWizardIpv4Cidr(t) : normalizePeWizardIpv6Cidr(t);
-  if (ok) return undefined;
-  if (!t.includes('/')) return `${label}须带掩码，例如 ${family === 'ipv4' ? '200.1.1.2/24' : '2408:3333:1002::1/64'}`;
-  return `${label}格式不正确，例如 ${family === 'ipv4' ? '200.1.1.2/24' : '2408:3333:1002::1/64'}`;
+  const example = family === 'ipv4' ? '200.1.1.2/24' : '2408:3333:1002::1/64';
+  if (!t.includes('/')) return `${label}须带掩码，例如 ${example}`;
+
+  if (family === 'ipv4') {
+    const split = splitCidr(t);
+    const octets = split ? parseIpv4Octets(split.ipPart) : null;
+    if (!split || !octets || split.plen < 0 || split.plen > 32) {
+      return `${label}格式不正确，例如 ${example}`;
+    }
+    const { plen } = split;
+    if (plen === 0) return `${label}掩码长度须为 1~32，不能为 /0`;
+    const [a] = octets;
+    if (a === 0) return `${label}不能使用 0.0.0.0/8 未指定网段地址`;
+    if (a === 127) return `${label}不能使用 127.0.0.0/8 环回地址`;
+    if (a >= 224) return `${label}不能使用组播或保留地址（224.0.0.0 及以上）`;
+    if (plen >= 1 && plen <= 30) {
+      const mask = (0xffffffff << (32 - plen)) >>> 0;
+      const ipInt = ipv4OctetsToUint32(octets);
+      const network = (ipInt & mask) >>> 0;
+      const broadcast = (network | (~mask >>> 0)) >>> 0;
+      if (ipInt === network) {
+        return `${label}不能使用网段网络地址，请填写具体主机地址，例如 ${example}`;
+      }
+      if (ipInt === broadcast) {
+        return `${label}不能使用网段广播地址，请填写具体主机地址，例如 ${example}`;
+      }
+    }
+    return undefined;
+  }
+
+  if (t.includes('.')) return `${label}格式不正确，例如 ${example}`;
+  const split = splitCidr(t);
+  const hextets = split ? parseIpv6ToHextets(split.ipPart) : null;
+  if (!split || !hextets || split.plen < 0 || split.plen > 128) {
+    return `${label}格式不正确，例如 ${example}`;
+  }
+  const { plen } = split;
+  if (plen === 0) return `${label}掩码长度须为 1~128，不能为 /0`;
+  if (hextets.every((h) => h === 0)) return `${label}不能使用未指定地址 ::`;
+  if (hextets.slice(0, 7).every((h) => h === 0) && hextets[7] === 1) {
+    return `${label}不能使用环回地址 ::1`;
+  }
+  if ((hextets[0] & 0xff00) === 0xff00) return `${label}不能使用组播地址（ff00::/8）`;
+  if ((hextets[0] & 0xffc0) === 0xfe80) return `${label}不能使用链路本地地址（fe80::/10）`;
+  if (plen >= 1 && plen <= 126 && ipv6HostBitsAllZero(hextets, plen)) {
+    return `${label}不能使用网段前缀地址（主机位全为 0），请填写具体主机地址，例如 ${example}`;
+  }
+  return undefined;
 }
 
 /** antd Form.Item rules 用：封装 validatePeWizardInterfaceCidr */
@@ -53,8 +137,91 @@ export const peWizardCidrRule = (
   family: PeWizardCidrFamily,
   opts: { required?: boolean; label?: string } = {},
 ) => ({
+  ...(opts.required ? { required: true } : {}),
   validator: (_: unknown, value: unknown) => {
     const msg = validatePeWizardInterfaceCidr(value, family, opts);
+    return msg ? Promise.reject(new Error(msg)) : Promise.resolve();
+  },
+});
+
+/**
+ * 静态路由目的网段“网段/掩码”校验：允许默认路由（0.0.0.0/0、::/0）与网络前缀（如 60.1.1.0/24、2408:3333:1002::/64）。
+ */
+export function validatePeWizardRouteCidr(
+  raw: unknown,
+  family: PeWizardCidrFamily,
+  opts: { required?: boolean; label?: string } = {},
+): string | undefined {
+  const label = opts.label || (family === 'ipv4' ? 'IPv4 目的网段' : 'IPv6 目的网段');
+  const t = String(raw ?? '').trim();
+  if (!t) return opts.required ? `请输入${label}` : undefined;
+  const example = family === 'ipv4' ? '0.0.0.0/0 或 60.1.1.0/24' : '::/0 或 2408:3333:1002::/64';
+  if (!t.includes('/')) return `${label}须带掩码，例如 ${example}`;
+  const ok = family === 'ipv4' ? normalizePeWizardIpv4Cidr(t) : normalizePeWizardIpv6Cidr(t);
+  return ok ? undefined : `${label}格式不正确，例如 ${example}`;
+}
+
+/** antd Form.Item rules 用：封装 validatePeWizardRouteCidr */
+export const peWizardRouteCidrRule = (
+  family: PeWizardCidrFamily,
+  opts: { required?: boolean; label?: string } = {},
+) => ({
+  ...(opts.required ? { required: true } : {}),
+  validator: (_: unknown, value: unknown) => {
+    const msg = validatePeWizardRouteCidr(value, family, opts);
+    return msg ? Promise.reject(new Error(msg)) : Promise.resolve();
+  },
+});
+
+/**
+ * 纯主机/网关/Router-ID IP 校验（不带掩码 /xx）。
+ */
+export function validatePeWizardHostIp(
+  raw: unknown,
+  family: PeWizardCidrFamily,
+  opts: { required?: boolean; label?: string; kind?: 'gateway' | 'routerId' } = {},
+): string | undefined {
+  const label = opts.label || (family === 'ipv4' ? 'IPv4 地址' : 'IPv6 地址');
+  const t = String(raw ?? '').trim();
+  if (!t) return opts.required ? `请输入${label}` : undefined;
+  const example = family === 'ipv4' ? '200.1.1.2' : '2500::1';
+  if (t.includes('/')) return `${label}不应包含掩码 /xx，例如 ${example}`;
+
+  if (family === 'ipv4') {
+    const octets = parseIpv4Octets(t);
+    if (!octets) return `${label}格式不正确，例如 ${example}`;
+    if (opts.kind === 'routerId') {
+      if (t === '0.0.0.0' || t === '255.255.255.255') {
+        return `${label}不能为 0.0.0.0 或 255.255.255.255`;
+      }
+      return undefined;
+    }
+    const [a] = octets;
+    if (a === 0 || a === 127 || a >= 224) {
+      return `${label}须为有效的单播 IPv4 地址`;
+    }
+    return undefined;
+  }
+
+  if (t.includes('.')) return `${label}格式不正确，例如 ${example}`;
+  const hextets = parseIpv6ToHextets(t);
+  if (!hextets) return `${label}格式不正确，例如 ${example}`;
+  if (hextets.every((h) => h === 0)) return `${label}不能使用未指定地址 ::`;
+  if (hextets.slice(0, 7).every((h) => h === 0) && hextets[7] === 1) {
+    return `${label}不能使用环回地址 ::1`;
+  }
+  if ((hextets[0] & 0xff00) === 0xff00) return `${label}不能使用组播地址（ff00::/8）`;
+  return undefined;
+}
+
+/** antd Form.Item rules 用：封装 validatePeWizardHostIp */
+export const peWizardHostIpRule = (
+  family: PeWizardCidrFamily,
+  opts: { required?: boolean; label?: string; kind?: 'gateway' | 'routerId' } = {},
+) => ({
+  ...(opts.required ? { required: true } : {}),
+  validator: (_: unknown, value: unknown) => {
+    const msg = validatePeWizardHostIp(value, family, opts);
     return msg ? Promise.reject(new Error(msg)) : Promise.resolve();
   },
 });
