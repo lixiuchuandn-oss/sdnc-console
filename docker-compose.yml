@@ -19,6 +19,7 @@ services:
       - sdnc-mongo-data:/data/db
 
   sdnc-csmctl:
+    image: ${SDNC_CSMCTL_IMAGE:-sdnc/csmctl:1.0.3}
     build:
       context: ./ibr-controller
       dockerfile: Dockerfile
@@ -32,8 +33,10 @@ services:
     volumes:
       - sdnc-csm-logs:/opt/csm-controller/logs
       - sdnc-csm-download:/opt/csm-controller/download
+      - ${SDNC_CSMCTL_HOTFIX_DIR:-/opt/sdnc-stack/hotfix/csmctl}:/opt/csm-controller/hotfix:ro
 
   sdnc-console:
+    image: ${SDNC_CONSOLE_IMAGE:-sdnc/console:1.0.3}
     build:
       context: .
       dockerfile: Dockerfile
@@ -46,9 +49,15 @@ services:
       JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
       CSMCTL_ADDRESS: https://sdnc-csmctl:8016
       DB_PATH: /opt/sdnc/data/data.sqlite
-      TOWER_AUTO_RESTART_ON_UPGRADE: 'false'
+      SDNC_APP_ROOT: /opt/sdnc
+      SDNC_UPDATER_SOCK: /var/run/sdnc-updater/updater.sock
+      SDNC_UPDATER_TOKEN: ${SDNC_UPDATER_TOKEN:-}
+      SDNC_UPDATER_WORK_DIR: /opt/sdnc-stack/updater-work
     volumes:
       - sdnc-app-data:/opt/sdnc/data
+      - ${SDNC_CONSOLE_HOTFIX_DIR:-/opt/sdnc-stack/hotfix/console}:/opt/sdnc/hotfix:ro
+      - ${SDNC_UPDATER_WORK_HOST_DIR:-/opt/sdnc-stack/updater-work}:/opt/sdnc-stack/updater-work
+      - ${SDNC_UPDATER_RUN_HOST_DIR:-/var/run/sdnc-updater}:/var/run/sdnc-updater
     depends_on:
       - sdnc-csmctl
 

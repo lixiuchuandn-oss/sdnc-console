@@ -1,0 +1,16 @@
+[Unit]
+Description=SDNC Host Upgrade Daemon (Hotfix & Image Updater)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/sdnc-updater/updater.env
+ExecStart=/usr/bin/python3 /opt/sdnc-updater/sdnc-updater.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

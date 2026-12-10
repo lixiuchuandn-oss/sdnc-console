@@ -21,11 +21,22 @@ WORKDIR /opt/csm-controller
 COPY --from=build /build/target/csm-controller-0.0.1-SNAPSHOT.jar ./app.jar
 COPY --from=build /build/target/lib ./lib
 COPY --from=build /build/target/classes ./resources
-RUN mkdir -p logs download \
+COPY pom.xml ./pom.xml.tmp
+COPY entrypoint.sh ./entrypoint.sh
+ARG PLATFORM_VERSION=1.0.3
+ARG IMAGE_BUILD_ID=local
+RUN set -eux; \
+  sed -i 's/\r$//' ./entrypoint.sh; \
+  chmod +x ./entrypoint.sh; \
+  DEP_SHA=$(sha256sum ./pom.xml.tmp | awk '{print $1}'); \
+  printf '{"component":"csmctl","imageVersion":"%s","imageBuildId":"%s","depLockSha256":"%s"}\n' \
+    "$PLATFORM_VERSION" "$IMAGE_BUILD_ID" "$DEP_SHA" > ./.image-meta.json; \
+  rm -f ./pom.xml.tmp; \
+  mkdir -p logs download /opt/csm-controller/hotfix \
   && mkdir -p /usr/local/src/csm-controller \
   && ln -sfn /opt/csm-controller/resources /usr/local/src/csm-controller/resources \
   && ln -sfn /opt/csm-controller/download /usr/local/src/csm-controller/download \
   && ln -sfn /opt/csm-controller/logs /usr/local/src/csm-controller/log
 ENV SPRING_PROFILES_ACTIVE=docker
 EXPOSE 8016
-CMD ["sh", "-c", "java -cp 'app.jar:lib/*:resources' cn.com.rivercloud.ControllerApplication"]
+CMD ["/opt/csm-controller/entrypoint.sh"]

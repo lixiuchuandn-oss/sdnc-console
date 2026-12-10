@@ -68,7 +68,7 @@ export class PermissionRegistry {
       // 租户 API 保留供 VR 绑定；门控复用 IBR 读权限
       permissionBase = 'networks.vr-config';
     } else if (first === 'system') {
-      if (parts[1] === 'offline-upgrade') {
+      if (parts[1] === 'offline-upgrade' || parts[1] === 'upgrade') {
         permissionBase = 'system.upgrade';
       } else if (parts[1] === 'rbac') {
         permissionBase = 'system.rbac';

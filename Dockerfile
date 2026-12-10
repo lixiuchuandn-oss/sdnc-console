@@ -54,12 +54,34 @@ RUN npm ci --omit=dev
 
 COPY --from=backend-build /build/backend/dist ./dist
 COPY --from=frontend-build /build/frontend/build ./public
+COPY frontend/package-lock.json ./frontend-package-lock.json.tmp
+COPY docker/console-entrypoint.sh ./entrypoint.sh
+ARG IMAGE_BUILD_ID=local
+RUN set -eux; \
+  sed -i 's/\r$//' ./entrypoint.sh; \
+  chmod +x ./entrypoint.sh; \
+  node -e ' \
+    const fs = require("fs"); \
+    const crypto = require("crypto"); \
+    const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8")); \
+    const h = crypto.createHash("sha256"); \
+    h.update(fs.readFileSync("./package-lock.json")); \
+    h.update(fs.readFileSync("./frontend-package-lock.json.tmp")); \
+    fs.writeFileSync("./.image-meta.json", JSON.stringify({ \
+      component: "console", \
+      imageVersion: pkg.version || "unknown", \
+      imageBuildId: process.argv[1], \
+      depLockSha256: h.digest("hex") \
+    }, null, 2)); \
+  ' "$IMAGE_BUILD_ID"; \
+  rm -f ./frontend-package-lock.json.tmp
 
 ENV NODE_ENV=production
 ENV PORT=5001
 ENV PRODUCT_FLAVOR=sdnc
+ENV SDNC_APP_ROOT=/opt/sdnc
+ENV NODE_PATH=/opt/sdnc/node_modules
 ENV DB_PATH=/opt/sdnc/data/data.sqlite
-ENV TOWER_AUTO_RESTART_ON_UPGRADE=false
 
 EXPOSE 5001
 VOLUME ["/opt/sdnc/data"]
@@ -67,4 +89,4 @@ VOLUME ["/opt/sdnc/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||5001)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["node", "dist/src/index.js"]
+CMD ["/opt/sdnc/entrypoint.sh"]

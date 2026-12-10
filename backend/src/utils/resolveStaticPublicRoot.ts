@@ -6,6 +6,10 @@ import path from 'path';
  * @param moduleDirname 调用方 `__dirname`（`index.ts` 为 `dist/src`；`OfflineUpgradeService` 为 `dist/src/services`）
  */
 export function resolveStaticPublicRoot(moduleDirname: string): string {
+  const customDir = String(process.env.TOWER_RUNTIME_PUBLIC_DIR || '').trim();
+  if (customDir && fs.existsSync(customDir)) {
+    return path.resolve(customDir);
+  }
   const indexEquivalentDir =
     path.basename(moduleDirname) === 'services' ? path.join(moduleDirname, '..') : moduleDirname;
   const nestedPublicPath = path.join(indexEquivalentDir, '../public');

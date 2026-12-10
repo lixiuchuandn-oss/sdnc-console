@@ -11,6 +11,11 @@ const heldLocks = new AsyncLocalStorage<Map<string, HeldLockToken>>();
 export const vrConfigWriteLockKey = (vrId: string): string =>
   `vr-config:${String(vrId || '').trim()}`;
 
+/** 是否存在尚未释放的 SQLite/业务写锁（用于离线升级提交前互斥检查） */
+export function hasActiveWriteLocks(): boolean {
+  return writeChains.size > 0;
+}
+
 export function isSqliteDb(): boolean {
   return AppDataSource?.options?.type === 'sqlite';
 }

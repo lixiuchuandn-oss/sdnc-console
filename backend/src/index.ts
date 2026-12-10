@@ -42,10 +42,13 @@ import { aclRoutes } from './routes/sdn/acl';
 import { aclGroupRoutes } from './routes/sdn/aclGroups';
 import { natRoutes } from './routes/sdn/nat';
 import systemRoutes from './routes/system';
+import { handleInternalCheckpoint } from './routes/systemUpgrade';
 import apiProxyRoutes from './routes/apiProxy';
 import { sdncNorthboundV1Routes } from './routes/sdnc/northboundV1';
 import { isSdncProduct } from './constants/productFlavor';
 import { probeCsmctlHealth } from './services/vrouter/csmctlEndpoint';
+import { OfflineUpgradeService } from './services/OfflineUpgradeService';
+import { upgradeMaintenanceMiddleware } from './utils/upgradeMaintenanceGate';
 import { registerPublicVrManagementRoutes } from './routes/publicVrManagement';
 
 import path from 'path';
@@ -201,26 +204,34 @@ app.use('/api/users', authMiddleware, userRoutes);
 app.use('/api/tenants', authMiddleware, tenantRoutes);
 // IBR 实例聚合（列表/刷新/设备 local-web 代理）须登录；细粒度 RBAC 见 vrInstances 路由
 app.use('/api/vr-instances', authMiddleware, vrInstancesRoutes);
-app.use('/api/vr-config', authMiddleware, vrConfigRoutes);
-app.use('/api/ibr-ha-groups', authMiddleware, ibrHaGroupRoutes);
+app.use('/api/vr-config', authMiddleware, upgradeMaintenanceMiddleware, vrConfigRoutes);
+app.use('/api/ibr-ha-groups', authMiddleware, upgradeMaintenanceMiddleware, ibrHaGroupRoutes);
 // IBR 网络能力（SDNC 核心）与系统配置
-app.use('/api/networks/srv6', authMiddleware, srv6Routes);
-app.use('/api/networks/rr-domains', authMiddleware, rrDomainRoutes);
-app.use('/api/networks/ipsec', authMiddleware, ipsecRoutes);
-app.use('/api/networks/acl', authMiddleware, aclRoutes);
-app.use('/api/networks/acl-groups', authMiddleware, aclGroupRoutes);
-app.use('/api/networks/nat', authMiddleware, natRoutes);
-app.use('/api/v1', authMiddleware, sdncNorthboundV1Routes);
+app.use('/api/networks/srv6', authMiddleware, upgradeMaintenanceMiddleware, srv6Routes);
+app.use('/api/networks/rr-domains', authMiddleware, upgradeMaintenanceMiddleware, rrDomainRoutes);
+app.use('/api/networks/ipsec', authMiddleware, upgradeMaintenanceMiddleware, ipsecRoutes);
+app.use('/api/networks/acl', authMiddleware, upgradeMaintenanceMiddleware, aclRoutes);
+app.use('/api/networks/acl-groups', authMiddleware, upgradeMaintenanceMiddleware, aclGroupRoutes);
+app.use('/api/networks/nat', authMiddleware, upgradeMaintenanceMiddleware, natRoutes);
+app.use('/api/v1', authMiddleware, upgradeMaintenanceMiddleware, sdncNorthboundV1Routes);
 app.use('/api/audit-logs', auditLogRoutes);
+app.post('/api/system/upgrade/internal/checkpoint', handleInternalCheckpoint);
 app.use('/api/system', authMiddleware, systemRoutes);
 
 // 健康检查：
 // - 简单返回服务状态与时间戳，供负载均衡或监控系统探活使用
 // - SDNC 附带 CSMCTL 依赖探活（不因 CSMCTL 不可达返回 503）
+// - 附带运行版本与热补丁生效标记供 sdnc-updater 验收
 app.get('/health', async (_req, res) => {
+  const probe = OfflineUpgradeService.getRuntimeProbeInfo();
   const body: Record<string, unknown> = {
     status: 'OK',
     timestamp: new Date().toISOString(),
+    upgrade: {
+      runtimeVersion: probe.runtimeVersion,
+      imageVersion: probe.imageVersion,
+      activeHotfixVersion: probe.activeHotfixVersion,
+    },
   };
   if (isSdncProduct()) {
     body.dependencies = { csmctl: await probeCsmctlHealth() };

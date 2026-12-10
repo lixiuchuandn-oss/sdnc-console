@@ -6,6 +6,10 @@ import path from 'path';
  * 避免用 process.cwd() 时从仓库根或其它目录启动导致路径错位。
  */
 export function resolveBackendRoot(): string {
+  const envRoot = String(process.env.SDNC_APP_ROOT || '').trim();
+  if (envRoot && fs.existsSync(envRoot)) {
+    return path.resolve(envRoot);
+  }
   let dir = __dirname;
   for (let i = 0; i < 12; i++) {
     const pkgPath = path.join(dir, 'package.json');
