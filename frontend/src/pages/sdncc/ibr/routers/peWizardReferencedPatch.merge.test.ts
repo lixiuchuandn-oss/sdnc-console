@@ -5,6 +5,7 @@ import {
   lockedLanFieldChanges,
   lockedLanIfNamesFromConfig,
   lockedLanVrfsFromConfig,
+  lockedSrv6FieldChanges,
   lockedWanFieldChanges,
   lockedWanIfNamesFromConfig,
 } from './peWizardReferencedPatch';
@@ -355,5 +356,99 @@ describe('locked LAN fields (edit-stage)', () => {
     expect(changedLabels).toEqual([]);
     expect(blockedReasons?.some((r) => r.includes('LAN 口'))).toBe(true);
     expect(cfg).toEqual(baseCfg());
+  });
+});
+
+describe('SRv6 locator lock and public BGP Router-ID merge (tunnel referenced)', () => {
+  const srv6Cfg = () => ({
+    ...baseCfg(),
+    bgp: [
+      {
+        asn: 65002,
+        router_id: '20.1.1.100',
+        segment_routing_srv6: { locator: 'pe1' },
+        neighbor: [{ remote_ip: '20.1.1.200', remote_as: 65001 }],
+        address_family: [{ address_family: 'ipv4', modifiler: 'vpn', activate_address_family: ['20.1.1.200'] }],
+      },
+      lanBgp(10001, '200:112', '200:57966', { neighbor: [{ ip: '2200::1' }] }),
+    ],
+    segment_routing_srv6: { locator: 'pe1', prefix: '2200::100' },
+    pe: {
+      publicConfig: {
+        wanName: 'GigabitEthernet 0/7/0',
+        locatorName: 'pe1',
+        sidPrefix: '2200::100',
+        publicBgp: { asn: 65002, routerId: '20.1.1.100' },
+      },
+      lanConfig: baseCfg().pe.lanConfig,
+    },
+  });
+
+  it('blocks locatorName and sidPrefix change when referenced by tunnel', () => {
+    expect(
+      lockedSrv6FieldChanges(srv6Cfg(), { locatorName: 'pe1-test', sidPrefix: '2200::100' }),
+    ).toEqual(['SRv6 Locator 名称 pe1→pe1-test']);
+
+    const { cfg, changedLabels, blockedReasons } = applyPeWizardReferencedChanges(
+      srv6Cfg(),
+      { ...values, locatorName: 'pe1-test', sidPrefix: '2200::100' },
+      { isHubPe: false },
+    );
+    expect(changedLabels).toEqual([]);
+    expect(blockedReasons).toEqual(['SRv6 Locator 名称 pe1→pe1-test']);
+    expect(cfg).toEqual(srv6Cfg());
+
+    const sidBlocked = applyPeWizardReferencedChanges(
+      srv6Cfg(),
+      { ...values, locatorName: 'pe1', sidPrefix: '2300::100' },
+      { isHubPe: false },
+    );
+    expect(sidBlocked.blockedReasons).toEqual(['SRv6 SID 前缀 2200::100→2300::100']);
+  });
+
+  it('updates public BGP router_id in place via fullCfg without duplicating bgp[0] or dropping neighbors', () => {
+    const base = srv6Cfg();
+    const full = {
+      bgp: [
+        { asn: 65002, router_id: '20.1.1.250', segment_routing_srv6: { locator: 'pe1' }, address_family: [] },
+        lanBgp(10001, '200:112', '200:57966'),
+      ],
+      pe: {
+        publicConfig: {
+          wanName: 'GigabitEthernet 0/7/0',
+          locatorName: 'pe1',
+          sidPrefix: '2200::100',
+          publicBgp: { asn: 65002, routerId: '20.1.1.250' },
+        },
+        lanConfig: base.pe.lanConfig,
+      },
+    };
+    const { cfg, changedLabels, blockedReasons } = applyPeWizardReferencedChanges(
+      base,
+      { ...values, locatorName: 'pe1', bgpRouterId: '20.1.1.250' },
+      { isHubPe: false, fullCfg: full },
+    );
+    expect(blockedReasons).toBeUndefined();
+    expect(changedLabels).toContain('公网 BGP Router-ID');
+    const bgp = cfg.bgp as Record<string, any>[];
+    expect(bgp).toHaveLength(2);
+    expect(bgp[0].router_id).toBe('20.1.1.250');
+    expect(bgp[0].neighbor).toEqual([{ remote_ip: '20.1.1.200', remote_as: 65001 }]);
+    expect(bgp[0].segment_routing_srv6).toEqual({ locator: 'pe1' });
+    expect((cfg.pe as any).publicConfig.publicBgp.routerId).toBe('20.1.1.250');
+  });
+
+  it('blocks public BGP ASN change when referenced by tunnel', () => {
+    const base = srv6Cfg();
+    const full = {
+      bgp: [{ asn: 65099, router_id: '20.1.1.100', address_family: [] }],
+    };
+    const { changedLabels, blockedReasons } = applyPeWizardReferencedChanges(
+      base,
+      { ...values, locatorName: 'pe1' },
+      { isHubPe: false, fullCfg: full },
+    );
+    expect(changedLabels).toEqual([]);
+    expect(blockedReasons).toEqual(['公网 BGP ASN 65002→65099']);
   });
 });

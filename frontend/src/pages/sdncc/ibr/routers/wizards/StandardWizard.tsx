@@ -8,7 +8,10 @@ import { renderIfaceWizardSelectLabel } from '../vrWizardIfaceSelect';
 import { isMemifIfaceName } from '../vrMergedHelpers';
 import { filterLinkLocalIpv6 } from '../vrIpv6Utils';
 import {
+  formatDispatchSuccessToast,
   handleWizardStepsChange,
+  VR_DISPATCH_REDIRECT_DELAY_MS,
+  VR_LIST_ROUTE,
   validateWizardStepsThrough,
   warnFormValidationFailure,
 } from '../vrWizardFormUtils';
@@ -73,6 +76,27 @@ const StandardWizard: React.FC = () => {
   const prevVr3ListForEditRef = useRef<any>(null);
   const prevWanForVr3Ref = useRef<string>('');
   const prevLanForVr3Ref = useRef<string>('');
+  const redirectTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (redirectTimerRef.current !== null) {
+        window.clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const scheduleReturnToList = () => {
+    if (redirectTimerRef.current !== null) {
+      window.clearTimeout(redirectTimerRef.current);
+    }
+    redirectTimerRef.current = window.setTimeout(() => {
+      redirectTimerRef.current = null;
+      navigate(VR_LIST_ROUTE);
+    }, VR_DISPATCH_REDIRECT_DELAY_MS);
+  };
   useEffect(() => {
     prevVr3ListForEditRef.current = null;
     prevWanForVr3Ref.current = '';
@@ -309,6 +333,7 @@ const StandardWizard: React.FC = () => {
       message.error('缺少 IBR 的 UUID，无法下发配置');
       return;
     }
+    if (redirectTimerRef.current !== null) return;
     let tunnelReferenced = Boolean(tunnelRefNames);
     let refNamesPart = tunnelRefNames?.length
       ? `引用隧道：${tunnelRefNames.join('、')}`
@@ -388,7 +413,10 @@ const StandardWizard: React.FC = () => {
         throw new Error(data?.msg || `下发失败: ${JSON.stringify(data)}`);
       }
       
-      message.success(tunnelReferenced ? TUNNEL_REF_OK_TOAST : '配置已下发到设备');
+      message.success(
+        formatDispatchSuccessToast(tunnelReferenced ? TUNNEL_REF_OK_TOAST : '配置已下发到设备'),
+      );
+      scheduleReturnToList();
     } catch (e: any) {
       message.error(e?.message || '下发失败');
     } finally {

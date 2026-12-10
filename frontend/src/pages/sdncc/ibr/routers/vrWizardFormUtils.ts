@@ -1,6 +1,12 @@
 import { message } from 'antd';
 import type { FormInstance } from 'antd';
 
+export const VR_LIST_ROUTE = '/admin/interconnect/vr';
+export const VR_DISPATCH_REDIRECT_DELAY_MS = 1200;
+
+export const formatDispatchSuccessToast = (baseMsg: string): string =>
+  `${String(baseMsg || '配置已下发').replace(/[。！!.,]+$/, '')}，即将返回 IBR 列表`;
+
 export type WizardFieldName = string | (string | number)[];
 
 export function routerIdFromIpv4(value: unknown): string | undefined {

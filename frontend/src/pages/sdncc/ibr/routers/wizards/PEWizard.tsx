@@ -35,10 +35,13 @@ import {
 } from '../hubPeInventory';
 import { planInventoryTabEdit } from '../peWizardTabEdit';
 import {
+  formatDispatchSuccessToast,
   lanRowEligibleForAsnBackfill,
   parseWizardAsn,
   routerIdFromIpv4,
   suggestedLanBgpAsn,
+  VR_DISPATCH_REDIRECT_DELAY_MS,
+  VR_LIST_ROUTE,
   warnFormValidationFailure,
 } from '../vrWizardFormUtils';
 import { sortVrConfigJsonKeys } from '../vrConfigJsonSort';
@@ -74,6 +77,7 @@ import {
   lockedLanIfNamesFromConfig,
   lockedLanVrfsForBound,
   lockedLanVrfsFromConfig,
+  lockedSrv6FieldChanges,
   lockedWanFieldChanges,
   lockedWanIfNamesFromConfig,
   savedHubWanIfNamesFromConfig,
@@ -585,6 +589,27 @@ const PEWizard: React.FC = () => {
   const editedPublicRouterIdRef = useRef(false);
   const lanRouterIdDefaultsRef = useRef<string[]>([]);
   const prevPublicAsnRef = useRef<number | undefined>(undefined);
+  const redirectTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (redirectTimerRef.current !== null) {
+        window.clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const scheduleReturnToList = () => {
+    if (redirectTimerRef.current !== null) {
+      window.clearTimeout(redirectTimerRef.current);
+    }
+    redirectTimerRef.current = window.setTimeout(() => {
+      redirectTimerRef.current = null;
+      navigate(VR_LIST_ROUTE);
+    }, VR_DISPATCH_REDIRECT_DELAY_MS);
+  };
 
   const watchWanDev = Form.useWatch('wanDev', form);
   const watchWanIpv4 = Form.useWatch('wanIpv4', form);
@@ -1668,6 +1693,7 @@ const PEWizard: React.FC = () => {
       message.error('缺少 IBR 实例 UUID，无法继续');
       return;
     }
+    if (redirectTimerRef.current !== null) return;
     let tunnelReferenced = false;
     let refNamesPart = '当前 IBR 已被 SRv6 隧道引用';
     try {
@@ -1728,6 +1754,10 @@ const PEWizard: React.FC = () => {
           parseHubInventoryFromConfig(existingCfg) ||
           hubStatusInventory;
         const lockedChanges = [
+          ...lockedSrv6FieldChanges(base, {
+            locatorName: values.locatorName,
+            sidPrefix: values.sidPrefix,
+          }),
           ...lockedLanFieldChanges(base, values.lanConfigs, {
             boundLanIfNames: boundLanForDispatch,
             ...(isHubPe ? { lockedVrfs: lockedLanVrfsForBound(base, boundLanForDispatch) } : {}),
@@ -1789,13 +1819,10 @@ const PEWizard: React.FC = () => {
       if (data && typeof data.code === 'number' && data.code !== 200) {
         throw new Error(data?.msg || `下发失败: ${JSON.stringify(data)}`);
       }
-      message.success(tunnelReferenced ? TUNNEL_REF_OK_TOAST : data?.msg || '配置已下发');
-      try {
-        skipEditFormOnNextDeviceReadRef.current = true;
-        await fetchInterfaces(true);
-      } catch {
-        /* 下发已成功，回读失败不改写成功态 */
-      }
+      message.success(
+        formatDispatchSuccessToast(tunnelReferenced ? TUNNEL_REF_OK_TOAST : data?.msg || '配置已下发'),
+      );
+      scheduleReturnToList();
     } catch (e: any) {
       message.error(e?.message || '下发失败');
     } finally {
@@ -1821,8 +1848,8 @@ const PEWizard: React.FC = () => {
         {/* Step 1 Content */}
         <div style={{ display: current === 0 ? 'block' : 'none' }}>
           <div style={{ color: '#1677ff', margin: '4px 0 12px 0', borderBottom: '1px solid #e8e8e8', paddingBottom: 6 }}>SRv6 配置</div>
-          <Form.Item name="locatorName" label="SRv6 Locator 名称"> 
-            <Input placeholder="例如 default" />
+          <Form.Item name="locatorName" label="SRv6 Locator 名称">
+            <Input placeholder="例如 default" disabled={Boolean(tunnelRefNames)} />
           </Form.Item>
           <Form.Item
             name="sidPrefix"
@@ -1841,14 +1868,21 @@ const PEWizard: React.FC = () => {
           </Form.Item>
           {(() => {
             if (tunnelRefNames) {
-              if (!String(watchSidPrefix || '').trim()) return null;
-              const sidCheck = validateSrv6SidPrefixPhase1(watchSidPrefix);
-              if (sidCheck.ok) return null;
               const refText = tunnelRefNames.length ? `「${tunnelRefNames.join('、')}」` : '';
+              const sidCheck = String(watchSidPrefix || '').trim()
+                ? validateSrv6SidPrefixPhase1(watchSidPrefix)
+                : null;
               return (
-                <div style={{ color: '#cf1322', fontSize: 12, marginTop: -12, marginBottom: 12 }}>
-                  {sidCheck.message}（当前已被隧道{refText}引用锁定，如需修正请先删除关联隧道）
-                </div>
+                <>
+                  <div style={{ color: '#d46b08', fontSize: 12, marginTop: -12, marginBottom: 12 }}>
+                    SRv6 Locator 名称与 SID 前缀已被隧道{refText}引用，如需修改请先删除隧道
+                  </div>
+                  {sidCheck && !sidCheck.ok ? (
+                    <div style={{ color: '#cf1322', fontSize: 12, marginTop: -8, marginBottom: 12 }}>
+                      {sidCheck.message}（当前已被隧道{refText}引用锁定，如需修正请先删除关联隧道）
+                    </div>
+                  ) : null}
+                </>
               );
             }
             const existingSr =

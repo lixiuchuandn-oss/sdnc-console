@@ -16,8 +16,11 @@ import { pickIfaceIpv4FromDevice, pickPrimaryIpv4Cidr } from '../vrIpv4Utils';
 import { pickIfaceIpv6FromDevice } from '../vrIpv6Utils';
 import { peWizardCidrRule, peWizardHostIpRule } from '../peWizardWanRoutes';
 import {
+  formatDispatchSuccessToast,
   handleWizardStepsChange,
   routerIdFromIpv4,
+  VR_DISPATCH_REDIRECT_DELAY_MS,
+  VR_LIST_ROUTE,
   validateWizardStepsThrough,
   warnFormValidationFailure,
 } from '../vrWizardFormUtils';
@@ -165,6 +168,27 @@ const CEWizard: React.FC = () => {
   const fingerprintLocked = Boolean(tunnelRefNames);
   const savedBgpRouterIdRef = useRef(false);
   const editedBgpRouterIdRef = useRef(false);
+  const redirectTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (redirectTimerRef.current !== null) {
+        window.clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const scheduleReturnToList = () => {
+    if (redirectTimerRef.current !== null) {
+      window.clearTimeout(redirectTimerRef.current);
+    }
+    redirectTimerRef.current = window.setTimeout(() => {
+      redirectTimerRef.current = null;
+      navigate(VR_LIST_ROUTE);
+    }, VR_DISPATCH_REDIRECT_DELAY_MS);
+  };
 
   useEffect(() => {
     if (!uuid) return;
@@ -599,6 +623,7 @@ const CEWizard: React.FC = () => {
       message.error('缺少 IBR 实例 UUID，无法继续');
       return;
     }
+    if (redirectTimerRef.current !== null) return;
     let tunnelReferenced = Boolean(tunnelRefNames);
     let refNamesPart = tunnelRefNames?.length
       ? `引用隧道：${tunnelRefNames.join('、')}`
@@ -703,8 +728,10 @@ const CEWizard: React.FC = () => {
         throw new Error(data?.msg || `下发失败: ${JSON.stringify(data)}`);
       }
       setExistingCfg(finalCfg);
-      message.success(tunnelReferenced ? TUNNEL_REF_OK_TOAST : data?.msg || '配置已下发');
-      await refreshDeviceData(true);
+      message.success(
+        formatDispatchSuccessToast(tunnelReferenced ? TUNNEL_REF_OK_TOAST : data?.msg || '配置已下发'),
+      );
+      scheduleReturnToList();
     } catch (err: any) {
       message.error(formatVrConfigPushError(err?.message, pushedCfg), 8);
     } finally {

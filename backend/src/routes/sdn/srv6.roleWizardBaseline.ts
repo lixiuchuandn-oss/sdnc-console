@@ -119,7 +119,20 @@ const mergeRoleVrfAndLanBgp = (
   const curBgp = Array.isArray(baseline.bgp) ? [...(baseline.bgp as Record<string, unknown>[])] : [];
   let changed = false;
   for (const b of nextBgp) {
-    if (!b || typeof b !== 'object' || isPublicBgp(b)) continue;
+    if (!b || typeof b !== 'object') continue;
+    if (isPublicBgp(b)) {
+      const pubIdx = curBgp.findIndex((x) => x && typeof x === 'object' && isPublicBgp(x));
+      if (
+        pubIdx >= 0 &&
+        b.router_id != null &&
+        text(b.router_id) &&
+        text(curBgp[pubIdx].router_id) !== text(b.router_id)
+      ) {
+        curBgp[pubIdx] = { ...curBgp[pubIdx], router_id: b.router_id };
+        changed = true;
+      }
+      continue;
+    }
     const k = bgpVrfKey(b);
     if (!text(b.vrf)) continue;
     const idx = curBgp.findIndex((x) => x && typeof x === 'object' && !isPublicBgp(x) && bgpVrfKey(x) === k);

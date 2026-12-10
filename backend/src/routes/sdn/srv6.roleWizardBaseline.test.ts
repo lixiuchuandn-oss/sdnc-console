@@ -477,4 +477,19 @@ describe('mergeRoleWizardIntentIntoBaseline', () => {
     expect(lan.router_id).toBe('23.1.1.8');
     expect(lan.neighbor).toEqual([{ remote_ip: '23.1.1.3', remote_as: 65003 }]);
   });
+
+  it('updates public BGP router_id in baseline without copying tunnel neighbors or changing asn', () => {
+    const base = baseline() as Record<string, unknown>;
+    const incoming = {
+      bgp: [
+        { asn: 65099, router_id: '20.1.1.250', neighbor: [{ remote_ip: '99.1.1.1', remote_as: 65001 }] },
+        lanBgp(10001, '200:112', '200:57966'),
+      ],
+    };
+    const out = mergeRoleWizardIntentIntoBaseline(base, incoming);
+    const pub = (out.bgp as any[]).find((b) => b.vrf == null);
+    expect(pub.router_id).toBe('20.1.1.250');
+    expect(pub.asn).toBe(65002);
+    expect(pub.neighbor).toBeUndefined();
+  });
 });

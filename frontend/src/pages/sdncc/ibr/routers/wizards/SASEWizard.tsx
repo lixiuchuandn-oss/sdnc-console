@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Descriptions, Form, Input, message, Steps, Spin, Select, Switch, Modal, Checkbox } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -9,7 +9,10 @@ import { fetchSrv6VrReferences, proxyApiRequest } from '../../../../../services/
 import { renderIfaceWizardSelectLabel } from '../vrWizardIfaceSelect';
 import { isMemifIfaceName } from '../vrMergedHelpers';
 import {
+  formatDispatchSuccessToast,
   handleWizardStepsChange,
+  VR_DISPATCH_REDIRECT_DELAY_MS,
+  VR_LIST_ROUTE,
   validateWizardStepsThrough,
   warnFormValidationFailure,
 } from '../vrWizardFormUtils';
@@ -47,6 +50,27 @@ const SASEWizard: React.FC = () => {
   const fingerprintLocked = Boolean(tunnelRefNames);
   /** 仅首包设备回读用于初始化右翼编辑表；之后「刷新设备回读」只更左翼 mirror，不覆盖已编辑内容 */
   const formSeededFromDeviceReadRef = React.useRef(false);
+  const redirectTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (redirectTimerRef.current !== null) {
+        window.clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const scheduleReturnToList = () => {
+    if (redirectTimerRef.current !== null) {
+      window.clearTimeout(redirectTimerRef.current);
+    }
+    redirectTimerRef.current = window.setTimeout(() => {
+      redirectTimerRef.current = null;
+      navigate(VR_LIST_ROUTE);
+    }, VR_DISPATCH_REDIRECT_DELAY_MS);
+  };
   useEffect(() => {
     formSeededFromDeviceReadRef.current = false;
   }, [uuid]);
@@ -278,6 +302,7 @@ const SASEWizard: React.FC = () => {
       message.error('缺少 IBR 的 UUID，无法下发配置');
       return;
     }
+    if (redirectTimerRef.current !== null) return;
     let tunnelReferenced = Boolean(tunnelRefNames);
     let refNamesPart = tunnelRefNames?.length
       ? `引用隧道：${tunnelRefNames.join('、')}`
@@ -356,7 +381,10 @@ const SASEWizard: React.FC = () => {
         throw new Error(data?.msg || `下发失败: ${JSON.stringify(data)}`);
       }
       
-      message.success(tunnelReferenced ? TUNNEL_REF_OK_TOAST : '配置已下发到设备');
+      message.success(
+        formatDispatchSuccessToast(tunnelReferenced ? TUNNEL_REF_OK_TOAST : '配置已下发到设备'),
+      );
+      scheduleReturnToList();
     } catch (e: any) {
       message.error(e?.message || '下发失败');
     } finally {

@@ -26,7 +26,9 @@ import {
 import { pickPrimaryIpv4Cidr } from './vrIpv4Utils';
 
 export type PeWizardReferencedValues = {
+  locatorName?: unknown;
   sidPrefix?: unknown;
+  bgpRouterId?: unknown;
   wanNdProxy?: boolean;
   wanDev?: string;
   wanRouteDest?: string;
@@ -38,6 +40,40 @@ export type PeWizardReferencedValues = {
   wanIpv4?: string;
   wanIpv6?: string;
 };
+
+/** 已被隧道引用时，SRv6 Locator 名称与 SID 前缀不可修改；返回变更说明数组 */
+export function lockedSrv6FieldChanges(
+  cfg: unknown,
+  values: { locatorName?: unknown; sidPrefix?: unknown },
+): string[] {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return [];
+  const c = cfg as Record<string, unknown>;
+  const sr =
+    c.segment_routing_srv6 && typeof c.segment_routing_srv6 === 'object' && !Array.isArray(c.segment_routing_srv6)
+      ? (c.segment_routing_srv6 as Record<string, unknown>)
+      : {};
+  const pe = c.pe && typeof c.pe === 'object' && !Array.isArray(c.pe) ? (c.pe as Record<string, unknown>) : {};
+  const pub =
+    pe.publicConfig && typeof pe.publicConfig === 'object' && !Array.isArray(pe.publicConfig)
+      ? (pe.publicConfig as Record<string, unknown>)
+      : {};
+  const out: string[] = [];
+  const savedLoc = text(sr.locator ?? pub.locatorName);
+  if (savedLoc && values.locatorName !== undefined) {
+    const nextLoc = text(values.locatorName);
+    if (nextLoc !== savedLoc) {
+      out.push(`SRv6 Locator 名称 ${savedLoc}→${nextLoc || '-'}`);
+    }
+  }
+  const savedPrefix = text(sr.prefix ?? pub.sidPrefix);
+  if (savedPrefix && values.sidPrefix !== undefined) {
+    const nextPrefix = text(values.sidPrefix);
+    if (nextPrefix.toLowerCase() !== savedPrefix.toLowerCase()) {
+      out.push(`SRv6 SID 前缀 ${savedPrefix}→${nextPrefix || '-'}`);
+    }
+  }
+  return out;
+}
 
 export type PeWizardReferencedPatchResult = {
   cfg: Record<string, unknown>;
@@ -401,9 +437,28 @@ function mergeInterfacesAndLanBgp(
   const curBgp = Array.isArray(cfg.bgp) ? [...(cfg.bgp as Record<string, unknown>[])] : [];
   const curKeys = new Set(curBgp.map(bgpKey));
   const newBgp: string[] = [];
+  let updatedPublicRid = false;
   for (const b of nextBgp) {
-    if (!b || typeof b !== 'object' || isPublicBgp(b) && !text(b.router_id)) continue;
-    if (isPublicBgp(b) && curBgp.some(isPublicBgp) && !b.address_family) continue;
+    if (!b || typeof b !== 'object') continue;
+    if (isPublicBgp(b)) {
+      const pubIdx = curBgp.findIndex(isPublicBgp);
+      if (pubIdx >= 0) {
+        const oldPub = curBgp[pubIdx] || {};
+        const oldAsn = text(oldPub.asn);
+        const nextAsn = text(b.asn);
+        if (oldAsn && nextAsn && oldAsn !== nextAsn && blocked) {
+          blocked.push(`公网 BGP ASN ${oldAsn}→${nextAsn}`);
+        }
+        const oldRid = text(oldPub.router_id);
+        const nextRid = text(b.router_id);
+        if (nextRid && nextRid !== oldRid) {
+          curBgp[pubIdx] = { ...oldPub, router_id: nextRid };
+          updatedPublicRid = true;
+        }
+        continue;
+      }
+      if (!text(b.router_id)) continue;
+    }
     const k = bgpKey(b);
     if (curKeys.has(k)) {
       // Hub：VRF 已不再被隧道绑定（隧道已删）→ 允许把 ASN/Router-ID/RD/RT 改动合入
@@ -456,7 +511,8 @@ function mergeInterfacesAndLanBgp(
     curKeys.add(k);
     newBgp.push(b.vrf != null ? `VRF ${b.vrf}` : `RID ${text(b.router_id)}`);
   }
-  if (newBgp.length || updatedBgp.length) cfg.bgp = curBgp;
+  if (newBgp.length || updatedBgp.length || updatedPublicRid) cfg.bgp = curBgp;
+  if (updatedPublicRid) labels.push('公网 BGP Router-ID');
   if (newBgp.length) labels.push(`新增 LAN BGP（${newBgp.join('、')}）`);
   if (updatedBgp.length) labels.push(`LAN BGP（${updatedBgp.join('、')}）`);
   return labels;
@@ -1132,6 +1188,10 @@ export function applyPeWizardReferencedChanges(
   const cfg = cloneCfg(existing);
   const changedLabels: string[] = [];
   const blockedReasons: string[] = [];
+  const srv6Locked = lockedSrv6FieldChanges(existing, values);
+  if (srv6Locked.length) {
+    return { cfg: cloneCfg(existing), changedLabels: [], blockedReasons: srv6Locked };
+  }
   const hubLockedVrfs =
     opts.isHubPe && opts.boundLanIfNames !== undefined
       ? lockedLanVrfsForBound(existing, opts.boundLanIfNames)
@@ -1200,6 +1260,21 @@ export function applyPeWizardReferencedChanges(
         nextPe.publicConfig && typeof nextPe.publicConfig === 'object'
           ? (nextPe.publicConfig as Record<string, unknown>)
           : {};
+      const curPubBgp =
+        curPub.publicBgp && typeof curPub.publicBgp === 'object'
+          ? (curPub.publicBgp as Record<string, unknown>)
+          : {};
+      const nextPubBgp =
+        nextPub.publicBgp && typeof nextPub.publicBgp === 'object'
+          ? (nextPub.publicBgp as Record<string, unknown>)
+          : {};
+      if (
+        text(nextPubBgp.routerId) &&
+        text(nextPubBgp.routerId) !== text(curPubBgp.routerId) &&
+        !changedLabels.includes('公网 BGP Router-ID')
+      ) {
+        changedLabels.push('公网 BGP Router-ID');
+      }
       cfg.pe = {
         ...curPe,
         ...nextPe,
@@ -1207,6 +1282,26 @@ export function applyPeWizardReferencedChanges(
       };
       if (beforeLan !== afterLan && !changedLabels.some((l) => l.includes('LAN'))) {
         changedLabels.push('LAN 侧配置');
+      }
+    }
+  } else if (text(values.bgpRouterId)) {
+    const nextRid = text(values.bgpRouterId);
+    const curBgp = Array.isArray(cfg.bgp) ? [...(cfg.bgp as Record<string, unknown>[])] : [];
+    const pubIdx = curBgp.findIndex(isPublicBgp);
+    if (pubIdx >= 0 && text(curBgp[pubIdx]?.router_id) !== nextRid) {
+      curBgp[pubIdx] = { ...curBgp[pubIdx], router_id: nextRid };
+      cfg.bgp = curBgp;
+      changedLabels.push('公网 BGP Router-ID');
+    }
+    const pub = ensurePePublicConfig(cfg);
+    const curPubBgp =
+      pub.publicBgp && typeof pub.publicBgp === 'object'
+        ? { ...(pub.publicBgp as Record<string, unknown>) }
+        : {};
+    if (text(curPubBgp.routerId) !== nextRid) {
+      pub.publicBgp = { ...curPubBgp, routerId: nextRid };
+      if (!changedLabels.includes('公网 BGP Router-ID')) {
+        changedLabels.push('公网 BGP Router-ID');
       }
     }
   }
