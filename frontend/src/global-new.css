@@ -581,6 +581,14 @@ html, body, #root {
   padding-top: 6px;
   border-top: 1px dashed #e5e6eb;
 }
+.srv6-topo-ports--top {
+  margin-top: 0;
+  padding-top: 0;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-top: none;
+  border-bottom: 1px dashed #e5e6eb;
+}
 .srv6-topo-port {
   display: inline-flex;
   align-items: center;
@@ -648,6 +656,14 @@ html, body, #root {
   margin-top: 4px;
   padding-top: 4px;
   border-top-color: #d9f7be;
+}
+.srv6-topo-ce .srv6-topo-ports--top {
+  margin-top: 0;
+  padding-top: 0;
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-top: none;
+  border-bottom-color: #d9f7be;
 }
 .srv6-topo-ce.has-live {
   min-height: 52px;

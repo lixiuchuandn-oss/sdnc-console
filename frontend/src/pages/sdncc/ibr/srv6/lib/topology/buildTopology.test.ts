@@ -70,6 +70,9 @@ describe('buildTopology', () => {
     expect(peANode.lanPorts?.[0]?.ifName).toBe('GE 0/8/0');
     expect(peANode.lanFirst).toBe(true);
     expect(peBNode.lanFirst).toBe(false);
+    expect(peANode.portLayout).toBe('bottom');
+    expect(peBNode.portLayout).toBe('bottom');
+    expect(ceANode.portPosition).toBe('bottom');
     expect(ceANode.wanPorts?.[0]?.ifName).toBe('GE 0/7/0');
 
     const attEdgeA = edges.find((e) => e.id === 'att:pe:A|ce:CA')!;
@@ -104,6 +107,107 @@ describe('buildTopology', () => {
     expect(s1.map((t) => t.groupSize)).toEqual([2, 2]);
     expect(s1.map((t) => t.groupIndex)).toEqual([0, 1]);
     expect(topo.nodes.find((n) => n.id === 'pe:S1')?.focus).toBe(true);
+  });
+
+  it('tiered and multihub layouts place ports vertically by link direction and use t/b handles', () => {
+    const tiered = buildHubTopology(
+      hubStatus([
+        {
+          ...ht('1', 'S1', 'GigabitEthernet 0/7/0', 'CEH', 'CES1'),
+          peAInnerIf: 'GigabitEthernet 0/8/0',
+          peBInnerIf: 'GigabitEthernet 0/8/0',
+        },
+        {
+          ...ht('2', 'S2', 'GigabitEthernet 0/a/0', 'CEH', 'CES2'),
+          peAInnerIf: 'GigabitEthernet 0/8/0',
+          peBInnerIf: 'GigabitEthernet 0/8/0',
+        },
+      ]),
+      [
+        {
+          id: '1',
+          name: 't-1',
+          peA: 'HUB',
+          peB: 'S1',
+          ceA: 'CEH',
+          ceB: 'CES1',
+          peAWanIf: 'GigabitEthernet 0/7/0',
+          peBWanIf: 'GigabitEthernet 0/7/0',
+          ceAWanIf: 'GigabitEthernet 0/7/0',
+          ceBWanIf: 'GigabitEthernet 0/7/0',
+        },
+        {
+          id: '2',
+          name: 't-2',
+          peA: 'HUB',
+          peB: 'S2',
+          ceA: 'CEH',
+          ceB: 'CES2',
+          peAWanIf: 'GigabitEthernet 0/a/0',
+          peBWanIf: 'GigabitEthernet 0/7/0',
+          ceAWanIf: 'GigabitEthernet 0/7/0',
+          ceBWanIf: 'GigabitEthernet 0/7/0',
+        },
+      ],
+      '1',
+    );
+    expect(pickLayout(tiered)).toBe('tiered');
+    const { nodes, edges } = toFlowElements(tiered, (u) => `vr-${u}`);
+    const hubPe = nodes.find((n) => n.id === 'pe:HUB')!.data as PeNodeData;
+    const spokePe = nodes.find((n) => n.id === 'pe:S1')!.data as PeNodeData;
+    const hubCe = nodes.find((n) => n.id === 'ce:CEH')!.data as CeNodeData;
+    const spokeCe = nodes.find((n) => n.id === 'ce:CES1')!.data as CeNodeData;
+
+    expect(hubPe.portLayout).toBe('vertical-lan-top');
+    expect(spokePe.portLayout).toBe('vertical-wan-top');
+    expect(hubCe.portPosition).toBe('bottom');
+    expect(spokeCe.portPosition).toBe('top');
+
+    const hubAttach = edges.find((e) => e.id === 'att:pe:HUB|ce:CEH')!;
+    const spokeAttach = edges.find((e) => e.id === 'att:pe:S1|ce:CES1')!;
+    const tunEdge = edges.find((e) => e.id === 't:1')!;
+    expect(hubAttach.sourceHandle).toBe('t');
+    expect(hubAttach.targetHandle).toBe('b');
+    expect(spokeAttach.sourceHandle).toBe('b');
+    expect(spokeAttach.targetHandle).toBe('t');
+    expect(tunEdge.sourceHandle).toBe('b');
+    expect(tunEdge.targetHandle).toBe('t');
+
+    const h1 = hubStatus([ht('1', 'S1', 'GE0/0/0'), ht('2', 'S2', 'GE0/0/0')]);
+    const h2 = {
+      ...hubStatus([
+        {
+          ...ht('3', 'S1', 'GE0/0/1', 'CEH2'),
+          hubBindings: { ...ht('3', 'S1', 'GE0/0/1').hubBindings, hubPeUuid: 'HUB2' },
+        },
+      ]),
+      vrUuid: 'HUB2',
+    };
+    const multi = buildHubTopology([h1, h2], [], '1');
+    expect(pickLayout(multi)).toBe('multihub');
+    const multiFlow = toFlowElements(multi, (u) => `vr-${u}`);
+    expect((multiFlow.nodes.find((n) => n.id === 'pe:HUB')!.data as PeNodeData).portLayout).toBe('vertical-lan-top');
+    expect((multiFlow.nodes.find((n) => n.id === 'pe:S1')!.data as PeNodeData).portLayout).toBe('vertical-wan-top');
+    expect((multiFlow.nodes.find((n) => n.id === 'ce:CE-S1')!.data as CeNodeData).portPosition).toBe('top');
+    expect(multiFlow.edges.find((e) => e.id === 't:1')!.sourceHandle).toBe('b');
+    expect(multiFlow.edges.find((e) => e.id === 't:1')!.targetHandle).toBe('t');
+  });
+
+  it('radial layout keeps compact bottom ports and center c handles', () => {
+    const many = buildHubTopology(
+      hubStatus(Array.from({ length: 6 }, (_, i) => ht(String(i), `S${i}`, 'GE0/0/0'))),
+      [],
+      '0',
+    );
+    expect(pickLayout(many)).toBe('radial');
+    const { nodes, edges } = toFlowElements(many, (u) => `vr-${u}`);
+    expect((nodes.find((n) => n.id === 'pe:HUB')!.data as PeNodeData).portLayout).toBe('bottom');
+    expect((nodes.find((n) => n.id === 'pe:S0')!.data as PeNodeData).portLayout).toBe('bottom');
+    expect((nodes.find((n) => n.id === 'ce:CE-S0')!.data as CeNodeData).portPosition).toBe('bottom');
+    edges.forEach((e) => {
+      expect(e.sourceHandle).toBe('c');
+      expect(e.targetHandle).toBe('c');
+    });
   });
 
   it('layout picks by spoke count and positions all nodes', () => {

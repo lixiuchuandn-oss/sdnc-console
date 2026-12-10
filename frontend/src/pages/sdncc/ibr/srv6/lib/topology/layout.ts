@@ -82,7 +82,7 @@ export function layoutTopology(topo: Srv6Topology, kind = pickLayout(topo)): Rec
       const x = cx + (i - (hubs.length - 1) / 2) * hubGap;
       hubX.set(h.id, x);
       pos[h.id] = tl(h, x, hubY);
-      placeCes(h.id, x, hubY, 0, -1, 160);
+      placeCes(h.id, x, hubY, 0, -1, 190);
     });
     const anchor = (sp: TopoNode) => {
       const xs = topo.tunnels.filter((t) => t.target === sp.id).map((t) => hubX.get(t.source) ?? cx);
@@ -96,9 +96,9 @@ export function layoutTopology(topo: Srv6Topology, kind = pickLayout(topo)): Rec
       const col = i % perRow;
       const inRow = Math.min(perRow, sorted.length - row * perRow);
       const sx = cx + (col - (inRow - 1) / 2) * colGap;
-      const sy = hubY + 300 + row * 310;
+      const sy = hubY + 310 + row * 360;
       pos[sp.id] = tl(sp, sx, sy);
-      placeCes(sp.id, sx, sy, 0, 1, 150);
+      placeCes(sp.id, sx, sy, 0, 1, 185);
     });
     return pos;
   }
@@ -130,14 +130,14 @@ export function layoutTopology(topo: Srv6Topology, kind = pickLayout(topo)): Rec
   const cx = 520;
   const hubY = 210;
   pos[hub.id] = tl(hub, cx, hubY);
-  placeCes(hub.id, cx, hubY, 0, -1, 160);
+  placeCes(hub.id, cx, hubY, 0, -1, 190);
   spokes.forEach((sp, i) => {
     const row = Math.floor(i / perRow);
     const col = i % perRow;
     const sx = cx - rowW / 2 + col * colGap;
-    const sy = hubY + 230 + row * (rowGap + 80);
+    const sy = hubY + 290 + row * (rowGap + 130);
     pos[sp.id] = tl(sp, sx, sy);
-    placeCes(sp.id, sx, sy, 0, 1, 150);
+    placeCes(sp.id, sx, sy, 0, 1, 185);
   });
 
   // 兜底：遗漏节点
