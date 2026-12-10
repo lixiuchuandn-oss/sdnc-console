@@ -16,7 +16,7 @@
 
 ## 01 云侧（SDNC + CSMCTL + Mongo）
 
-装管理机。包内已含三份镜像（`sdnc/console:1.0.3`、`sdnc/csmctl:1.0.3`、`mongo:4.4`）、Ubuntu 20.04 的 Docker 离线 deb、Compose 插件。现场只 `docker load` + `compose up`，不会 `docker pull` / `docker build`。
+装管理机。由 [build-01-offline-pkg.sh](./build-01-offline-pkg.sh) 标准化组装，包内已含三份镜像（`sdnc/console:1.0.3`、`sdnc/csmctl:1.0.3`、`mongo:4.4`）、宿主机升级守护载荷 `updater/`（`sdnc-updater.py`、`sdnc-updater.service`、`install-sdnc-updater.sh`）、Ubuntu 20.04 的 Docker 离线 deb、Compose 插件。现场只 `docker load` + `compose up`，不会 `docker pull` / `docker build`。
 
 ```bash
 tar -xzf 01-sdnc-csmctl-mongo-1.0.3-ubuntu2004.tar.gz
