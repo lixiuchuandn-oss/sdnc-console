@@ -191,6 +191,19 @@ describe('buildTopology', () => {
     expect((multiFlow.nodes.find((n) => n.id === 'ce:CE-S1')!.data as CeNodeData).portPosition).toBe('top');
     expect(multiFlow.edges.find((e) => e.id === 't:1')!.sourceHandle).toBe('b');
     expect(multiFlow.edges.find((e) => e.id === 't:1')!.targetHandle).toBe('t');
+
+    const dualHubCe = buildHubTopology(
+      hubStatus([
+        ht('1', 'S1', 'GigabitEthernet 0/7/0', 'CEH1', 'CES1'),
+        ht('2', 'S2', 'GigabitEthernet 0/a/0', 'CEH2', 'CES2'),
+      ]),
+      [],
+      '1',
+    );
+    const dualPos = layoutTopology(dualHubCe);
+    expect(NODE_W.hub).toBe(248);
+    expect(NODE_W.pe).toBe(200);
+    expect(Math.abs(dualPos['ce:CEH1']!.x - dualPos['ce:CEH2']!.x)).toBe(NODE_W.ce + 24);
   });
 
   it('radial layout keeps compact bottom ports and center c handles', () => {

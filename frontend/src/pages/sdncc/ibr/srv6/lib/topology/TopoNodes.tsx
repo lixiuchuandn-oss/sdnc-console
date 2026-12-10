@@ -145,7 +145,7 @@ export const PeTopoNode = memo(({ data, selected }: NodeProps<PeNodeData>) => {
     >
       <span className="srv6-topo-port-tag">WAN</span>
       {p.ifName}
-      {data.role === 'hub' && p.count ? <b>{p.count}</b> : null}
+      {data.role === 'hub' && p.count && p.count > 1 ? <b>×{p.count}</b> : null}
     </span>
   ));
   const lanChips = (data.lanPorts || []).map((p) => (

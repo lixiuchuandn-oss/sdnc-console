@@ -10,11 +10,14 @@ import type { Srv6Topology, TopoNode } from './buildTopology';
 export type XY = { x: number; y: number };
 export type LayoutKind = 'p2p' | 'tiered' | 'radial' | 'grid' | 'multihub';
 
-export const NODE_W = { pe: 200, ce: 156 } as const;
+export const NODE_W = { pe: 200, hub: 248, ce: 156 } as const;
 export const NODE_H = { pe: 112, ce: 76 } as const;
 
 const isCe = (n: TopoNode) => n.role === 'ce';
-const size = (n: TopoNode) => (isCe(n) ? { w: NODE_W.ce, h: NODE_H.ce } : { w: NODE_W.pe, h: NODE_H.pe });
+const size = (n: TopoNode) =>
+  isCe(n)
+    ? { w: NODE_W.ce, h: NODE_H.ce }
+    : { w: n.role === 'hub' ? NODE_W.hub : NODE_W.pe, h: NODE_H.pe };
 /** 中心点 → 左上角 */
 const tl = (n: TopoNode, cx: number, cy: number): XY => {
   const { w, h } = size(n);
@@ -43,7 +46,7 @@ export function layoutTopology(topo: Srv6Topology, kind = pickLayout(topo)): Rec
     const uy = dy / len;
     const px = -uy;
     const py = ux;
-    const gap = 150;
+    const gap = Math.abs(px) > Math.abs(py) ? NODE_W.ce + 24 : 150;
     ces.forEach((ce, i) => {
       if (pos[ce.id]) return;
       const off = (i - (ces.length - 1) / 2) * gap;

@@ -424,7 +424,7 @@ html, body, #root {
   line-height: 1.35;
 }
 .srv6-arch-node--hub {
-  width: 200px;
+  width: 248px;
   border-color: #d3adf7;
   background: linear-gradient(180deg, #f9f0ff 0%, #fff 56%);
   box-shadow: 0 2px 8px rgba(114, 46, 209, 0.12);
@@ -620,7 +620,7 @@ html, body, #root {
 .srv6-topo-port b {
   min-width: 14px;
   height: 14px;
-  padding: 0 3px;
+  padding: 0 4px;
   border-radius: 7px;
   background: #f9f0ff;
   color: #722ed1;
