@@ -4,7 +4,6 @@ import { syncVr2ConfigsToPlatform } from './vr2PlatformSync';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
 import { VRCacheBasic } from '../../entities/vRouter/VRCacheBasic';
 import { VRCacheExtended } from '../../entities/vRouter/VRCacheExtended';
-import { VRCacheDevice } from '../../entities/vRouter/VRCacheDevice';
 import { logger } from '../../utils/logger';
 
 const vrCacheLog = logger.child('VR-Cache');
@@ -129,7 +128,7 @@ export class VRCacheService {
         };
         vrCacheLog.info(`同步完成 (mode=${mode})。`);
         if (mode === 'fast' && vr1.ok) {
-          this.triggerBackgroundFullVr2Refresh(vr1);
+          this.enqueueBackgroundFullVr2Refresh(vr1);
         }
       } catch (err) {
         vrCacheLog.error('严重错误:', summarizeVrCacheError(err));
@@ -156,9 +155,13 @@ export class VRCacheService {
     await tracked;
   }
 
-  private triggerBackgroundFullVr2Refresh(vr1: VrCacheSyncPart): void {
+  /**
+   * 排进 syncChain 尾部，不在当前任务里 await（否则自己等自己，队列死锁）。
+   * 这样这次 fast 刷新的设备镜像提交之后，下一次同步开始之前，才做全量 VR2 和第二次镜像替换。
+   */
+  private enqueueBackgroundFullVr2Refresh(vr1: VrCacheSyncPart): void {
     if (this.bgVr2Promise) return;
-    this.bgVr2Promise = (async () => {
+    const run = async () => {
       try {
         const vr2 = await this.syncVr2PlatformCache(vr1, { onlyMissingRole: false });
         const device = await this.syncDeviceCache();
@@ -175,7 +178,16 @@ export class VRCacheService {
       } finally {
         this.bgVr2Promise = null;
       }
-    })();
+    };
+    const queued = this.syncChain.then(run, run);
+    this.syncChain = queued.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.bgVr2Promise = queued.then(
+      () => undefined,
+      () => undefined,
+    );
   }
 
   /**
@@ -378,41 +390,86 @@ export class VRCacheService {
     }
   }
 
+  /**
+   * 用 vr_config 整表替换设备镜像。
+   * SQLite 只有一条连接：先在自动提交下读 vr_config，再把
+   * BEGIN IMMEDIATE / DELETE / INSERT / COMMIT 放进同一次 exec。
+   * 失败时 ROLLBACK 并保留上一份镜像（本地副本，不是 CSM 对端数据）。
+   */
   private async syncDeviceCache(): Promise<VrCacheSyncPart> {
     const part: VrCacheSyncPart = { ok: false };
     vrCacheLog.info('开始同步本地设备配置...');
-    const deviceRepo = AppDataSource.getRepository(VRCacheDevice);
-    const configRepo = AppDataSource.getRepository(VRConfig);
-
     try {
-      const configs = await configRepo.find();
-
-      await deviceRepo.clear();
-
-      const entities = configs
-        .map((config) => {
-          return deviceRepo.create({
-            uuid: config.uuid,
-            data: JSON.stringify(config),
-          });
-        })
-        .filter((e: any) => !!e.uuid);
-
-      await deviceRepo.save(entities);
+      const configs = await AppDataSource.getRepository(VRConfig).find();
+      const { sql, rowCount } = buildVrCacheDeviceReplaceSql(configs);
+      try {
+        await execSqlite(sql);
+      } catch (err) {
+        try {
+          await runSqlite('ROLLBACK');
+        } catch {
+          /* exec 在 BEGIN 之前失败时没有活动事务 */
+        }
+        throw err;
+      }
       part.ok = true;
-      part.rowCount = entities.length;
-      vrCacheLog.info(`设备同步完成: 写入 ${entities.length} 条记录`);
+      part.rowCount = rowCount;
+      vrCacheLog.info(`设备同步完成: 写入 ${rowCount} 条记录`);
       return part;
     } catch (err) {
-      try {
-        await deviceRepo.clear();
-        part.cache_cleared_on_failure = true;
-      } catch {
-        /* ignore */
-      }
       part.error = summarizeVrCacheError(err);
-      vrCacheLog.error('设备缓存同步失败，已清空 VRCacheDevice:', summarizeVrCacheError(err));
+      vrCacheLog.error('设备缓存同步失败，保留上一份 VRCacheDevice:', part.error);
       return part;
     }
   }
+}
+
+type SqliteCallbackDb = {
+  run(sql: string, callback: (err: Error | null) => void): void;
+  exec(sql: string, callback: (err: Error | null) => void): void;
+};
+
+function sqliteDatabase(): SqliteCallbackDb {
+  const driver = AppDataSource.driver as { databaseConnection?: SqliteCallbackDb };
+  const db = driver.databaseConnection;
+  if (!db) {
+    throw new Error('SQLite connection is not ready');
+  }
+  return db;
+}
+
+function runSqlite(sql: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    sqliteDatabase().run(sql, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function execSqlite(sql: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    sqliteDatabase().exec(sql, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function sqlLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/** 整段替换必须在同一次 exec 里，避免列表读到 DELETE 之后、INSERT 之前的空表。 */
+export function buildVrCacheDeviceReplaceSql(configs: VRConfig[]): {
+  sql: string;
+  rowCount: number;
+} {
+  const stamp = new Date().toISOString().replace('T', ' ').replace('Z', '');
+  const inserts: string[] = [];
+  for (const config of configs) {
+    const uuid = String(config.uuid || '').trim();
+    if (!uuid) continue;
+    inserts.push(
+      `INSERT INTO "vr_cache_device" ("uuid", "data", "updated_at") VALUES (${sqlLiteral(uuid)}, ${sqlLiteral(JSON.stringify(config))}, ${sqlLiteral(stamp)});`,
+    );
+  }
+  const sql = ['BEGIN IMMEDIATE;', 'DELETE FROM "vr_cache_device";', ...inserts, 'COMMIT;'].join(
+    '\n',
+  );
+  return { sql, rowCount: inserts.length };
 }

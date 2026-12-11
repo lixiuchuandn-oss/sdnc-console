@@ -5,6 +5,7 @@ import { syncVr2ConfigsToPlatform } from './vr2PlatformSync';
 jest.mock('../../config/database', () => ({
   AppDataSource: {
     getRepository: jest.fn(),
+    driver: { databaseConnection: null },
   },
 }));
 
@@ -18,8 +19,24 @@ jest.mock('./vr2PlatformSync', () => ({
 }));
 
 const { AppDataSource } = jest.requireMock('../../config/database') as {
-  AppDataSource: { getRepository: jest.Mock };
+  AppDataSource: {
+    getRepository: jest.Mock;
+    driver: {
+      databaseConnection: {
+        run: (sql: string, cb: (err: Error | null) => void) => void;
+        exec: (sql: string, cb: (err: Error | null) => void) => void;
+      } | null;
+    };
+  };
 };
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  for (let i = 0; i < 50; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error('timed out waiting for VR cache sync');
+}
 
 const mockFetchVr1 = fetchAllVR1RowsFromCsm as jest.MockedFunction<typeof fetchAllVR1RowsFromCsm>;
 const mockFetchVr3 = fetchAllVR3RowsFromCsm as jest.MockedFunction<typeof fetchAllVR3RowsFromCsm>;
@@ -68,6 +85,10 @@ describe('VRCacheService single-flight and fast mode', () => {
           return createRepo();
       }
     });
+    AppDataSource.driver.databaseConnection = {
+      run: jest.fn((sql: string, cb: (err: Error | null) => void) => cb(null)),
+      exec: jest.fn((sql: string, cb: (err: Error | null) => void) => cb(null)),
+    };
   });
 
   it('coalesces concurrent full syncAll calls via single-flight', async () => {
@@ -138,11 +159,70 @@ describe('VRCacheService single-flight and fast mode', () => {
     await svc.syncAll({ mode: 'fast' });
 
     expect(mockSyncVr2).toHaveBeenNthCalledWith(1, ['vr-1'], { onlyMissingRole: true });
-    expect(mockSyncVr2).toHaveBeenCalledWith(['vr-1'], { onlyMissingRole: false });
     expect(svc.getLastSyncDiagnostics()?.vr2_mode).toBe('fast-background');
+    await waitUntil(() => mockSyncVr2.mock.calls.length >= 2);
+    expect(mockSyncVr2).toHaveBeenCalledWith(['vr-1'], { onlyMissingRole: false });
 
     releaseBgVr2();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(svc.getLastSyncDiagnostics()?.vr2_mode).toBe('full');
+    await waitUntil(() => svc.getLastSyncDiagnostics()?.vr2_mode === 'full');
+  });
+
+  it('replaces the device mirror in one exec and keeps it when replace fails', async () => {
+    mockFetchVr1.mockResolvedValue({
+      rows: [{ uuid: 'vr-1', name: 'vr-PE1' }],
+      bizError: null,
+      pagesFetched: 1,
+    });
+    mockFetchVr3.mockResolvedValue({ rows: [{ uuid: 'vr-1' }], bizError: null, pagesFetched: 1 });
+    mockSyncVr2.mockResolvedValue({
+      ok: true,
+      updated: 0,
+      skippedLedger: 0,
+      noConfig: 0,
+      errors: 0,
+      queried: 1,
+    });
+    configRepo.find.mockResolvedValue([{ uuid: 'vr-1', name: "o'brien" }]);
+
+    const db = AppDataSource.driver.databaseConnection!;
+    const run = db.run as jest.Mock;
+    const exec = db.exec as jest.Mock;
+    const svc = VRCacheService.getInstance();
+    await svc.syncAll({ mode: 'full' });
+
+    expect(run).not.toHaveBeenCalled();
+    expect(exec).toHaveBeenCalledTimes(1);
+    const script = String(exec.mock.calls[0][0]);
+    expect(script.startsWith('BEGIN IMMEDIATE;')).toBe(true);
+    expect(script).toContain('DELETE FROM "vr_cache_device";');
+    expect(script).toContain("o''brien");
+    expect(script.trimEnd().endsWith('COMMIT;')).toBe(true);
+    expect(deviceRepo.clear).not.toHaveBeenCalled();
+    expect(svc.getLastSyncDiagnostics()?.device.ok).toBe(true);
+    expect(svc.getLastSyncDiagnostics()?.device.rowCount).toBe(1);
+    expect(svc.getLastSyncDiagnostics()?.device.cache_cleared_on_failure).toBeUndefined();
+
+    run.mockClear();
+    exec.mockClear();
+    configRepo.find.mockRejectedValueOnce(new Error('db locked'));
+    await svc.syncAll({ mode: 'full' });
+    expect(exec).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect(deviceRepo.clear).not.toHaveBeenCalled();
+    expect(svc.getLastSyncDiagnostics()?.device.ok).toBe(false);
+    expect(svc.getLastSyncDiagnostics()?.device.cache_cleared_on_failure).toBeUndefined();
+
+    run.mockClear();
+    exec.mockClear();
+    configRepo.find.mockResolvedValue([{ uuid: 'vr-1', name: 'vr-PE1' }]);
+    exec.mockImplementationOnce((_sql: string, cb: (err: Error | null) => void) => {
+      cb(new Error('exec failed'));
+    });
+    await svc.syncAll({ mode: 'full' });
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledWith('ROLLBACK', expect.any(Function));
+    expect(deviceRepo.clear).not.toHaveBeenCalled();
+    expect(svc.getLastSyncDiagnostics()?.device.ok).toBe(false);
+    expect(svc.getLastSyncDiagnostics()?.device.cache_cleared_on_failure).toBeUndefined();
   });
 });
