@@ -30,6 +30,7 @@ import {
   PERMISSION_DEFINITIONS,
 } from '../permissions';
 import { OfflineUpgradeService } from '../services/OfflineUpgradeService';
+import { probeCsmctlHealth } from '../services/vrouter/csmctlEndpoint';
 import systemUpgradeRoutes from './systemUpgrade';
 import { ensureTowerGeneralUploadTempRoot } from '../utils/towerTempPaths';
 import { logger } from '../utils/logger';
@@ -74,7 +75,8 @@ function hasAuditSettingAccess(req: AuthRequest, isWrite: boolean): boolean {
   );
 }
 
-const INTEGRATION_SETTING_KEYS = new Set([
+/** 由部署环境变量决定、不经 KV 读写的键（见 GET /integration/csmctl） */
+const DEPLOYMENT_MANAGED_KEYS = new Set([
   'CSMCTL_ADDRESS',
 ]);
 
@@ -99,17 +101,27 @@ function checkSettingsOrIntegrationPermission(isWrite: boolean) {
       }
       return next();
     }
-    if (INTEGRATION_SETTING_KEYS.has(req.params.key)) {
+    if (DEPLOYMENT_MANAGED_KEYS.has(req.params.key)) {
       if (!hasIntegrationSettingAccess(req, isWrite)) {
         return res.status(403).json({
           message: isWrite ? '权限不足：需要高级集成-管理' : '权限不足：需要高级集成权限',
         });
       }
-      return next();
+      return res.status(400).json({
+        message: `${req.params.key} 由部署环境变量决定，不支持在系统设置中读写`,
+      });
     }
     return checkSettingsPermission(req as any, res, next);
   };
 }
+
+// CSMCTL 对接地址（只读）：生效地址、来源（环境变量 / 内置默认）与实时探活
+router.get('/integration/csmctl', async (req: AuthRequest, res) => {
+  if (!hasIntegrationSettingAccess(req, false)) {
+    return res.status(403).json({ message: '权限不足：需要高级集成权限' });
+  }
+  res.json({ data: await probeCsmctlHealth() });
+});
 
 // 读取单个系统设置项（简单的 KV 配置）
 // - key 从 URL 路径中获取

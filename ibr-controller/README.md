@@ -50,7 +50,7 @@ mvn spring-boot:run -Dspring-boot.run.profiles=dev
 
 1. 启动 MongoDB 与 CSM Controller（上节）。
 2. 启动 `backend`（`PRODUCT_FLAVOR=sdnc` 即可）。
-3. **系统设置 → 高级集成**：`CSMCTL_ADDRESS` = `https://127.0.0.1:8016`（或实际部署地址，勿带尾部 `/`）。
+3. CSMCTL 地址由 backend 环境变量 `CSMCTL_ADDRESS` 决定，未设置时默认 `https://127.0.0.1:8016`（勿带尾部 `/`）；**系统设置 → 高级集成**可只读查看生效地址与连通性。
 4. 前端 **IBR → IBR实例**：执行同步，确认能拉到 IBR 列表。
 
 签名密钥须与 Tower 一致（默认 `Cloudmap#123` / `ACCESS_KEY` + `SECRET_KEY`）。

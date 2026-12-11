@@ -554,7 +554,7 @@ GET /api/security-domains/suggest-vr
 1. 在目标云资源池创建 VR 虚机，在云控制台记录 **实例 ID**（阿里云 `i-xxx`、华为云等价 ID 等）。
 2. 在 VR 本地界面打开 `registervr.conf`，将 **`vm_id`** 设为该实例 ID（**不要**为对齐云主机而修改 **`uuid`**）。
 3. 配置 CSMCTL 地址（SDWAN 控制器等），确保 Agent 能上报。
-4. Tower：**系统设置** 配置 `CSMCTL_ADDRESS`；**IBR 管理 → IBR实例** 执行同步，确认列表中该 IBR 的 `vm_id` 与云控制台一致。
+4. Tower：确认部署环境变量 `CSMCTL_ADDRESS`（**系统设置 → 高级集成**只读查看）；**IBR 管理 → IBR实例** 执行同步，确认列表中该 IBR 的 `vm_id` 与云控制台一致。
 5. Tower：刷新对应云资源池库存，确认 `cloud_instance_inventory` 含该实例且 `vpcId` 正确。
 6. 创建网际路由域：选同一资源池 + VPC → 应出现 **VR 推荐**（实现 §16.6 后）或人工选择 `vrUuid`。
 

@@ -456,7 +456,7 @@ const allRouteSpecs: RouteSpec[] = [
     platform: 'SETTINGS',
     group: '高级集成',
     title: '高级集成',
-    subtitle: '维护 SDN 控制器（CSMCTL）等外部系统对接所需的访问地址。',
+    subtitle: '查看 SDN 控制器（CSMCTL）当前生效的对接地址、来源与连通状态。',
     icon: 'ApiOutlined',
     order: 20,
     requiredActions: {

@@ -12,15 +12,9 @@ describe('csmctlDefaults', () => {
   });
 });
 
-describe('resolveCsmctlAddressRaw', () => {
+describe('resolveCsmctlAddress', () => {
   const prevFlavor = process.env.PRODUCT_FLAVOR;
   const prevEnv = process.env.CSMCTL_ADDRESS;
-
-  beforeEach(() => {
-    mockGetSystemSetting.mockImplementation((key: string) =>
-      key === 'CSMCTL_ADDRESS' ? '' : '',
-    );
-  });
 
   afterEach(() => {
     if (prevFlavor === undefined) delete process.env.PRODUCT_FLAVOR;
@@ -31,38 +25,38 @@ describe('resolveCsmctlAddressRaw', () => {
     mockGetSystemSetting.mockReset();
   });
 
-  it('falls back to SDNC default when unset', () => {
+  it('falls back to SDNC default when env unset', () => {
     process.env.PRODUCT_FLAVOR = 'sdnc';
     delete process.env.CSMCTL_ADDRESS;
     jest.resetModules();
-    const { resolveCsmctlAddressRaw } = require('../services/vrouter/csmctlEndpoint');
-    expect(resolveCsmctlAddressRaw()).toBe('https://127.0.0.1:8016');
+    const { resolveCsmctlAddress } = require('../services/vrouter/csmctlEndpoint');
+    expect(resolveCsmctlAddress()).toEqual({ address: 'https://127.0.0.1:8016', source: 'default' });
   });
 
-  it('prefers system setting over env', () => {
+  it('uses CSMCTL_ADDRESS env', () => {
     process.env.PRODUCT_FLAVOR = 'sdnc';
-    process.env.CSMCTL_ADDRESS = 'https://csm.example:8443';
+    process.env.CSMCTL_ADDRESS = 'https://sdnc-csmctl:8016';
+    jest.resetModules();
+    const { resolveCsmctlAddress } = require('../services/vrouter/csmctlEndpoint');
+    expect(resolveCsmctlAddress()).toEqual({ address: 'https://sdnc-csmctl:8016', source: 'env' });
+  });
+
+  it('ignores legacy CSMCTL_ADDRESS in system settings', () => {
+    process.env.PRODUCT_FLAVOR = 'sdnc';
+    process.env.CSMCTL_ADDRESS = 'https://sdnc-csmctl:8016';
     mockGetSystemSetting.mockImplementation((key: string) =>
-      key === 'CSMCTL_ADDRESS' ? 'https://settings.example:9443' : '',
+      key === 'CSMCTL_ADDRESS' ? 'https://10.20.255.93:8016' : '',
     );
     jest.resetModules();
     const { resolveCsmctlAddressRaw } = require('../services/vrouter/csmctlEndpoint');
-    expect(resolveCsmctlAddressRaw()).toBe('https://settings.example:9443');
+    expect(resolveCsmctlAddressRaw()).toBe('https://sdnc-csmctl:8016');
   });
 
-  it('uses CSMCTL_ADDRESS env when system setting empty', () => {
-    process.env.PRODUCT_FLAVOR = 'sdnc';
-    process.env.CSMCTL_ADDRESS = 'https://csm.example:8443';
-    jest.resetModules();
-    const { resolveCsmctlAddressRaw } = require('../services/vrouter/csmctlEndpoint');
-    expect(resolveCsmctlAddressRaw()).toBe('https://csm.example:8443');
-  });
-
-  it('returns empty for tower without config', () => {
+  it('returns empty for tower without env', () => {
     process.env.PRODUCT_FLAVOR = 'tower';
     delete process.env.CSMCTL_ADDRESS;
     jest.resetModules();
-    const { resolveCsmctlAddressRaw } = require('../services/vrouter/csmctlEndpoint');
-    expect(resolveCsmctlAddressRaw()).toBe('');
+    const { resolveCsmctlAddress } = require('../services/vrouter/csmctlEndpoint');
+    expect(resolveCsmctlAddress()).toEqual({ address: '', source: 'none' });
   });
 });

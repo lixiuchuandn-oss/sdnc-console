@@ -60,6 +60,24 @@ export async function updateSystemSetting(key: string, value: string): Promise<{
   return data?.data || data;
 }
 
+export type CsmctlIntegrationStatus = {
+  configured: boolean;
+  source: 'env' | 'default' | 'none';
+  address?: string;
+  reachable: boolean;
+  httpStatus?: number;
+  error?: string;
+};
+
+/** CSMCTL 对接地址（只读，由部署环境变量决定）与实时探活 */
+export async function getCsmctlIntegrationStatus(): Promise<CsmctlIntegrationStatus> {
+  const data = await apiRequest(`${API_BASE}/integration/csmctl`, {
+    skipCache: true,
+    enableRetry: false,
+  });
+  return data?.data || data;
+}
+
 export type UpgradeComponentRuntimeDto = {
   component: 'console' | 'csmctl';
   service: string;

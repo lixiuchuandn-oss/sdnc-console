@@ -68,7 +68,7 @@
 | `frontend/` | React 管理端：IBR实例、ACL/NAT、IPsec/SRv6 向导、系统设置 |
 | `backend/` | Node BFF：`/api/*`、`vr_config`、`pushVRConfig` 网关、`/api-proxy` → CSMCTL |
 
-默认联调：`CSMCTL_ADDRESS=https://127.0.0.1:8016`（见 `docker-compose.yml`）。
+默认联调：容器内 `CSMCTL_ADDRESS=https://sdnc-csmctl:8016`（`docker-compose.yml`）；宿主机源码开发未设该环境变量时为 `https://127.0.0.1:8016`。
 
 ### 3.2 CSMCTL（`ibr-controller` / `csm-controller`）
 

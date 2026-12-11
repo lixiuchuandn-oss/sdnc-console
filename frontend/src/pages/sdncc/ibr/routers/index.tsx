@@ -3,7 +3,6 @@ import { useNavigate } from 'react-router-dom';
 import type { MenuProps } from 'antd';
 import {
   Button,
-  Dropdown,
   Form,
   Input,
   message,
@@ -12,7 +11,7 @@ import {
   Select,
   Space,
 } from 'antd';
-import { EllipsisOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
+import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 
 import PageContainer from '../../../../components/PageContainer';
 import TableColumnSettingsButton from '../../../../components/TableColumnSettingsButton';
@@ -21,7 +20,6 @@ import { useTableColumnSettings } from '../../../../hooks/useTableColumnSettings
 import {
   apiPost,
 } from '../../../../services/api';
-import { getSystemSetting, updateSystemSetting } from '../../../../services/systemApi';
 import { fetchVrCacheMergedAll } from '../../../../services/virtualRouterApi';
 import DeleteVrInstanceModal from './DeleteVrInstanceModal';
 import {
@@ -67,9 +65,6 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
   const [roleFilter, setRoleFilter] = useState<string | undefined>();
   const [detailDrawerOpen, setDetailDrawerOpen] = useState(false);
   const [detailRow, setDetailRow] = useState<VRRow | null>(null);
-  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
-  const [settingsForm] = Form.useForm();
-  const [settingsLoading, setSettingsLoading] = useState(false);
   const [roleModalOpen, setRoleModalOpen] = useState(false);
   const [selectedRoleType, setSelectedRoleType] = useState('标准');
   const [roleVrUuid, setRoleVrUuid] = useState<string | null>(null);
@@ -92,40 +87,6 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
     }
     return items;
   }, [canWrite]);
-
-  const handleSettingsOpen = async () => {
-    setSettingsModalOpen(true);
-    setSettingsLoading(true);
-    try {
-      const res = await getSystemSetting('CSMCTL_ADDRESS');
-      if (res && res.value) {
-        settingsForm.setFieldsValue({ address: res.value });
-      } else {
-         // Default value
-         settingsForm.setFieldsValue({ address: 'https://10.20.255.93:8016' });
-      }
-    } catch (e) {
-      console.error('Failed to load settings', e);
-      // Fallback default
-      settingsForm.setFieldsValue({ address: 'https://10.20.255.93:8016' });
-    } finally {
-      setSettingsLoading(false);
-    }
-  };
-
-  const handleSettingsSave = async () => {
-    try {
-      const values = await settingsForm.validateFields();
-      setSettingsLoading(true);
-      await updateSystemSetting('CSMCTL_ADDRESS', values.address);
-      message.success('设置已保存');
-      setSettingsModalOpen(false);
-    } catch (e: any) {
-      message.error(`保存失败: ${e.message || e}`);
-    } finally {
-      setSettingsLoading(false);
-    }
-  };
 
   const handleRowActionClick = (row: VRRow): MenuProps['onClick'] => ({ key, domEvent }) => {
     domEvent?.stopPropagation?.();
@@ -311,19 +272,6 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
         toolbarRight={(
           <div className="toolbar-actions">
             <Space size={8} wrap>
-              <Dropdown
-                menu={{
-                  items: [
-                    {
-                      key: 'csmctl',
-                      label: '配置 CSMCTL 地址',
-                      onClick: handleSettingsOpen,
-                    },
-                  ],
-                }}
-              >
-                <Button icon={<EllipsisOutlined />} />
-              </Dropdown>
               <TableColumnSettingsButton<VRRow>
                 allColumns={columns}
                 settingsKey="ibr_vr_instances_v2"
@@ -408,26 +356,6 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
         row={detailRow as VrDetailRow | null}
         rolesMap={rolesMap}
       />
-
-      {/* CSMCTL Settings Modal */}
-      <Modal
-        title="CSMCTL 服务地址设置"
-        open={settingsModalOpen}
-        onOk={handleSettingsSave}
-        onCancel={() => setSettingsModalOpen(false)}
-        confirmLoading={settingsLoading}
-      >
-        <Form form={settingsForm} layout="vertical">
-          <Form.Item
-            name="address"
-            label="CSMCTL 服务地址"
-            rules={[{ required: true, message: '请输入 CSMCTL 地址' }]}
-            extra="例如: https://10.20.255.93:8016"
-          >
-            <Input placeholder="https://ip:port" />
-          </Form.Item>
-        </Form>
-      </Modal>
 
       {/* 角色设置向导 - 步骤1：选择类型 */}
       <DeleteVrInstanceModal

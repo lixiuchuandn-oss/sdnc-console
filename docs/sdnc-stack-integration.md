@@ -24,7 +24,7 @@
 1. **一个产品，多个进程**：SDNC Stack = `frontend` + `backend` + `csm-controller` + MongoDB。
 2. **写必走 CSMCTL 北向 API**：校验（`Srv6ConfigJsonValidator` 等）、签名、与南向 Agent 契约仍在 Java 侧。
 3. **读分层、权威清晰**：平台展示以 Tower SQLite 为主；设备实时态按需调 CSMCTL，不新增「第三读源」。
-4. **默认同机联调**：开发/单机部署默认 `CSMCTL_ADDRESS=https://127.0.0.1:8016`，无需先配集成项。
+4. **地址由部署决定**：后端取址顺序为 **环境变量 `CSMCTL_ADDRESS` → 内置默认 `https://127.0.0.1:8016`**，不读写 `system-settings.json`（老版本写入的该键被忽略）。容器部署由 compose 注入 `https://sdnc-csmctl:8016`（Docker 内置 DNS 解析服务名）；源码开发走内置默认。**系统设置 → 高级集成**仅只读展示生效地址、来源与连通性（`GET /api/system/integration/csmctl`）。
 5. **渐进替换**：每阶段可独立上线；旧 HTTP 同步路径保留开关直至验收完成。
 
 ---
@@ -96,7 +96,7 @@ CSMCTL 除 CRUD 外还承担：
 | 项 | 状态 |
 |----|------|
 | 同仓 `csm-controller/` | ✅ |
-| 默认 `CSMCTL_ADDRESS=https://127.0.0.1:8016`（SDNC） | ✅ `csmctlEndpoint.ts` + 系统设置默认 |
+| 默认 `CSMCTL_ADDRESS=https://127.0.0.1:8016`（SDNC） | ✅ `csmctlEndpoint.ts`（环境变量 → 内置默认） |
 | `docker-compose.yml`（Mongo + CSMCTL） | ✅ |
 | `GET /health` 附带 `dependencies.csmctl` | ✅ SDNC 模式 |
 | 文档 | ✅ 本文 + `csm-controller/README.md` |
@@ -107,7 +107,7 @@ CSMCTL 除 CRUD 外还承担：
 
 | 项 | 动作 |
 |----|------|
-| 系统设置 | SDNC 构建隐藏无关集成项；`CSMCTL_ADDRESS` 带默认值与校验提示 |
+| 系统设置 | SDNC 构建隐藏无关集成项；`CSMCTL_ADDRESS` 只读展示（生效地址 / 来源 / 连通性），修改走部署 `.env` / compose |
 | 离线包 | **以 [`sdnc-oneclick-offline-install.md`](./sdnc-oneclick-offline-install.md) 为准**：`01` 纯镜像（console/csmctl/mongo）+ compose；`02` 设备 PaaS 另交付；`03` IBR agent/ipoe 另交付。操作说明 [`../tools/offline-pkg/README.md`](../tools/offline-pkg/README.md)；装完后业务顺序 [`sdnc-business-config-guide.md`](./sdnc-business-config-guide.md) |
 | 版本对齐 | `01` 镜像 tag = `backend/package.json`；详见一键安装规范 §2 |
 | 日志 | 约定三进程日志目录（Tower / CSMCTL `logs/`） |
