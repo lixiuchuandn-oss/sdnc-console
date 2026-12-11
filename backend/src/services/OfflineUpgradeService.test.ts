@@ -192,5 +192,36 @@ describe('OfflineUpgradeService', () => {
     expect(st.canRollback).toBe(true);
     expect(st.rollbackMode).toBe('image');
     expect(st.rollbackTargetJobId).toBe('job-img-1');
+    expect(st.manualRecovery).toBeNull();
+  });
+
+  it('forwards manualRecovery when an irreversible image upgrade failed', async () => {
+    process.env.SDNC_UPDATER_SOCK = '/tmp/fake-updater.sock';
+    const manualRecovery = {
+      jobId: 'job-norb',
+      targetVersion: '1.2.0',
+      components: ['console'],
+      backupDir: '/opt/sdnc-stack/backups/job-norb',
+      error: 'sdnc-console 整镜像健康验收超时',
+    };
+    jest.spyOn(UpdaterClient, 'getStatus').mockResolvedValueOnce({
+      updaterAvailable: true,
+      updaterVersion: '1.1.0-phase2',
+      composeProjectName: 'sdnc-console',
+      freeDiskBytes: 10 * 1024 * 1024 * 1024,
+      minHotfixFreeBytes: 1024,
+      components: {} as never,
+      activeJob: null,
+      lastHistory: null,
+      canRollback: false,
+      rollbackMode: 'none',
+      rollbackTargetJobId: null,
+      rollbackHint: '失败且声明不可回滚，现场已保留',
+      manualRecovery,
+    });
+
+    const st = await OfflineUpgradeService.getStatus();
+    expect(st.canRollback).toBe(false);
+    expect(st.manualRecovery).toEqual(manualRecovery);
   });
 });

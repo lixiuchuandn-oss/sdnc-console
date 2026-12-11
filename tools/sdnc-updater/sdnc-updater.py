@@ -81,6 +81,25 @@ def compare_semver(a: str, b: str) -> int:
     return -1 if len(sa) < len(sb) else (1 if len(sa) > len(sb) else 0)
 
 
+COMPONENT_IMAGE_ENV_KEYS: Dict[str, str] = {
+    "console": "SDNC_CONSOLE_IMAGE",
+    "csmctl": "SDNC_CSMCTL_IMAGE",
+}
+
+
+def read_env_file(env_file: Path) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    if not env_file.exists():
+        return values
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        values[key.strip()] = val.strip()
+    return values
+
+
 def update_env_file_atomic(env_file: Path, updates: Dict[str, str]) -> None:
     """原子更新 .env 中的指定键值，保留其余注释与配置项。"""
     env_file.parent.mkdir(parents=True, exist_ok=True)
@@ -604,17 +623,30 @@ class UpgradeEngine:
                     continue
         return removed
 
-    def _prune_old_backups(self, extra_keep_id: Optional[str] = None) -> None:
+    def _prune_old_backups(self) -> Tuple[List[str], List[str]]:
+        """按“最近 N 次成功升级”保留备份；未人工恢复的不可回滚失败现场始终保留。返回 (已删备份, 已删镜像)。"""
         history = self.get_history(page=1, page_size=500)["items"]
+        rolled_back_targets = {
+            str(item.get("targetJobId"))
+            for item in history
+            if item.get("action") == "rollback" and item.get("state") == "ROLLED_BACK" and item.get("targetJobId")
+        }
         keep_ids: List[str] = []
-        if extra_keep_id:
-            keep_ids.append(extra_keep_id)
         for item in history:
-            jid = item.get("jobId")
-            if isinstance(jid, str) and jid not in keep_ids:
-                keep_ids.append(jid)
             if len(keep_ids) >= self.cfg.backup_retention:
                 break
+            jid = item.get("jobId")
+            if (
+                isinstance(jid, str)
+                and item.get("action") == "apply"
+                and item.get("state") == "SUCCEEDED"
+                and jid not in rolled_back_targets
+                and jid not in keep_ids
+            ):
+                keep_ids.append(jid)
+        scene = self._unrecovered_irreversible_failure(history)
+        if scene:
+            keep_ids.append(str(scene["jobId"]))
         keep_set = set(keep_ids)
 
         # 收集仍需保留的镜像 tag（当前运行中容器镜像 + 保留备份引用的镜像）
@@ -641,6 +673,8 @@ class UpgradeEngine:
                     pass
 
         candidate_remove_tags: Set[str] = set()
+        removed_backups: List[str] = []
+        removed_images: List[str] = []
         for entry in self.cfg.backup_root.iterdir():
             if entry.name in ("history.jsonl", "jobs"):
                 continue
@@ -658,12 +692,45 @@ class UpgradeEngine:
                     except Exception:
                         pass
                 shutil.rmtree(entry, ignore_errors=True)
+                removed_backups.append(entry.name)
 
         for tag in sorted(candidate_remove_tags - retained_images):
             try:
-                self.adapter.remove_image(tag)
+                if self.adapter.remove_image(tag):
+                    removed_images.append(tag)
             except Exception:
                 pass
+        return sorted(removed_backups), removed_images
+
+    def _unrecovered_irreversible_failure(self, history: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """最近一次整镜像升级若为不可回滚且失败，且 .env 仍指向失败目标镜像（现场未人工恢复），返回该历史条目。"""
+        env_values = read_env_file(self.cfg.env_file)
+        for item in history:
+            if item.get("action") != "apply":
+                continue
+            if item.get("state") == "SUCCEEDED":
+                return None
+            if item.get("bundleType") != "image" or item.get("state") != "FAILED" or item.get("rollbackSupported", True):
+                continue
+            jid = str(item.get("jobId") or "")
+            target_images: Dict[str, str] = {}
+            meta_p = self.cfg.backup_root / jid / "meta.json"
+            if jid and meta_p.exists():
+                try:
+                    imgs = json.loads(meta_p.read_text(encoding="utf-8")).get("targetImages")
+                    if isinstance(imgs, dict):
+                        target_images = {str(k): str(v) for k, v in imgs.items() if v}
+                except Exception:
+                    target_images = {}
+            ver = str(item.get("targetVersion") or "")
+            for comp in item.get("components") or []:
+                cur = env_values.get(COMPONENT_IMAGE_ENV_KEYS.get(str(comp), ""), "")
+                if not cur:
+                    continue
+                expected = target_images.get(str(comp))
+                if (expected and cur == expected) or (not expected and ver and cur.endswith(f":{ver}")):
+                    return item
+        return None
 
     def _write_job(self, job: Dict[str, Any]) -> None:
         path = self._job_file(job["jobId"])
@@ -798,6 +865,16 @@ class UpgradeEngine:
             for comp in ("console", "csmctl")
         )
         history = self.get_history(page=1, page_size=100)["items"]
+        scene = self._unrecovered_irreversible_failure(history)
+        if scene:
+            jid = str(scene.get("jobId") or "")
+            return (
+                False,
+                "none",
+                None,
+                f"最近一次整镜像升级 {scene.get('targetVersion') or ''}（任务 {jid}）失败且声明不可回滚，现场已保留；"
+                f"请按备份目录 {self.cfg.backup_root / jid} 人工应急恢复后再操作",
+            )
         rolled_back_targets: Set[str] = set()
         for item in history:
             if item.get("action") == "rollback" and item.get("state") == "ROLLED_BACK":
@@ -840,6 +917,18 @@ class UpgradeEngine:
                 active_job = self.get_job(self._active_job_id)
         can_rollback, rb_mode, rb_target_job, rollback_reason = self._detect_rollback_target()
         history = self.get_history(page=1, page_size=1)["items"]
+        scene = self._unrecovered_irreversible_failure(self.get_history(page=1, page_size=100)["items"])
+        manual_recovery = (
+            {
+                "jobId": scene.get("jobId"),
+                "targetVersion": scene.get("targetVersion"),
+                "components": scene.get("components") or [],
+                "backupDir": str(self.cfg.backup_root / str(scene.get("jobId") or "")),
+                "error": scene.get("error"),
+            }
+            if scene
+            else None
+        )
         return {
             "updaterAvailable": True,
             "updaterVersion": UPDATER_VERSION,
@@ -856,6 +945,7 @@ class UpgradeEngine:
             "rollbackMode": rb_mode,
             "rollbackTargetJobId": rb_target_job,
             "rollbackHint": rollback_reason,
+            "manualRecovery": manual_recovery,
         }
 
     def delete_bundle(self, bundle_id: str, force: bool = False) -> bool:
@@ -1450,7 +1540,16 @@ class UpgradeEngine:
             self._set_stage(job, "FAILED", 100, f"升级失败：{exc}")
         finally:
             self._record_history(job)
-            self._prune_old_backups(extra_keep_id=job.get("jobId"))
+            try:
+                removed_backups, removed_images = self._prune_old_backups()
+                if removed_backups or removed_images:
+                    self._append_log(
+                        job,
+                        f"备份保留策略（最近 {self.cfg.backup_retention} 次成功升级）："
+                        f"清理旧备份 {removed_backups or '无'}，移除无引用镜像 {removed_images or '无'}",
+                    )
+            except Exception as prune_exc:
+                self._append_log(job, f"备份保留清理异常（不影响本次结果）：{prune_exc}")
             with self._lock:
                 self._active_job_id = None
 
@@ -1555,7 +1654,8 @@ class UpgradeEngine:
                 if self._archive_component_hotfix(comp, job["jobId"]):
                     self._append_log(job, f"已将 {comp} 旧基线热补丁归档至 archive/{job['jobId']}-*")
 
-            self._set_stage(job, "RESTARTING", 70, f"按顺序重建业务容器: {', '.join(affected_components)}")
+            restart_order = [c for c in ("csmctl", "console") if c in affected_components]
+            self._set_stage(job, "RESTARTING", 70, f"按顺序重建业务容器: {', '.join(restart_order)}")
             try:
                 if "csmctl" in affected_components:
                     self.adapter.recreate_service(self.cfg.csmctl_service)
@@ -1623,6 +1723,7 @@ class UpgradeEngine:
                 prev_versions = meta.get("previousVersions") if isinstance(meta.get("previousVersions"), dict) else {}
                 prev_ver = next((str(v) for v in prev_versions.values() if v), None)
                 job["targetVersion"] = prev_ver or meta.get("baseVersion") or "previous-image"
+                job["baseVersion"] = meta.get("targetVersion")
                 self._perform_image_rollback_steps(job, bdir, components, reason=None, manual=True)
                 return
 

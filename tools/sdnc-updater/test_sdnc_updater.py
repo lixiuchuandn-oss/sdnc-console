@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -612,6 +613,76 @@ class TestSdncUpdater(unittest.TestCase):
         self.assertEqual(rb2["targetJobId"], "job-1")
         self.assertEqual(sorted(rb2["components"]), ["console", "csmctl"])
         self.assertEqual(rb2["targetVersion"], "1.0.3")
+
+    def test_rollback_blocked_until_irreversible_failure_recovered(self):
+        create_hotfix_zip(self.cfg.work_root / "bundles" / "hf1.zip", target_version="1.0.3-hf.1", components=["csmctl"])
+        self._wait_job(self.engine.start_apply_job("hf1.zip", operator="alice", job_id="job-hf1")["jobId"])
+        create_hotfix_zip(self.cfg.work_root / "bundles" / "hf2.zip", target_version="1.0.3-hf.2", components=["csmctl"])
+        self._wait_job(self.engine.start_apply_job("hf2.zip", operator="alice", job_id="job-hf2")["jobId"])
+        self.assertEqual(self.engine.get_status()["rollbackMode"], "hotfix")
+
+        class FailNewImageAdapter(FakeAdapter):
+            def probe_console_health(self):
+                if self.current_console_version == "1.2.0":
+                    return False, {"error": "v1.2.0 crashed"}
+                return super().probe_console_health()
+
+        self.engine.adapter = FailNewImageAdapter(self.cfg)
+        self.engine.cfg.backup_retention = 1
+        create_image_upgrade_bundle(
+            self.cfg.work_root / "bundles" / "img-120-norb.tar.gz",
+            target_version="1.2.0",
+            components=["console"],
+            rollback_supported=False,
+        )
+        failed = self._wait_job(
+            self.engine.start_apply_job("img-120-norb.tar.gz", operator="alice", job_id="job-norb")["jobId"]
+        )
+        self.assertEqual(failed["state"], "FAILED")
+        self.assertTrue((self.cfg.backup_root / "job-norb" / "env.bak").exists())
+
+        st = self.engine.get_status()
+        self.assertFalse(st["canRollback"])
+        self.assertEqual(st["rollbackMode"], "none")
+        self.assertIn("人工应急恢复", st["rollbackHint"])
+        with self.assertRaises(ValueError):
+            self.engine.start_rollback_job(operator="alice", job_id="rb-blocked")
+        csm_meta = json.loads((self.cfg.hotfix_root / "csmctl" / "active" / "patch-meta.json").read_text("utf-8"))
+        self.assertEqual(csm_meta["targetVersion"], "1.0.3-hf.2")
+
+        shutil.copy2(self.cfg.backup_root / "job-norb" / "env.bak", self.cfg.env_file)
+        st_recovered = self.engine.get_status()
+        self.assertTrue(st_recovered["canRollback"])
+        self.assertEqual(st_recovered["rollbackMode"], "hotfix")
+
+    def test_retention_counts_only_successful_upgrades_and_logs_cleanup(self):
+        self.engine.cfg.backup_retention = 2
+        for idx, ver in enumerate(["1.1.0", "1.2.0"], start=1):
+            bname = f"img-{ver}.tar.gz"
+            create_image_upgrade_bundle(self.cfg.work_root / "bundles" / bname, target_version=ver)
+            self._wait_job(self.engine.start_apply_job(bname, operator="alice", job_id=f"job-ok-{idx}")["jobId"])
+
+        class FailNewImageAdapter(FakeAdapter):
+            def probe_console_health(self):
+                if self.current_console_version == "1.3.0":
+                    return False, {"error": "v1.3.0 crashed"}
+                return super().probe_console_health()
+
+        adapter = FailNewImageAdapter(self.cfg)
+        adapter._sync_images_from_env()
+        adapter.available_images |= self.adapter.available_images
+        self.engine.adapter = adapter
+        create_image_upgrade_bundle(self.cfg.work_root / "bundles" / "img-1.3.0.tar.gz", target_version="1.3.0")
+        bad = self._wait_job(self.engine.start_apply_job("img-1.3.0.tar.gz", operator="alice", job_id="job-bad")["jobId"])
+        self.assertEqual(bad["state"], "ROLLED_BACK")
+        self.assertTrue((self.cfg.backup_root / "job-ok-1").exists())
+        self.assertTrue((self.cfg.backup_root / "job-ok-2").exists())
+        self.assertIn("备份保留策略", "\n".join(bad["logs"]))
+
+        rb = self._wait_job(self.engine.start_rollback_job(operator="alice", job_id="rb-ok-2")["jobId"])
+        self.assertEqual(rb["state"], "ROLLED_BACK")
+        self.assertEqual(rb["targetVersion"], "1.1.0")
+        self.assertEqual(rb["baseVersion"], "1.2.0")
 
     def test_delete_bundle_rejected_while_job_uses_it(self):
         create_hotfix_zip(self.cfg.work_root / "bundles" / "hf1.zip", target_version="1.0.3-hf.1")

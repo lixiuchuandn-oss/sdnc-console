@@ -135,6 +135,13 @@ export type UpgradeStatusDto = {
   rollbackMode?: 'hotfix' | 'image' | 'none';
   rollbackTargetJobId?: string | null;
   rollbackHint: string | null;
+  manualRecovery?: {
+    jobId: string;
+    targetVersion: string | null;
+    components: string[];
+    backupDir: string;
+    error: string | null;
+  } | null;
 };
 
 export type UpgradeUploadInitDto = {

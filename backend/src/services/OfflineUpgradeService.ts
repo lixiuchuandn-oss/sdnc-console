@@ -13,6 +13,7 @@ import {
   UpdaterClientError,
   type UpdaterHistoryDto,
   type UpdaterJobDto,
+  type UpdaterManualRecoveryDto,
   type UpdaterPreflightReportDto,
   type UpdaterStatusDto,
 } from './UpdaterClient';
@@ -50,6 +51,7 @@ export type OfflineUpgradeCombinedStatus = {
   rollbackMode?: 'hotfix' | 'image' | 'none';
   rollbackTargetJobId?: string | null;
   rollbackHint: string | null;
+  manualRecovery: UpdaterManualRecoveryDto | null;
 };
 
 const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'ROLLED_BACK', 'ROLLBACK_FAILED']);
@@ -130,6 +132,7 @@ export class OfflineUpgradeService {
         rollbackMode: 'none',
         rollbackTargetJobId: null,
         rollbackHint: '宿主机升级服务尚未接通',
+        manualRecovery: null,
       };
     }
 
@@ -157,6 +160,7 @@ export class OfflineUpgradeService {
         rollbackMode: st.rollbackMode || (st.canRollback ? 'hotfix' : 'none'),
         rollbackTargetJobId: st.rollbackTargetJobId ?? null,
         rollbackHint: st.rollbackHint,
+        manualRecovery: st.manualRecovery ?? null,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -173,6 +177,7 @@ export class OfflineUpgradeService {
         rollbackMode: 'none',
         rollbackTargetJobId: null,
         rollbackHint: msg,
+        manualRecovery: null,
       };
     }
   }

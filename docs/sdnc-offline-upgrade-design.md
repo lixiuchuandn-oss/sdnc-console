@@ -404,6 +404,9 @@ stateDiagram-v2
   - `image` 模式：可用空间 **`>= bundleSizeBytes * 3 + 2 GiB`**（最低不低于 `4 GiB`）。
 - **暂存区孤儿 GC**：`sdnc-updater` 每次启动及每日定时任务自动清理 `WORK_ROOT/uploads/` 与 `WORK_ROOT/bundles/` 中超过 **24 小时** 未消费的分片与暂存包，避免用户中断上传长期占盘。
 - **备份保留策略**：默认保留最近 **`N = 3`** 次成功升级前的完整快照与对应旧镜像 tag（超出 3 轮的旧快照及无容器引用的陈旧升级镜像由 `sdnc-updater` 自动清理）。
+  - 只计入 `SUCCEEDED` 且未被回滚的 `apply` 任务；`ROLLED_BACK` / `FAILED` 任务的备份在下次清理时回收。
+  - 例外：不可回滚整镜像升级 `FAILED` 且 `.env` 仍指向失败目标镜像（现场未人工恢复）时，该任务备份**始终保留**。
+  - 每次清理结果写入触发任务日志（「备份保留策略…清理旧备份 / 移除无引用镜像」）。
 
 ### 6.3 自动回滚与人工兜底边界
 
@@ -414,6 +417,16 @@ stateDiagram-v2
 | 整镜像升级 `rollbackSupported: true` 且验收失败 | 恢复 `env.bak`、`hotfix-snapshot/` **与本次任务 `data.sqlite` 快照**，执行 `docker compose up -d` 拉回旧镜像并验证 | `ROLLED_BACK` |
 | 整镜像升级含不可逆 DB 迁移（`rollbackSupported: false`） | **不自动回退数据库与容器**，保留现场并置为 `FAILED` 报错，附带人工应急恢复指引 | `FAILED` |
 | 回滚动作自身也健康超时 | 标记告警并输出备份目录与宿主机应急命令 | `ROLLBACK_FAILED` |
+
+#### 6.3.1 不可回滚升级失败后的人工应急恢复
+
+- **回滚入口锁定**：`.env` 仍指向失败目标镜像期间，`GET /v1/status` 返回 `canRollback=false`、`manualRecovery={jobId,targetVersion,components,backupDir,error}`，`POST /v1/rollback` 拒绝执行（避免误触发其它组件的热补丁回滚）；`.env` 被人工恢复后自动解锁。
+- **页面兜底**：失败组件含 `sdnc-console` 时页面本身不可达；任务轮询连续 5 分钟连不上控制台即提示宿主机任务文件 `/opt/sdnc-stack/backups/jobs/<jobId>.json` 与备份目录。控制台恢复后状态卡片展示 `manualRecovery` 告警。
+- **恢复步骤**（`B=/opt/sdnc-stack/backups/<jobId>`，`DC="docker compose -p sdnc-console -f /opt/sdnc-stack/compose/docker-compose.yml --env-file /opt/sdnc-stack/compose/.env"`）：
+  1. `cp -a $B/env.bak /opt/sdnc-stack/compose/.env`
+  2. 对每个受影响组件 `<c>`：删除 `/opt/sdnc-stack/hotfix/<c>/{active,previous}`，再从 `$B/hotfix-snapshot/<c>/` 拷回存在的槽位。
+  3. 含 console 时：`$DC stop sdnc-console`；`$DC run --rm --no-deps --entrypoint sh sdnc-console -c 'rm -f /opt/sdnc/data/data.sqlite-wal /opt/sdnc/data/data.sqlite-shm'`；`docker cp $B/data.sqlite <console容器>:/opt/sdnc/data/data.sqlite`。
+  4. `$DC up -d --no-deps <受影响服务>`，确认 `curl http://127.0.0.1:5001/health` 为 200 且版本为升级前版本。
 
 ---
 

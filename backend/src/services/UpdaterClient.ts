@@ -59,6 +59,16 @@ export type UpdaterStatusDto = {
   rollbackMode?: 'hotfix' | 'image' | 'none';
   rollbackTargetJobId?: string | null;
   rollbackHint: string | null;
+  manualRecovery?: UpdaterManualRecoveryDto | null;
+};
+
+/** 不可回滚整镜像升级失败且现场未人工恢复时由 updater 返回 */
+export type UpdaterManualRecoveryDto = {
+  jobId: string;
+  targetVersion: string | null;
+  components: string[];
+  backupDir: string;
+  error: string | null;
 };
 
 export type UpdaterPreflightReportDto = {

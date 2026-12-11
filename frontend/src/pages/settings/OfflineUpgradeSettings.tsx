@@ -49,6 +49,10 @@ import {
 
 const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'ROLLED_BACK', 'ROLLBACK_FAILED']);
 
+/** 须大于宿主机整镜像验收超时 + 自动回滚耗时，避免正常回滚期间误报 */
+const UNREACHABLE_GUIDE_MS = 5 * 60 * 1000;
+const UPDATER_BACKUP_ROOT = '/opt/sdnc-stack/backups';
+
 const STATE_LABEL: Record<string, { text: string; color: string }> = {
   PENDING: { text: '等待执行', color: 'default' },
   VALIDATING: { text: '校验兼容', color: 'processing' },
@@ -102,8 +106,10 @@ const OfflineUpgradeSettings: React.FC = () => {
   const [ackNonRollback, setAckNonRollback] = useState(false);
   const [activeJob, setActiveJob] = useState<UpgradeJobDto | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
+  const [unreachableMs, setUnreachableMs] = useState(0);
 
   const pollTimerRef = useRef<number | null>(null);
+  const unreachableSinceRef = useRef<number | null>(null);
   const uploadAbortRef = useRef<boolean>(false);
 
   const stopPolling = useCallback(() => {
@@ -136,15 +142,24 @@ const OfflineUpgradeSettings: React.FC = () => {
   const startJobPolling = useCallback(
     (jobId: string) => {
       stopPolling();
+      unreachableSinceRef.current = null;
+      setUnreachableMs(0);
+      const markUnreachable = () => {
+        if (unreachableSinceRef.current === null) unreachableSinceRef.current = Date.now();
+        setUnreachableMs(Date.now() - unreachableSinceRef.current);
+        setReconnecting(true);
+        pollTimerRef.current = window.setTimeout(() => void pollOnce(), 2000);
+      };
       const pollOnce = async () => {
         try {
           const health = await probeBackendHealth();
           if (!health.ok) {
-            setReconnecting(true);
-            pollTimerRef.current = window.setTimeout(() => void pollOnce(), 2000);
+            markUnreachable();
             return;
           }
           const job = await getUpgradeJob(jobId);
+          unreachableSinceRef.current = null;
+          setUnreachableMs(0);
           setReconnecting(false);
           setActiveJob(job);
           if (TERMINAL_STATES.has(job.state)) {
@@ -156,8 +171,7 @@ const OfflineUpgradeSettings: React.FC = () => {
           }
           pollTimerRef.current = window.setTimeout(() => void pollOnce(), 1500);
         } catch {
-          setReconnecting(true);
-          pollTimerRef.current = window.setTimeout(() => void pollOnce(), 2000);
+          markUnreachable();
         }
       };
       pollTimerRef.current = window.setTimeout(() => void pollOnce(), 1000);
@@ -423,6 +437,24 @@ const OfflineUpgradeSettings: React.FC = () => {
           />
         ) : null}
 
+        {status?.manualRecovery ? (
+          <Alert
+            type="error"
+            showIcon
+            message={`整镜像升级 ${status.manualRecovery.targetVersion || ''}（任务 ${status.manualRecovery.jobId}）失败且不可回滚，现场待人工恢复`}
+            description={
+              <div>
+                {status.manualRecovery.error ? <div>{status.manualRecovery.error}</div> : null}
+                <div style={{ marginTop: 6 }}>
+                  请在宿主机按备份目录 <code>{status.manualRecovery.backupDir}</code>（<code>env.bak</code>、
+                  <code>data.sqlite</code>、<code>hotfix-snapshot/</code>）人工应急恢复；恢复 <code>.env</code>{' '}
+                  前页面回滚入口保持锁定。
+                </div>
+              </div>
+            }
+          />
+        ) : null}
+
         <Card
           loading={statusLoading}
           title={
@@ -663,6 +695,29 @@ const OfflineUpgradeSettings: React.FC = () => {
                   <strong>当前阶段：{STATE_LABEL[activeJob.state]?.text || activeJob.state}</strong>
                   {reconnecting ? <Tag color="processing">后台重启恢复中，正在自动重连…</Tag> : null}
                 </div>
+                {reconnecting && unreachableMs >= UNREACHABLE_GUIDE_MS ? (
+                  <Alert
+                    type="error"
+                    showIcon
+                    message={`控制台已超过 ${Math.floor(unreachableMs / 60000)} 分钟无法连接，页面无法获取任务 ${activeJob.jobId} 的最终结果`}
+                    description={
+                      (activeJob.bundleType === 'image' && activeJob.rollbackSupported === false) ||
+                      preflight?.manifest.rollbackSupported === false ? (
+                        <div>
+                          本次整镜像升级声明不可回滚，失败时宿主机不会自动恢复。请登录宿主机：查看{' '}
+                          <code>{`${UPDATER_BACKUP_ROOT}/jobs/${activeJob.jobId}.json`}</code> 确认任务状态；若为{' '}
+                          <code>FAILED</code>，按备份目录 <code>{`${UPDATER_BACKUP_ROOT}/${activeJob.jobId}/`}</code>（
+                          <code>env.bak</code>、<code>data.sqlite</code>、<code>hotfix-snapshot/</code>）人工应急恢复。
+                        </div>
+                      ) : (
+                        <div>
+                          请登录宿主机执行 <code>journalctl -u sdnc-updater -n 200</code> 并查看{' '}
+                          <code>{`${UPDATER_BACKUP_ROOT}/jobs/${activeJob.jobId}.json`}</code> 确认任务状态。
+                        </div>
+                      )
+                    }
+                  />
+                ) : null}
                 <Progress percent={activeJob.progress || 0} status="active" />
                 <div
                   style={{
