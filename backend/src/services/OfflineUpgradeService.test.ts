@@ -2,9 +2,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as sqliteWriteLock from '../utils/sqliteWriteLock';
-import { setUpgradeInProgress } from '../utils/upgradeMaintenanceGate';
+import { isUpgradeInProgress, setUpgradeInProgress } from '../utils/upgradeMaintenanceGate';
 import { OfflineUpgradeService } from './OfflineUpgradeService';
-import { UpdaterClient } from './UpdaterClient';
+import { UpdaterClient, UpdaterClientError } from './UpdaterClient';
+import { UpgradeUploadService } from './UpgradeUploadService';
 
 describe('OfflineUpgradeService', () => {
   const origSock = process.env.SDNC_UPDATER_SOCK;
@@ -95,6 +96,56 @@ describe('OfflineUpgradeService', () => {
     // 终态后门禁自动释放
     const job2 = await OfflineUpgradeService.applyBundle('bundle-2.zip', 'admin');
     expect(job2.bundleId).toBe('bundle-2.zip');
+  });
+
+  it('releases maintenance gate in background once job reaches terminal state', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.spyOn(sqliteWriteLock, 'hasActiveWriteLocks').mockReturnValue(false);
+      jest.spyOn(UpdaterClient, 'createJob').mockImplementation(async (payload) => ({
+        jobId: payload.jobId || 'job-bg',
+        action: 'apply',
+        bundleId: payload.bundleId,
+        bundleType: 'hotfix',
+        operator: payload.operator,
+        state: 'PENDING',
+        progress: 5,
+        components: ['csmctl'],
+        targetVersion: '1.0.3-hf.1',
+        baseVersion: '1.0.3',
+        rollbackSupported: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        finishedAt: null,
+        error: null,
+        logs: [],
+      }));
+      const job = await OfflineUpgradeService.applyBundle('bundle-bg.zip', 'admin');
+      expect(isUpgradeInProgress()).toBe(true);
+
+      const getJob = jest
+        .spyOn(UpdaterClient, 'getJob')
+        .mockResolvedValueOnce({ ...job, state: 'VERIFYING', progress: 85 })
+        .mockResolvedValueOnce({ ...job, state: 'SUCCEEDED', progress: 100 });
+
+      await jest.advanceTimersByTimeAsync(3_100);
+      expect(isUpgradeInProgress()).toBe(true);
+      await jest.advanceTimersByTimeAsync(3_100);
+      expect(isUpgradeInProgress()).toBe(false);
+      expect(getJob).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('refuses to delete a bundle the updater reports as in use', async () => {
+    process.env.SDNC_UPDATER_SOCK = '/tmp/fake-updater.sock';
+    jest
+      .spyOn(UpdaterClient, 'deleteBundle')
+      .mockRejectedValueOnce(new UpdaterClientError('BUSY: 离线包正被任务使用', 409));
+    const localDelete = jest.spyOn(UpgradeUploadService, 'deleteBundleLocal');
+    await expect(OfflineUpgradeService.deleteBundle('bundle-busy.zip')).rejects.toMatchObject({ statusCode: 409 });
+    expect(localDelete).not.toHaveBeenCalled();
   });
 
   it('forwards image rollbackMode and rollbackTargetJobId from updater getStatus', async () => {

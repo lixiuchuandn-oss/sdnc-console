@@ -13,6 +13,8 @@ RUNTIME_META="/tmp/csmctl-runtime-meta.json"
 rm -rf "$RUNTIME_RES"
 mkdir -p "$RUNTIME_RES"
 cp -a "$BUILTIN_RES"/. "$RUNTIME_RES"/
+# RUNTIME_RES 在 classpath 中排在 jar 之前；内置 .class 会遮蔽补丁 app.jar，且补丁删除的类会残留，故仅保留非 class 资源
+find "$RUNTIME_RES" -type f -name '*.class' -delete
 
 IMAGE_VERSION="$(sed -n 's/.*"imageVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$META_FILE" 2>/dev/null | head -n 1 || true)"
 IMAGE_DEP="$(sed -n 's/.*"depLockSha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$META_FILE" 2>/dev/null | head -n 1 || true)"

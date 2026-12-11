@@ -79,14 +79,17 @@ function computeCsmctlDepHash() {
 
 function checkDependencyDrift(baseRef, components, force) {
   if (!baseRef || force) return;
-  const changedRaw = execFileSync('git', ['diff', '--name-only', `${baseRef}..HEAD`], {
-    cwd: REPO_ROOT,
-    encoding: 'utf8',
-  });
-  const changed = changedRaw
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const gitLines = (args) =>
+    execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' })
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  // 实际打包读取的是工作区文件，未提交/暂存的改动同样构成漂移
+  const changed = [
+    ...gitLines(['diff', '--name-only', `${baseRef}..HEAD`]),
+    ...gitLines(['diff', '--name-only', 'HEAD']),
+    ...gitLines(['ls-files', '--others', '--exclude-standard']),
+  ];
   const blocked = [];
   if (components.includes('console')) {
     for (const f of ['backend/package-lock.json', 'frontend/package-lock.json', 'Dockerfile']) {
@@ -113,8 +116,9 @@ function runShell(cmd, cwd, extraEnv = {}) {
   });
 }
 
-function tarDirectory(sourceDir, outTarGz, entries = ['.']) {
-  execFileSync('tar', ['-czf', outTarGz, '-C', sourceDir, ...entries], { stdio: 'inherit' });
+function tarDirectory(sourceDir, outTarGz, entries = ['.'], excludes = []) {
+  const excludeArgs = excludes.map((p) => `--exclude=${p}`);
+  execFileSync('tar', ['-czf', outTarGz, ...excludeArgs, '-C', sourceDir, ...entries], { stdio: 'inherit' });
 }
 
 function main() {
@@ -222,7 +226,8 @@ function main() {
       const resDir = fs.existsSync(classesRes) ? classesRes : srcRes;
       if (fs.existsSync(resDir)) {
         const resTar = path.join(stage, 'csmctl', 'resources.tar.gz');
-        tarDirectory(resDir, resTar, ['.']);
+        // class 只随 app.jar 交付：resources 目录在 classpath 中优先于 jar，混入 class 会使 jar 失效
+        tarDirectory(resDir, resTar, ['.'], ['*.class']);
         artifacts.push({
           component: 'csmctl',
           kind: 'csmctl-resources-tar',

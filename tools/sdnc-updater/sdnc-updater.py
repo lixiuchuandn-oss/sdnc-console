@@ -217,10 +217,12 @@ class UpdaterConfig:
     image_disk_multiplier: int = DEFAULT_IMAGE_DISK_MULTIPLIER
     backup_retention: int = DEFAULT_BACKUP_RETENTION
     gc_ttl_seconds: int = DEFAULT_GC_TTL_SECONDS
-    csmctl_verify_timeout_sec: float = 90.0
+    csmctl_verify_timeout_sec: float = 180.0
     console_verify_timeout_sec: float = 60.0
     verify_poll_interval_sec: float = 2.0
     console_stable_gap_sec: float = 3.0
+    csmctl_ready_port: int = 8016
+    csmctl_stable_sec: float = 15.0
 
     @classmethod
     def from_env(cls) -> "UpdaterConfig":
@@ -247,6 +249,10 @@ class UpdaterConfig:
             image_disk_multiplier=max(1, int(os.environ.get("IMAGE_DISK_MULTIPLIER", str(DEFAULT_IMAGE_DISK_MULTIPLIER)))),
             backup_retention=max(1, int(os.environ.get("BACKUP_RETENTION", str(DEFAULT_BACKUP_RETENTION)))),
             gc_ttl_seconds=max(60, int(os.environ.get("GC_TTL_SECONDS", str(DEFAULT_GC_TTL_SECONDS)))),
+            csmctl_verify_timeout_sec=float(os.environ.get("CSMCTL_VERIFY_TIMEOUT_SEC", "180")),
+            console_verify_timeout_sec=float(os.environ.get("CONSOLE_VERIFY_TIMEOUT_SEC", "60")),
+            csmctl_ready_port=int(os.environ.get("CSMCTL_READY_PORT", "8016")),
+            csmctl_stable_sec=max(0.0, float(os.environ.get("CSMCTL_STABLE_SEC", "15"))),
         )
 
 
@@ -504,10 +510,38 @@ class RuntimeAdapter:
         state = insp.get("State") or {}
         if state.get("Status") != "running":
             return False, {"status": state.get("Status")}
+        restart_count = int(insp.get("RestartCount") or 0)
+        started_at = state.get("StartedAt")
         rt_meta = self.exec_cat_json(cid, "/tmp/csmctl-runtime-meta.json")
         if not rt_meta:
-            return False, {"error": "runtime meta missing"}
-        return True, {"restartCount": int(insp.get("RestartCount") or 0), "runtimeMeta": rt_meta}
+            return False, {"error": "runtime meta missing", "restartCount": restart_count}
+        # runtime meta 由 entrypoint 在 JVM 启动前写出，只有监听端口可连才说明 Java 进程已就绪
+        port = self.cfg.csmctl_ready_port
+        hosts: List[str] = []
+        networks = ((insp.get("NetworkSettings") or {}).get("Networks") or {})
+        for net in networks.values():
+            ip = (net or {}).get("IPAddress")
+            if ip:
+                hosts.append(str(ip))
+        hosts.append("127.0.0.1")
+        port_ready = False
+        for host in hosts:
+            try:
+                with socket.create_connection((host, port), timeout=2):
+                    port_ready = True
+                    break
+            except OSError:
+                continue
+        detail = {
+            "restartCount": restart_count,
+            "startedAt": started_at,
+            "portReady": port_ready,
+            "runtimeMeta": rt_meta,
+        }
+        if not port_ready:
+            detail["error"] = f"csmctl 端口 {port} 未就绪"
+            return False, detail
+        return True, detail
 
     def free_disk_bytes(self, path: Path) -> int:
         check_path = path
@@ -707,6 +741,55 @@ class UpgradeEngine:
                 return True, None
         return False, "当前两组件均运行在镜像基线且无历史热补丁快照"
 
+    def _find_hotfix_rollback_target(self) -> Tuple[Optional[str], List[str]]:
+        """定位最近一次未被回滚的成功热补丁任务，返回 (jobId, 该任务涉及且仍有快照的组件)。"""
+        history = self.get_history(page=1, page_size=200)["items"]
+        rolled_back_targets: Set[str] = set()
+        for item in history:
+            if item.get("action") == "rollback" and item.get("state") == "ROLLED_BACK":
+                tj = item.get("targetJobId")
+                if isinstance(tj, str) and tj:
+                    rolled_back_targets.add(tj)
+                continue
+            if item.get("action") != "apply" or item.get("state") != "SUCCEEDED":
+                continue
+            if item.get("bundleType") == "image":
+                break
+            jid = str(item.get("jobId") or "")
+            if not jid or jid in rolled_back_targets:
+                continue
+            comps = [
+                c
+                for c in (item.get("components") or [])
+                if c in ("console", "csmctl")
+                and (
+                    (self.cfg.hotfix_root / c / "active" / "patch-meta.json").exists()
+                    or (self.cfg.hotfix_root / c / "previous" / "patch-meta.json").exists()
+                )
+            ]
+            if comps:
+                return jid, comps
+        return None, []
+
+    def _hotfix_slot_version(self, comp: str, slot: str) -> Optional[str]:
+        meta_p = self.cfg.hotfix_root / comp / slot / "patch-meta.json"
+        if not meta_p.exists():
+            return None
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            return str(meta.get("targetVersion")) if meta.get("targetVersion") else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _summarize_versions(versions: Dict[str, Optional[str]]) -> Optional[str]:
+        vals = {v for v in versions.values() if v}
+        if not vals:
+            return None
+        if len(vals) == 1 and all(versions.values()):
+            return next(iter(vals))
+        return ", ".join(f"{k}={v or 'unknown'}" for k, v in versions.items())
+
     def _detect_rollback_target(self) -> Tuple[bool, str, Optional[str], Optional[str]]:
         """判定当前可执行的回滚通道：hotfix / image / none。"""
         has_active_hotfix = any(
@@ -775,8 +858,15 @@ class UpgradeEngine:
             "rollbackHint": rollback_reason,
         }
 
-    def delete_bundle(self, bundle_id: str) -> bool:
+    def delete_bundle(self, bundle_id: str, force: bool = False) -> bool:
         path = self._bundle_path(bundle_id)
+        if not force:
+            with self._lock:
+                active_id = self._active_job_id
+            if active_id:
+                active_job = self.get_job(active_id)
+                if active_job and active_job.get("bundleId") == bundle_id:
+                    raise RuntimeError(f"BUSY: 离线包 {bundle_id} 正被任务 {active_id} 使用，禁止删除")
         if not path.exists():
             return False
         path.unlink(missing_ok=True)
@@ -997,6 +1087,9 @@ class UpgradeEngine:
         can_rb, rb_mode, rb_target_job, reason = self._detect_rollback_target()
         if not can_rb:
             raise ValueError(reason or "当前无可回滚的历史快照")
+        rb_components: List[str] = []
+        if rb_mode == "hotfix":
+            rb_target_job, rb_components = self._find_hotfix_rollback_target()
         jid = validate_safe_id(job_id or f"rb-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}", "jobId")
         with self._lock:
             if self._active_job_id is not None:
@@ -1012,8 +1105,8 @@ class UpgradeEngine:
             "operator": operator,
             "state": "ROLLING_BACK",
             "progress": 10,
-            "components": [],
-            "targetVersion": "rollback",
+            "components": rb_components,
+            "targetVersion": None,
             "baseVersion": None,
             "rollbackSupported": True,
             "createdAt": utc_now_iso(),
@@ -1103,18 +1196,41 @@ class UpgradeEngine:
             return "已恢复上一版热补丁"
         return "无上一版热补丁，已清回镜像内置基线"
 
-    def _verify_csmctl(self, target_version: str) -> Tuple[bool, str]:
-        deadline = time.time() + self.cfg.csmctl_verify_timeout_sec
+    def _wait_csmctl_stable(
+        self,
+        accept: Callable[[Dict[str, Any]], bool],
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """等待 csmctl 端口就绪且在稳定窗口内未发生容器重启（防崩溃循环误判为成功）。"""
+        deadline = time.time() + self.cfg.csmctl_verify_timeout_sec + self.cfg.csmctl_stable_sec
         last_detail: Dict[str, Any] = {}
+        stable_since: Optional[float] = None
+        stable_key: Optional[Tuple[Any, Any]] = None
         while time.time() < deadline:
             ok, detail = self.adapter.probe_csmctl_runtime()
             last_detail = detail
-            if ok:
-                rt = detail.get("runtimeMeta") or {}
-                if rt.get("activeHotfixVersion") == target_version:
-                    return True, f"sdnc-csmctl 验收通过（生效版本 {target_version}）"
+            if ok and accept(detail):
+                key = (detail.get("restartCount"), detail.get("startedAt"))
+                if stable_since is None or key != stable_key:
+                    stable_since = time.time()
+                    stable_key = key
+                if time.time() - stable_since >= self.cfg.csmctl_stable_sec:
+                    return True, detail
+            else:
+                stable_since = None
+                stable_key = None
             time.sleep(self.cfg.verify_poll_interval_sec)
-        return False, f"sdnc-csmctl 健康验收超时或版本不匹配: {last_detail}"
+        return False, last_detail
+
+    def _verify_csmctl(self, target_version: str) -> Tuple[bool, str]:
+        ok, detail = self._wait_csmctl_stable(
+            lambda d: (d.get("runtimeMeta") or {}).get("activeHotfixVersion") == target_version
+        )
+        if ok:
+            return True, (
+                f"sdnc-csmctl 验收通过（生效版本 {target_version}，端口就绪且稳定 "
+                f"{int(self.cfg.csmctl_stable_sec)}s 内无重启）"
+            )
+        return False, f"sdnc-csmctl 健康验收超时、版本不匹配或进程反复重启: {detail}"
 
     def _verify_console(self, target_version: str, expect_csmctl_reachable: bool) -> Tuple[bool, str]:
         deadline = time.time() + self.cfg.console_verify_timeout_sec
@@ -1166,19 +1282,22 @@ class UpgradeEngine:
                     shutil.copytree(snap_slot, cur, dirs_exist_ok=True)
 
     def _verify_csmctl_image(self, target_version: str, expected_image: Optional[str]) -> Tuple[bool, str]:
-        deadline = time.time() + self.cfg.csmctl_verify_timeout_sec
-        last_detail: Dict[str, Any] = {}
-        while time.time() < deadline:
+        seen: Dict[str, Any] = {}
+
+        def accept(detail: Dict[str, Any]) -> bool:
             rt_info = self.adapter.get_component_runtime_info("csmctl")
-            ok, detail = self.adapter.probe_csmctl_runtime()
-            last_detail = {"runtimeInfo": {"image": rt_info.get("image"), "status": rt_info.get("containerStatus")}, **detail}
-            if ok and rt_info.get("containerStatus") == "running":
-                rt = detail.get("runtimeMeta") or {}
-                img_match = (not expected_image) or (rt_info.get("image") == expected_image)
-                if img_match and rt.get("imageVersion") == target_version and rt.get("activeHotfixVersion") is None:
-                    return True, f"sdnc-csmctl 整镜像验收通过（版本 {target_version}，镜像 {rt_info.get('image')}）"
-            time.sleep(self.cfg.verify_poll_interval_sec)
-        return False, f"sdnc-csmctl 整镜像健康验收超时或版本/镜像未匹配: {last_detail}"
+            seen["runtimeInfo"] = {"image": rt_info.get("image"), "status": rt_info.get("containerStatus")}
+            if rt_info.get("containerStatus") != "running":
+                return False
+            rt = detail.get("runtimeMeta") or {}
+            img_match = (not expected_image) or (rt_info.get("image") == expected_image)
+            return bool(img_match and rt.get("imageVersion") == target_version and rt.get("activeHotfixVersion") is None)
+
+        ok, detail = self._wait_csmctl_stable(accept)
+        if ok:
+            return True, f"sdnc-csmctl 整镜像验收通过（版本 {target_version}，镜像 {(seen.get('runtimeInfo') or {}).get('image')}）"
+        merged = {**seen, **detail}
+        return False, f"sdnc-csmctl 整镜像健康验收超时、版本/镜像未匹配或进程反复重启: {merged}"
 
     def _verify_console_image(
         self,
@@ -1321,7 +1440,7 @@ class UpgradeEngine:
 
             job["finishedAt"] = utc_now_iso()
             self._set_stage(job, "SUCCEEDED", 100, f"升级成功！当前生效版本: {job['targetVersion']}")
-            self.delete_bundle(job["bundleId"])
+            self.delete_bundle(job["bundleId"], force=True)
         except _NeedRollbackError as rb_err:
             self._append_log(job, f"验收/重启异常，触发自动回滚：{rb_err}")
             self._perform_rollback_steps(job, affected_components, str(rb_err))
@@ -1465,7 +1584,7 @@ class UpgradeEngine:
 
             job["finishedAt"] = utc_now_iso()
             self._set_stage(job, "SUCCEEDED", 100, f"整镜像升级成功！当前版本: {job['targetVersion']}")
-            self.delete_bundle(job["bundleId"])
+            self.delete_bundle(job["bundleId"], force=True)
         except Exception as exc:
             if not switched_env:
                 if console_stopped_for_backup and "console" in affected_components:
@@ -1507,12 +1626,36 @@ class UpgradeEngine:
                 self._perform_image_rollback_steps(job, bdir, components, reason=None, manual=True)
                 return
 
-            affected: List[str] = []
-            for comp in ("csmctl", "console"):
-                comp_root = self.cfg.hotfix_root / comp
-                if (comp_root / "previous" / "patch-meta.json").exists() or (comp_root / "active" / "patch-meta.json").exists():
-                    affected.append(comp)
+            affected: List[str] = [c for c in ("csmctl", "console") if c in (job.get("components") or [])]
+            if not affected:
+                for comp in ("csmctl", "console"):
+                    comp_root = self.cfg.hotfix_root / comp
+                    if (comp_root / "previous" / "patch-meta.json").exists() or (comp_root / "active" / "patch-meta.json").exists():
+                        affected.append(comp)
             job["components"] = affected
+
+            from_versions: Dict[str, Optional[str]] = {}
+            to_versions: Dict[str, Optional[str]] = {}
+            for comp in affected:
+                image_ver: Optional[str] = None
+                if not (
+                    self._hotfix_slot_version(comp, "active") and self._hotfix_slot_version(comp, "previous")
+                ):
+                    try:
+                        image_ver = self.adapter.get_component_runtime_info(comp).get("imageVersion")
+                    except Exception:
+                        image_ver = None
+                from_versions[comp] = self._hotfix_slot_version(comp, "active") or image_ver
+                to_versions[comp] = self._hotfix_slot_version(comp, "previous") or image_ver
+            job["baseVersion"] = self._summarize_versions(from_versions)
+            job["targetVersion"] = self._summarize_versions(to_versions)
+            job["restoredVersions"] = to_versions
+            scope = f"（目标任务 {job['targetJobId']}）" if job.get("targetJobId") else ""
+            self._append_log(
+                job,
+                f"回滚范围{scope}: {', '.join(affected) or '无'}；"
+                f"恢复目标: {job['targetVersion'] or 'unknown'}",
+            )
             self._perform_rollback_steps(job, affected, reason=None, manual=True)
         except Exception as exc:
             job["error"] = f"回滚失败: {exc}"
@@ -1566,14 +1709,7 @@ class UpgradeEngine:
                 if not recovered:
                     raise RuntimeError("回滚重建后 sdnc-console 健康探测仍未通过")
             if "csmctl" in components:
-                deadline = time.time() + self.cfg.csmctl_verify_timeout_sec
-                recovered_csm = False
-                while time.time() < deadline:
-                    ok, _ = self.adapter.probe_csmctl_runtime()
-                    if ok:
-                        recovered_csm = True
-                        break
-                    time.sleep(self.cfg.verify_poll_interval_sec)
+                recovered_csm, _ = self._wait_csmctl_stable(lambda d: True)
                 if not recovered_csm:
                     raise RuntimeError("回滚重建后 sdnc-csmctl 运行态仍异常")
 
@@ -1617,16 +1753,9 @@ class UpgradeEngine:
                 if not recovered:
                     raise RuntimeError("自动回滚重启后 sdnc-console 健康探测仍未通过")
             if "csmctl" in components:
-                deadline = time.time() + self.cfg.csmctl_verify_timeout_sec
-                recovered_csm = False
-                while time.time() < deadline:
-                    ok, _ = self.adapter.probe_csmctl_runtime()
-                    if ok:
-                        recovered_csm = True
-                        break
-                    time.sleep(self.cfg.verify_poll_interval_sec)
+                recovered_csm, _ = self._wait_csmctl_stable(lambda d: True)
                 if not recovered_csm:
-                    raise RuntimeError("自动回滚重启后 sdnc-csmctl 运行态仍异常")
+                    raise RuntimeError("回滚重启后 sdnc-csmctl 运行态仍异常")
 
             job["error"] = reason
             job["finishedAt"] = utc_now_iso()
@@ -1697,7 +1826,18 @@ def make_request_handler(engine: UpgradeEngine) -> type:
                 if method == "POST" and path == "/v1/inspect":
                     body = self._read_json_body()
                     bundle_id = str(body.get("bundleId") or "").strip()
-                    self._send_json(200, engine.inspect_bundle(bundle_id))
+                    try:
+                        report = engine.inspect_bundle(bundle_id)
+                    except FileNotFoundError:
+                        raise
+                    except Exception:
+                        # 结构性损坏（路径穿越、缺 manifest 等）不会返回 bundleId 给前端，须就地清理避免孤儿包
+                        try:
+                            engine.delete_bundle(bundle_id)
+                        except Exception:
+                            pass
+                        raise
+                    self._send_json(200, report)
                     return
 
                 if method == "DELETE" and path.startswith("/v1/bundles/"):

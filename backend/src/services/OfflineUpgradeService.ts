@@ -53,6 +53,8 @@ export type OfflineUpgradeCombinedStatus = {
 };
 
 const TERMINAL_STATES = new Set(['SUCCEEDED', 'FAILED', 'ROLLED_BACK', 'ROLLBACK_FAILED']);
+const MAINTENANCE_WATCH_INTERVAL_MS = 3_000;
+const MAINTENANCE_WATCH_MAX_MS = 2 * 60 * 60 * 1000;
 
 function readJsonSafe(filePath: string): Record<string, unknown> | null {
   try {
@@ -180,15 +182,68 @@ export class OfflineUpgradeService {
   }
 
   static async deleteBundle(bundleId: string): Promise<{ deleted: boolean }> {
-    const localDeleted = UpgradeUploadService.deleteBundleLocal(bundleId);
     if (!UpdaterClient.getSocketPath()) {
-      return { deleted: localDeleted };
+      return { deleted: UpgradeUploadService.deleteBundleLocal(bundleId) };
     }
+    let remoteDeleted = false;
     try {
-      const remote = await UpdaterClient.deleteBundle(bundleId);
-      return { deleted: localDeleted || remote.deleted };
-    } catch {
-      return { deleted: localDeleted };
+      remoteDeleted = (await UpdaterClient.deleteBundle(bundleId)).deleted;
+    } catch (err) {
+      if (err instanceof UpdaterClientError && err.statusCode === 409) {
+        throw new OfflineUpgradeError(err.message, 409);
+      }
+    }
+    const localDeleted = UpgradeUploadService.deleteBundleLocal(bundleId);
+    return { deleted: localDeleted || remoteDeleted };
+  }
+
+  private static maintenanceWatchTimer: NodeJS.Timeout | null = null;
+
+  /** 维护闸门在受理后由后台轮询任务终态释放，不依赖前端轮询 /status 或 /jobs */
+  private static startMaintenanceWatch(jobId: string): void {
+    this.stopMaintenanceWatch();
+    const startedAt = Date.now();
+    let notFoundCount = 0;
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (polling) return;
+      if (!isUpgradeInProgress() || getUpgradeMaintenanceJobId() !== jobId) {
+        this.stopMaintenanceWatch();
+        return;
+      }
+      if (Date.now() - startedAt > MAINTENANCE_WATCH_MAX_MS) {
+        setUpgradeInProgress(false);
+        this.stopMaintenanceWatch();
+        return;
+      }
+      polling = true;
+      try {
+        const job = await UpdaterClient.getJob(jobId);
+        notFoundCount = 0;
+        if (TERMINAL_STATES.has(job.state) && getUpgradeMaintenanceJobId() === jobId) {
+          setUpgradeInProgress(false);
+          this.stopMaintenanceWatch();
+        }
+      } catch (err) {
+        if (err instanceof UpdaterClientError && err.statusCode === 404) {
+          notFoundCount += 1;
+          if (notFoundCount >= 3 && getUpgradeMaintenanceJobId() === jobId) {
+            setUpgradeInProgress(false);
+            this.stopMaintenanceWatch();
+          }
+        }
+      } finally {
+        polling = false;
+      }
+    }, MAINTENANCE_WATCH_INTERVAL_MS);
+    timer.unref?.();
+    this.maintenanceWatchTimer = timer;
+  }
+
+  private static stopMaintenanceWatch(): void {
+    if (this.maintenanceWatchTimer) {
+      clearInterval(this.maintenanceWatchTimer);
+      this.maintenanceWatchTimer = null;
     }
   }
 
@@ -212,6 +267,8 @@ export class OfflineUpgradeService {
       const job = await UpdaterClient.createJob({ jobId, bundleId, operator });
       if (TERMINAL_STATES.has(job.state)) {
         setUpgradeInProgress(false);
+      } else {
+        this.startMaintenanceWatch(jobId);
       }
       return job;
     } catch (err) {
@@ -239,6 +296,8 @@ export class OfflineUpgradeService {
       const job = await UpdaterClient.triggerRollback({ jobId, operator });
       if (TERMINAL_STATES.has(job.state)) {
         setUpgradeInProgress(false);
+      } else {
+        this.startMaintenanceWatch(jobId);
       }
       return job;
     } catch (err) {

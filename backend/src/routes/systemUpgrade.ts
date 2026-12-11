@@ -66,7 +66,16 @@ router.post('/uploads/:uploadId/complete', async (req: AuthRequest, res: Respons
   try {
     const { uploadId } = req.params;
     const merged = await UpgradeUploadService.completeUpload(uploadId);
-    const report = await OfflineUpgradeService.inspectBundle(merged.bundleId);
+    let report;
+    try {
+      report = await OfflineUpgradeService.inspectBundle(merged.bundleId);
+    } catch (inspectErr) {
+      // 预检异常不会把 bundleId 回给前端，须就地删除合并包避免孤儿文件
+      if (inspectErr instanceof UpdaterClientError && inspectErr.statusCode === 400) {
+        UpgradeUploadService.deleteBundleLocal(merged.bundleId);
+      }
+      throw inspectErr;
+    }
     res.json({ data: report });
   } catch (err) {
     handleError(res, err, '合并与预检离线包失败');

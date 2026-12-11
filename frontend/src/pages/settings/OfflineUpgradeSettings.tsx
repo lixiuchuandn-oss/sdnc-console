@@ -29,6 +29,7 @@ import {
 import PageContainer from '../../components/PageContainer';
 import { useAuth } from '../../contexts/AuthContext';
 import { hasPermissionForAction } from '../../utils/accessMapping';
+import { sha256HexOfBlob } from '../../utils/sha256';
 import {
   applyUpgradeBundle,
   completeUpgradeUpload,
@@ -72,12 +73,7 @@ function formatBytes(bytes?: number): string {
 
 async function computeSha256Hex(blob: Blob): Promise<string | undefined> {
   try {
-    if (typeof window === 'undefined' || !window.crypto?.subtle) return undefined;
-    const buf = await blob.arrayBuffer();
-    const digest = await window.crypto.subtle.digest('SHA-256', buf);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
+    return await sha256HexOfBlob(blob);
   } catch {
     return undefined;
   }

@@ -308,6 +308,7 @@ class TestSdncUpdater(unittest.TestCase):
             console_verify_timeout_sec=1.0,
             verify_poll_interval_sec=0.05,
             console_stable_gap_sec=0.05,
+            csmctl_stable_sec=0.15,
         )
         self.cfg.env_file.parent.mkdir(parents=True, exist_ok=True)
         self.cfg.env_file.write_text(
@@ -555,6 +556,73 @@ class TestSdncUpdater(unittest.TestCase):
         self.assertTrue((self.cfg.backup_root / "job-keep-4").exists())
         self.assertIn("sdnc/console:1.0.3", self.adapter.removed_images)
         self.assertNotIn("sdnc/console:1.4.0", self.adapter.removed_images)
+
+    def test_csmctl_crash_loop_triggers_auto_rollback(self):
+        create_hotfix_zip(self.cfg.work_root / "bundles" / "hf1.zip", target_version="1.0.3-hf.1")
+        self._wait_job(self.engine.start_apply_job("hf1.zip", operator="alice", job_id="job-ok")["jobId"])
+
+        # entrypoint 已写出 runtime meta，但 JVM 反复崩溃：每次探测 RestartCount 都在增长
+        class CrashLoopAdapter(FakeAdapter):
+            restarts = 0
+
+            def probe_csmctl_runtime(self):
+                active_meta = self.cfg.hotfix_root / "csmctl" / "active" / "patch-meta.json"
+                ver = json.loads(active_meta.read_text("utf-8")).get("targetVersion") if active_meta.exists() else None
+                if ver == "1.0.3-hf.crash":
+                    CrashLoopAdapter.restarts += 1
+                    return True, {"restartCount": CrashLoopAdapter.restarts, "runtimeMeta": {"activeHotfixVersion": ver}}
+                return True, {"restartCount": 0, "runtimeMeta": {"activeHotfixVersion": ver}}
+
+        self.engine.adapter = CrashLoopAdapter(self.cfg)
+        create_hotfix_zip(
+            self.cfg.work_root / "bundles" / "crash.zip", target_version="1.0.3-hf.crash", components=["csmctl"]
+        )
+        res = self._wait_job(
+            self.engine.start_apply_job("crash.zip", operator="alice", job_id="job-crash")["jobId"], timeout=10
+        )
+        self.assertEqual(res["state"], "ROLLED_BACK")
+        csm_meta = json.loads((self.cfg.hotfix_root / "csmctl" / "active" / "patch-meta.json").read_text("utf-8"))
+        self.assertEqual(csm_meta["targetVersion"], "1.0.3-hf.1")
+
+    def test_manual_rollback_only_touches_components_of_last_job(self):
+        create_hotfix_zip(self.cfg.work_root / "bundles" / "hf1.zip", target_version="1.0.3-hf.1")
+        self._wait_job(self.engine.start_apply_job("hf1.zip", operator="alice", job_id="job-1")["jobId"])
+        create_hotfix_zip(
+            self.cfg.work_root / "bundles" / "hf2.zip", target_version="1.0.3-hf.2", components=["csmctl"]
+        )
+        self._wait_job(self.engine.start_apply_job("hf2.zip", operator="alice", job_id="job-2")["jobId"])
+        self.adapter.restarted.clear()
+
+        rb = self._wait_job(self.engine.start_rollback_job(operator="alice", job_id="rb-1")["jobId"])
+        self.assertEqual(rb["state"], "ROLLED_BACK")
+        self.assertEqual(rb["components"], ["csmctl"])
+        self.assertEqual(rb["targetJobId"], "job-2")
+        self.assertEqual(rb["targetVersion"], "1.0.3-hf.1")
+        self.assertEqual(rb["baseVersion"], "1.0.3-hf.2")
+        self.assertEqual(self.adapter.restarted, ["sdnc-csmctl"])
+        c_meta = json.loads((self.cfg.hotfix_root / "console" / "active" / "patch-meta.json").read_text("utf-8"))
+        self.assertEqual(c_meta["targetVersion"], "1.0.3-hf.1")
+        csm_meta = json.loads((self.cfg.hotfix_root / "csmctl" / "active" / "patch-meta.json").read_text("utf-8"))
+        self.assertEqual(csm_meta["targetVersion"], "1.0.3-hf.1")
+        hist = self.engine.get_history(page=1, page_size=1)["items"][0]
+        self.assertEqual(hist["targetVersion"], "1.0.3-hf.1")
+
+        # 再次回滚命中 job-1（console + csmctl 均无 previous → 回到镜像基线版本号）
+        rb2 = self._wait_job(self.engine.start_rollback_job(operator="alice", job_id="rb-2")["jobId"])
+        self.assertEqual(rb2["targetJobId"], "job-1")
+        self.assertEqual(sorted(rb2["components"]), ["console", "csmctl"])
+        self.assertEqual(rb2["targetVersion"], "1.0.3")
+
+    def test_delete_bundle_rejected_while_job_uses_it(self):
+        create_hotfix_zip(self.cfg.work_root / "bundles" / "hf1.zip", target_version="1.0.3-hf.1")
+        self.engine._active_job_id = "job-busy"
+        self.engine._write_job({"jobId": "job-busy", "bundleId": "hf1.zip", "state": "VALIDATING"})
+        with self.assertRaises(RuntimeError) as ctx:
+            self.engine.delete_bundle("hf1.zip")
+        self.assertTrue(str(ctx.exception).startswith("BUSY:"))
+        self.assertTrue((self.cfg.work_root / "bundles" / "hf1.zip").exists())
+        self.engine._active_job_id = None
+        self.assertTrue(self.engine.delete_bundle("hf1.zip"))
 
 
 if __name__ == "__main__":
