@@ -75,7 +75,7 @@ function hasAuditSettingAccess(req: AuthRequest, isWrite: boolean): boolean {
   );
 }
 
-/** 由部署环境变量决定、不经 KV 读写的键（见 GET /integration/csmctl） */
+/** 由部署环境变量决定，不经 KV 读写（见 GET /integration/csmctl） */
 const DEPLOYMENT_MANAGED_KEYS = new Set([
   'CSMCTL_ADDRESS',
 ]);
@@ -108,14 +108,14 @@ function checkSettingsOrIntegrationPermission(isWrite: boolean) {
         });
       }
       return res.status(400).json({
-        message: `${req.params.key} 由部署环境变量决定，不支持在系统设置中读写`,
+        message: `${req.params.key} 由部署配置决定，不支持在系统设置中修改`,
       });
     }
     return checkSettingsPermission(req as any, res, next);
   };
 }
 
-// CSMCTL 对接地址（只读）：生效地址、来源（环境变量 / 内置默认）与实时探活
+// CSMCTL 对接（只读）：同机三容器为首推，地址由 compose / 环境变量注入
 router.get('/integration/csmctl', async (req: AuthRequest, res) => {
   if (!hasIntegrationSettingAccess(req, false)) {
     return res.status(403).json({ message: '权限不足：需要高级集成权限' });

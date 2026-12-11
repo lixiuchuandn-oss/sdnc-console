@@ -62,14 +62,13 @@ export async function updateSystemSetting(key: string, value: string): Promise<{
 
 export type CsmctlIntegrationStatus = {
   configured: boolean;
-  source: 'env' | 'default' | 'none';
   address?: string;
   reachable: boolean;
   httpStatus?: number;
   error?: string;
 };
 
-/** CSMCTL 对接地址（只读，由部署环境变量决定）与实时探活 */
+/** CSMCTL 对接地址与探活（同机部署，只读） */
 export async function getCsmctlIntegrationStatus(): Promise<CsmctlIntegrationStatus> {
   const data = await apiRequest(`${API_BASE}/integration/csmctl`, {
     skipCache: true,

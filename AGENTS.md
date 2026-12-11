@@ -277,7 +277,7 @@ Compute.Tower/
 **IBR 配置下发（分域）**：日常策略（ACL / NAT / IPsec / SRv6）经 `pushVRConfig` 全量 POST，详见 **`docs/ibr-vr-config-deploy.md`**。专家模式与 VR 角色向导为初始化通道，不经过该网关。
 
 **系统**：
-- `/api/system`：系统配置、RBAC、离线升级（`offline-upgrade/status|apply`）、CSMCTL 对接只读状态（`GET integration/csmctl`：生效地址 / 来源 env|default / 探活；地址仅由环境变量 `CSMCTL_ADDRESS` 决定）
+- `/api/system`：系统配置、RBAC、离线升级（`offline-upgrade/status|apply`）、CSMCTL 对接（`GET integration/csmctl`：同机只读；地址由环境变量 `CSMCTL_ADDRESS` 决定）
 - `/api/audit-logs`：操作审计
 
 **健康检查**：
