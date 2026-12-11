@@ -1530,7 +1530,6 @@ class UpgradeEngine:
 
             job["finishedAt"] = utc_now_iso()
             self._set_stage(job, "SUCCEEDED", 100, f"升级成功！当前生效版本: {job['targetVersion']}")
-            self.delete_bundle(job["bundleId"], force=True)
         except _NeedRollbackError as rb_err:
             self._append_log(job, f"验收/重启异常，触发自动回滚：{rb_err}")
             self._perform_rollback_steps(job, affected_components, str(rb_err))
@@ -1540,6 +1539,12 @@ class UpgradeEngine:
             self._set_stage(job, "FAILED", 100, f"升级失败：{exc}")
         finally:
             self._record_history(job)
+            # 失败/回滚任务的上传包无复用价值（重试须重新上传预检），不清理会持续占用数百 MB 磁盘
+            try:
+                if self.delete_bundle(job["bundleId"], force=True):
+                    self._append_log(job, f"已清理本次上传的离线包 {job['bundleId']}")
+            except Exception as del_exc:
+                self._append_log(job, f"清理上传离线包异常（不影响本次结果）：{del_exc}")
             try:
                 removed_backups, removed_images = self._prune_old_backups()
                 if removed_backups or removed_images:
@@ -1684,7 +1689,6 @@ class UpgradeEngine:
 
             job["finishedAt"] = utc_now_iso()
             self._set_stage(job, "SUCCEEDED", 100, f"整镜像升级成功！当前版本: {job['targetVersion']}")
-            self.delete_bundle(job["bundleId"], force=True)
         except Exception as exc:
             if not switched_env:
                 if console_stopped_for_backup and "console" in affected_components:

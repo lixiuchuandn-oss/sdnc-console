@@ -413,6 +413,8 @@ class TestSdncUpdater(unittest.TestCase):
         create_hotfix_zip(self.cfg.work_root / "bundles" / "hfbad.zip", target_version="1.0.3-hf.bad")
         bad_job = self._wait_job(self.engine.start_apply_job("hfbad.zip", operator="alice", job_id="job-bad")["jobId"])
         self.assertEqual(bad_job["state"], "ROLLED_BACK")
+        self.assertFalse((self.cfg.work_root / "bundles" / "hfbad.zip").exists())
+        self.assertTrue(any("已清理本次上传的离线包 hfbad.zip" in line for line in bad_job["logs"]))
         c_meta = json.loads((self.cfg.hotfix_root / "console" / "active" / "patch-meta.json").read_text("utf-8"))
         self.assertEqual(c_meta["targetVersion"], "1.0.3-hf.1")
 
@@ -523,6 +525,7 @@ class TestSdncUpdater(unittest.TestCase):
         self.engine.adapter.recreate_service = dirty_on_120
         bad_rb = self._wait_job(self.engine.start_apply_job("img-120-bad.zip", operator="alice", job_id="job-img-bad")["jobId"])
         self.assertEqual(bad_rb["state"], "ROLLED_BACK")
+        self.assertFalse((self.cfg.work_root / "bundles" / "img-120-bad.zip").exists())
         self.assertEqual(self.engine.adapter.current_console_version, "1.0.3")
         self.assertEqual(self.engine.adapter.console_db_bytes, b"SQLite format 3\x00before-1.2.0")
 
@@ -538,6 +541,7 @@ class TestSdncUpdater(unittest.TestCase):
         )
         self.assertEqual(no_rb["state"], "FAILED")
         self.assertIn("不可自动回滚", no_rb["error"])
+        self.assertFalse((self.cfg.work_root / "bundles" / "img-120-noorb.tar.gz").exists())
         self.assertEqual(self.engine.adapter.current_console_version, "1.2.0")
 
     def test_backup_retention_prunes_old_backups_and_unreferenced_images(self):

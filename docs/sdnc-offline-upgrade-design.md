@@ -402,6 +402,7 @@ stateDiagram-v2
 - **预检门槛**：
   - `hotfix` 模式：可用空间 **`>= 1 GiB`**；
   - `image` 模式：可用空间 **`>= bundleSizeBytes * 3 + 2 GiB`**（最低不低于 `4 GiB`）。
+- **已消费升级包即时清理**：升级任务进入任一终态（`SUCCEEDED` / `FAILED` / `ROLLED_BACK` / `ROLLBACK_FAILED`）后立即删除对应 `WORK_ROOT/bundles/<bundleId>` 并写入任务日志；失败或回滚后重试须重新上传预检，暂存包无复用价值，不随失败现场保留（现场依赖的是 `backups/<jobId>/`）。
 - **暂存区孤儿 GC**：`sdnc-updater` 每次启动及每日定时任务自动清理 `WORK_ROOT/uploads/` 与 `WORK_ROOT/bundles/` 中超过 **24 小时** 未消费的分片与暂存包，避免用户中断上传长期占盘。
 - **备份保留策略**：默认保留最近 **`N = 3`** 次成功升级前的完整快照与对应旧镜像 tag（超出 3 轮的旧快照及无容器引用的陈旧升级镜像由 `sdnc-updater` 自动清理）。
   - 只计入 `SUCCEEDED` 且未被回滚的 `apply` 任务；`ROLLED_BACK` / `FAILED` 任务的备份在下次清理时回收。
@@ -509,10 +510,16 @@ services:
 
 ### 7.4 存量已部署环境（如测试机 `10.23.5.93`）无损迁移
 
-- 提供独立迁移脚本 `tools/offline-pkg/install-sdnc-updater.sh`：
-  1. 自动探测现网正在运行的 `sdnc-console` / `sdnc-csmctl` 容器所属的 Docker Compose Label（`com.docker.compose.project`、`com.docker.compose.project.config_files`），**直接继承现有 `COMPOSE_PROJECT_NAME`**，绝对不会触发新建空卷；
-  2. 将现有 `docker-compose.yml` 与 `.env` 备份并迁移/补充热补丁及 UDS 挂载到 `/opt/sdnc-stack/compose/`（或记录原 `COMPOSE_FILE` 至 `/etc/sdnc-updater/updater.env`），安装拉起 `sdnc-updater.service` 后无缝重建 `sdnc-console`/`sdnc-csmctl`；
-  3. 对纯开发机或尚未接入 `sdnc-updater` 的环境：后端探测 `SDNC_UPDATER_SOCK` 不可达时，`GET /api/system/upgrade/status` 返回 `updaterAvailable: false` 与部署提示文案，前端页面平滑降级提示而不报 500。
+- 提供独立迁移脚本 `tools/sdnc-updater/install-sdnc-updater.sh`（01 包内为 `updater/install-sdnc-updater.sh`），以 root 执行、可重复执行：
+  1. 按 Compose service label 探测现网 `sdnc-console` / `sdnc-csmctl` 容器（优先运行中），读取 `com.docker.compose.project`、`com.docker.compose.project.config_files`，**直接继承现有 `COMPOSE_PROJECT_NAME`**，不会触发新建空卷；
+  2. 若原编排缺少热补丁（`/opt/sdnc/hotfix`、`/opt/csm-controller/hotfix`）、`updater-work`、UDS（`/var/run/sdnc-updater`）挂载或 `SDNC_CONSOLE_IMAGE` / `SDNC_CSMCTL_IMAGE` 变量（如仓库根目录旧版 `docker compose up`）：
+     - 将原 `docker-compose.yml` 与 `.env` 备份到 `/opt/sdnc-stack/backups/migrate-<时间戳>/`；
+     - 以 01 标准编排模板（01 包 `compose/docker-compose.yml`，仓库内 `tools/offline-pkg/01/compose/docker-compose.yml`，或环境变量 `SDNC_COMPOSE_TEMPLATE` 指定）生成 `/opt/sdnc-stack/compose/docker-compose.yml`，`.env` 沿用原文件变量；
+     - 镜像变量缺失时钉为现网容器正在运行的镜像，避免重建时落到模板默认的 `1.0.3`；
+     - 原编排中的自定义端口 / 环境变量不会自动合并，脚本会提示对照备份手工合入；
+     - 若 `/opt/sdnc-stack/compose` 已属于另一 Compose 项目则拒绝迁移（同一宿主机仅支持一套 SDNC 栈，`backups/` 台账不区分项目）；
+  3. 写入 `/etc/sdnc-updater/updater.env` 并拉起 `sdnc-updater.service`，UDS 探活通过后仅对 `sdnc-csmctl`、`sdnc-console` 执行 `up -d --no-deps --no-build` 重建（`mongodb` 不动），并校验 console 健康与 UDS 挂载；编排已符合标准但容器未挂载 UDS 时同样重建，已就绪环境重复执行不重建；
+  4. 对纯开发机或尚未接入 `sdnc-updater` 的环境：后端探测 `SDNC_UPDATER_SOCK` 不可达时，`GET /api/system/upgrade/status` 返回 `updaterAvailable: false` 与部署提示文案，前端页面平滑降级提示而不报 500。
 
 ---
 
