@@ -125,7 +125,7 @@ if [[ "$SKIP_IMAGES" -eq 0 ]]; then
       -f "$REPO_ROOT/Dockerfile" \
       "$REPO_ROOT"
 
-    docker image inspect "mongo:4.4" >/dev/null 2>&1 || docker pull "mongo:4.4"
+    docker image inspect "mongo:4.4" >/dev/null 2>&1 || { echo "[build-01-pkg] ERROR: 本地没有 mongo:4.4，离线组装禁止 docker pull" >&2; exit 1; }
     docker save -o "$PKG_DIR/$CONSOLE_TAR" "sdnc/console:${VERSION}"
     docker save -o "$PKG_DIR/$CSMCTL_TAR" "sdnc/csmctl:${VERSION}"
     docker save -o "$PKG_DIR/$MONGO_TAR" "mongo:4.4"

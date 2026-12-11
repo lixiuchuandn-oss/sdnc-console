@@ -143,15 +143,14 @@ prepare_stack_layout() {
     fi
   fi
 
-  local cur_project cur_console cur_csmctl cur_token
+  local cur_project cur_token
   cur_project="$(grep -E '^COMPOSE_PROJECT_NAME=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
-  cur_console="$(grep -E '^SDNC_CONSOLE_IMAGE=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
-  cur_csmctl="$(grep -E '^SDNC_CSMCTL_IMAGE=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
   cur_token="$(grep -E '^SDNC_UPDATER_TOKEN=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
 
   COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-${cur_project:-sdnc-console}}"
-  SDNC_CONSOLE_IMAGE="${SDNC_CONSOLE_IMAGE:-${cur_console:-sdnc/console:1.0.3}}"
-  SDNC_CSMCTL_IMAGE="${SDNC_CSMCTL_IMAGE:-${cur_csmctl:-sdnc/csmctl:1.0.3}}"
+  # 镜像标签以本包为准，避免旧 .env 里的测试版本盖住 1.0.3 基线；JWT 与 token 仍沿用已有 .env
+  SDNC_CONSOLE_IMAGE="${SDNC_CONSOLE_IMAGE:-sdnc/console:1.0.3}"
+  SDNC_CSMCTL_IMAGE="${SDNC_CSMCTL_IMAGE:-sdnc/csmctl:1.0.3}"
   SDNC_UPDATER_TOKEN="${SDNC_UPDATER_TOKEN:-$cur_token}"
   if [[ -z "$SDNC_UPDATER_TOKEN" ]]; then
     SDNC_UPDATER_TOKEN="$(generate_token)"

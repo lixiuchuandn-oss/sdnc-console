@@ -528,7 +528,11 @@ class RuntimeAdapter:
         insp = self.inspect_container(cid)
         state = insp.get("State") or {}
         if state.get("Status") != "running":
-            return False, {"status": state.get("Status")}
+            return False, {
+                "status": state.get("Status"),
+                "restartCount": int(insp.get("RestartCount") or 0),
+                "startedAt": state.get("StartedAt"),
+            }
         restart_count = int(insp.get("RestartCount") or 0)
         started_at = state.get("StartedAt")
         rt_meta = self.exec_cat_json(cid, "/tmp/csmctl-runtime-meta.json")
@@ -1295,9 +1299,26 @@ class UpgradeEngine:
         last_detail: Dict[str, Any] = {}
         stable_since: Optional[float] = None
         stable_key: Optional[Tuple[Any, Any]] = None
+        last_restart: Optional[int] = None
+        restart_bumps = 0
+        restarting_streak = 0
         while time.time() < deadline:
             ok, detail = self.adapter.probe_csmctl_runtime()
             last_detail = detail
+            # 正常拉起最多一次重启；验收期间重启计数再涨两次，或一直停在 restarting，视为崩溃循环，不再等满超时
+            rc = detail.get("restartCount")
+            if isinstance(rc, int):
+                if last_restart is not None and rc > last_restart:
+                    restart_bumps += 1
+                    if restart_bumps >= 2:
+                        return False, {**detail, "error": "验收期间容器重启次数连续增加，判定为崩溃循环"}
+                last_restart = rc
+            if detail.get("status") == "restarting":
+                restarting_streak += 1
+                if restarting_streak >= 3:
+                    return False, {**detail, "error": "容器持续处于 restarting，判定为崩溃循环"}
+            else:
+                restarting_streak = 0
             if ok and accept(detail):
                 key = (detail.get("restartCount"), detail.get("startedAt"))
                 if stable_since is None or key != stable_key:
@@ -1580,7 +1601,7 @@ class UpgradeEngine:
         console_stopped_for_backup = False
         switched_env = False
         try:
-            self._set_stage(job, "BACKING_UP", 30, f"创建整镜像升级备份快照（含 .env 与一致性 SQLite）→ {backup_dir}")
+            self._set_stage(job, "BACKING_UP", 30, f"创建整镜像升级备份快照（.env、编排与热补丁；SQLite 在镜像导入后冷备）→ {backup_dir}")
             backup_dir.mkdir(parents=True, exist_ok=True)
             hf_snap = backup_dir / "hotfix-snapshot"
             hf_snap.mkdir(parents=True, exist_ok=True)
@@ -1602,8 +1623,26 @@ class UpgradeEngine:
             if self.cfg.compose_file.exists():
                 shutil.copy2(self.cfg.compose_file, backup_dir / "docker-compose.yml.bak")
 
+            # 先导入镜像：docker load 期间控制台保持服务。停机只覆盖随后的冷备和容器切换。
+            self._set_stage(job, "APPLYING", 50, "控制台保持运行，先导入整镜像...")
+            bundle_path = self._bundle_path(job["bundleId"])
+            with tempfile.TemporaryDirectory(dir=str(self.cfg.work_root / "uploads")) as tmp:
+                staging = Path(tmp)
+                self._extract_bundle_to_temp(bundle_path, staging)
+                for art in report["artifacts"]:
+                    comp = art.get("component")
+                    if comp not in affected_components:
+                        continue
+                    tar_file = ensure_within(staging, staging.joinpath(*_validate_archive_relpath(art["path"])))
+                    self._append_log(job, f"开始导入镜像 {art['path']} (tag={art['repoTag']})...")
+                    self.adapter.load_image_tar(tar_file)
+                    if not self.adapter.image_exists(art["repoTag"]):
+                        raise RuntimeError(f"镜像导入完成但未检测到目标 Tag: {art['repoTag']}")
+                    self._append_log(job, f"镜像 {art['repoTag']} 导入并校验就绪")
+
             if "console" in affected_components:
                 console_stopped_for_backup = True
+                self._append_log(job, "镜像已导入，开始停止 sdnc-console 做 SQLite 冷备")
                 if self.adapter.backup_console_sqlite_cold(backup_dir / "data.sqlite"):
                     self._append_log(job, "已停止 sdnc-console 并完成 SQLite 一致性冷备 data.sqlite")
                 else:
@@ -1630,22 +1669,7 @@ class UpgradeEngine:
                 encoding="utf-8",
             )
 
-            self._set_stage(job, "APPLYING", 50, "正在导入整镜像 tar 包并切换编排版本...")
-            bundle_path = self._bundle_path(job["bundleId"])
-            with tempfile.TemporaryDirectory(dir=str(self.cfg.work_root / "uploads")) as tmp:
-                staging = Path(tmp)
-                self._extract_bundle_to_temp(bundle_path, staging)
-                for art in report["artifacts"]:
-                    comp = art.get("component")
-                    if comp not in affected_components:
-                        continue
-                    tar_file = ensure_within(staging, staging.joinpath(*_validate_archive_relpath(art["path"])))
-                    self._append_log(job, f"开始导入镜像 {art['path']} (tag={art['repoTag']})...")
-                    self.adapter.load_image_tar(tar_file)
-                    if not self.adapter.image_exists(art["repoTag"]):
-                        raise RuntimeError(f"镜像导入完成但未检测到目标 Tag: {art['repoTag']}")
-                    self._append_log(job, f"镜像 {art['repoTag']} 导入并校验就绪")
-
+            self._set_stage(job, "APPLYING", 60, "镜像已就位，切换编排版本...")
             env_updates: Dict[str, str] = {}
             if "console" in target_images:
                 env_updates["SDNC_CONSOLE_IMAGE"] = target_images["console"]

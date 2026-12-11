@@ -28,7 +28,62 @@ bash install.sh
 - 端口：控制台 `5001`，CSMCTL `8016`，Mongo `27017`。安装前确认未被占用。
 - 验收：`curl -sS http://127.0.0.1:5001/health` 返回 `"status":"OK"`，且 `dependencies.csmctl.reachable` 为 true。
 - 浏览器：`http://<管理机>:5001`，默认 `admin` / `admin123`。首次安装会把编排固定落位到 `/opt/sdnc-stack/compose/`（`docker-compose.yml` 与 `.env`，固化 `COMPOSE_PROJECT_NAME`、镜像 Tag 与随机 `SDNC_UPDATER_TOKEN`），并注册拉起宿主机升级守护服务 `sdnc-updater.service`，生产环境修改 `.env` 中的 `JWT_SECRET` 后执行 `docker compose up -d`。
-- 卸载：`bash uninstall.sh`（默认保留数据卷）。
+- 卸载：见下面两种安装场景。包内 `uninstall.sh` 只对解压目录旁的编排执行 `down` 且保留卷；已经装到 `/opt/sdnc-stack` 的环境，用下面的宿主机命令。
+
+版本基线固定为 **1.0.3**（镜像 `sdnc/console:1.0.3`、`sdnc/csmctl:1.0.3`）。之后的热补丁和整镜像升级都从这条基线往上叠，不在 01 全量包里改版本号。
+
+### 全新环境
+
+机器上没有 SDNC 容器、没有 `/opt/sdnc-stack`。确认 5001、8016、27017 没被占用后，直接：
+
+```bash
+tar -xzf 01-sdnc-csmctl-mongo-1.0.3-ubuntu2004.tar.gz
+cd 01-sdnc-csmctl-mongo-1.0.3-ubuntu2004
+bash install.sh
+```
+
+脚本会安装或复用本机 Docker、`docker load` 三份镜像、写入 `/opt/sdnc-stack/compose/`、注册 `sdnc-updater`，并创建数据卷。
+
+### 已有容器时的更新安装（保留业务数据）
+
+机器上已经跑着 SDNC（无论是上一版 01，还是仓库根目录 `docker compose up`）。这次只换镜像和守护进程，**保留** SQLite、Mongo、CSMCTL 日志卷。
+
+1. 先看出有哪些相关容器和卷，确认项目名（01 默认为 `sdnc-console`；旧方式部署可能是目录名，例如 `sdnc`）：
+
+```bash
+docker ps -a --filter label=com.docker.compose.service=sdnc-console --format '{{.Names}} {{.Image}} {{.Label "com.docker.compose.project"}}'
+docker volume ls | grep sdnc
+```
+
+2. 停掉升级守护进程，再按**实际项目名**删容器和网络。不要加 `-v`，否则会删数据卷：
+
+```bash
+systemctl stop sdnc-updater 2>/dev/null || true
+docker compose -p <项目名> -f /opt/sdnc-stack/compose/docker-compose.yml --env-file /opt/sdnc-stack/compose/.env down
+```
+
+旧方式部署没有 `/opt/sdnc-stack/compose` 时，改到原来的编排目录执行 `docker compose -p <项目名> down`（同样不要 `-v`）。
+
+3. 在新的 01 包目录执行 `bash install.sh`。已有 `/opt/sdnc-stack/compose/.env` 里的 `JWT_SECRET` 和 updater token 会保留；`SDNC_CONSOLE_IMAGE` / `SDNC_CSMCTL_IMAGE` 会改写成包内的 `1.0.3`。容器在原数据卷上重建。
+
+不要对还要保留的卷执行 `docker volume rm`。`sdnc-app-data`（或 `<项目名>_sdnc-app-data`）是控制台库，`sdnc-mongo-data` 是 Mongo。
+
+### 清空后按全新环境重装（会丢数据）
+
+只要测试机或确定不要现网库时才这样做。先停守护进程，再对每个曾经用过的项目名执行带 `-v` 的 down，并删掉残留卷：
+
+```bash
+systemctl stop sdnc-updater 2>/dev/null || true
+systemctl disable sdnc-updater 2>/dev/null || true
+docker compose -p sdnc-console -f /opt/sdnc-stack/compose/docker-compose.yml --env-file /opt/sdnc-stack/compose/.env down -v
+docker compose -p <其它旧项目名> down -v
+docker volume ls --format '{{.Name}}' | grep -E 'sdnc' 
+# 确认都是本产品的卷之后再删，例如：
+# docker volume rm sdnc-console_sdnc-app-data sdnc-console_sdnc-mongo-data sdnc-console_sdnc-csm-logs sdnc-console_sdnc-csm-download
+rm -rf /opt/sdnc-stack /etc/sdnc-updater /opt/sdnc-updater /run/sdnc-updater
+```
+
+然后按「全新环境」执行 `bash install.sh`。
 
 ## 02 设备 PaaS Console
 

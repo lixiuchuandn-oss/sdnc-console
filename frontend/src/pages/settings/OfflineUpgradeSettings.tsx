@@ -658,7 +658,7 @@ const OfflineUpgradeSettings: React.FC = () => {
                     type="info"
                     showIcon
                     message="整镜像升级注意事项"
-                    description="升级前将停机冷备 SQLite 数据库与旧 .env 快照；升级切换时将自动归档各已更新组件原有的旧基线热补丁，并重建对应容器。"
+                    description="先导入新镜像，此阶段控制台仍可访问；导入完成后再短暂停机冷备 SQLite 并切换容器。升级切换时将自动归档各已更新组件原有的旧基线热补丁。"
                   />
                 ) : null}
 

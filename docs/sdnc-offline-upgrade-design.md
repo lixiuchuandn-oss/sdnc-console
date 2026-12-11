@@ -1,6 +1,6 @@
 # SDNC 容器化离线升级架构设计（双组件持久化热补丁 + 整镜像大版本升级）
 
-> **状态**：已评审 · 待实施（2026-12-10 专家评审通过，按 P0/P1/P2 意见定稿）  
+> **状态**：已实施（2026-12-11 端到端测试完成，见 [sdnc-offline-upgrade-e2e-report.md](./sdnc-offline-upgrade-e2e-report.md)；正式发版前仍须按该报告第 5 节重打 01 包）  
 > **日期**：2026-12-10  
 > **适用范围**：云侧 SDNC 全栈部署（`sdnc-console` + `sdnc-csmctl` + `mongodb`）  
 > **关联文档**：[sdnc-oneclick-offline-install.md](./sdnc-oneclick-offline-install.md)、[sdnc-stack-integration.md](./sdnc-stack-integration.md)、[ibr-stack-components.md](./ibr-stack-components.md)
@@ -193,8 +193,8 @@ services:
 #### 3.2.3 整镜像升级执行顺序
 
 1. **预检**：验证包完整性、SHA256、版本兼容性（`minFromVersion <= currentVersion <= targetVersion`）、磁盘剩余空间。
-2. **快照备份**：在 `/opt/sdnc-stack/backups/<jobId>/` 生成完整备份：`.env`、`docker-compose.yml`、旧镜像 `repoTag` 清单、一致性 SQLite 快照 `data.sqlite`（§6.2.2）、以及当前激活的 `hotfix/`。
-3. **镜像导入**：执行 `docker load -i <image.tar>`，校验 `docker image inspect` 确认目标镜像与 `repoTag` 就位。
+2. **镜像导入（控制台仍在服务）**：执行 `docker load -i <image.tar>`，校验 `docker image inspect` 确认目标镜像与 `repoTag` 就位。导入失败不停止控制台。
+3. **快照备份**：在 `/opt/sdnc-stack/backups/<jobId>/` 生成 `.env`、`docker-compose.yml`、旧镜像 `repoTag` 清单和当前 `hotfix/`。涉及 `sdnc-console` 时，**镜像导入完成后再**停止控制台做 SQLite 冷备（§6.2.2），停机只覆盖冷备和随后的容器切换。
 4. **基线切换与清理过期热补丁**：原子写入新 `.env` 镜像 tag，同时把与新镜像不匹配的组件 `hotfix/active/` 归档到 `archive/`。
 5. **有序重建容器**：
    - 若包含 `sdnc-csmctl`：先执行 `docker compose up -d --no-deps sdnc-csmctl`，等待 `sdnc-csmctl` 就绪；
@@ -395,7 +395,7 @@ stateDiagram-v2
 
 #### 6.2.2 Docker Named Volume 下 SQLite 一致性备份与回滚方案
 - 由于 `sdnc-app-data` 是 Docker Named Volume，且后端开启了 SQLite WAL 模式（`data.sqlite` + `-wal` + `-shm`），禁止直接在线 `cp data.sqlite`：
-  1. **热补丁 / 镜像备份阶段（`BACKING_UP`）**：在进入 `APPLYING` 时，若本次涉及 `sdnc-console` 重启/重建，`sdnc-updater` 先暂停对外写门禁，触发一次 `wal_checkpoint` 或直接 `docker compose stop sdnc-console`（此时已进入维护升级阶段，停止写操作是最安全的一致性窗口），随后通过 `docker cp <console_container>:/opt/sdnc/data/data.sqlite <backup_dir>/data.sqlite`（同时若有残留 `-wal` 一并清理/导出）获取 100% 一致的数据库冷备快照。
+  1. **冷备时机**：热补丁在重启目标容器前备份。整镜像升级先 `docker load`（控制台保持服务），导入成功后再 `docker compose stop sdnc-console`，通过 `docker cp <console_container>:/opt/sdnc/data/data.sqlite <backup_dir>/data.sqlite`（同时清理残留 `-wal`/`-shm`）取得一致快照。只升级 `sdnc-csmctl` 时不停止控制台。
   2. **整镜像自动/手工回滚恢复（仅针对 `data.sqlite`）**：当可回滚（`rollbackSupported: true`）的整镜像升级在 `VERIFYING` 失败，或随后由管理员立即触发回滚时，`sdnc-updater` 在停掉新版 `sdnc-console` 容器后，通过 `docker cp <backup_dir>/data.sqlite <console_container>:/opt/sdnc/data/data.sqlite`（同时删除该卷内旧 `-wal`/`-shm`）恢复原库快照，再用 `env.bak` 拉起旧镜像，彻底规避“新版本已改动 SQLite 字段，退回旧镜像时无法读取”的风险。
 
 #### 6.2.3 磁盘检查、孤儿清理与保留策略

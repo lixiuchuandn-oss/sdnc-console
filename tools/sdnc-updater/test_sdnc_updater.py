@@ -192,6 +192,7 @@ class FakeAdapter(sdnc_updater.RuntimeAdapter):
         self.restarted = []
         self.recreated = []
         self.loaded_tars = []
+        self.loaded_before_cold_backup = None
         self.removed_images = []
         self.available_images = {"sdnc/console:1.0.3", "sdnc/csmctl:1.0.3"}
         self.current_console_version = "1.0.3"
@@ -240,6 +241,7 @@ class FakeAdapter(sdnc_updater.RuntimeAdapter):
         return True
 
     def backup_console_sqlite_cold(self, dest_file: Path) -> bool:
+        self.loaded_before_cold_backup = list(self.loaded_tars)
         dest_file.parent.mkdir(parents=True, exist_ok=True)
         dest_file.write_bytes(self.console_db_bytes)
         return True
@@ -469,6 +471,8 @@ class TestSdncUpdater(unittest.TestCase):
 
         job_img = self._wait_job(self.engine.start_apply_job("img-110.tar.gz", operator="alice", job_id="job-img-1")["jobId"])
         self.assertEqual(job_img["state"], "SUCCEEDED")
+        self.assertTrue(self.adapter.loaded_before_cold_backup)
+        self.assertEqual(self.adapter.loaded_before_cold_backup, self.adapter.loaded_tars)
         self.assertEqual(self.adapter.current_console_version, "1.1.0")
         self.assertEqual(self.adapter.current_csmctl_version, "1.1.0")
         self.assertEqual(self.adapter.recreated, ["sdnc-csmctl", "sdnc-console"])
@@ -579,13 +583,17 @@ class TestSdncUpdater(unittest.TestCase):
                 return True, {"restartCount": 0, "runtimeMeta": {"activeHotfixVersion": ver}}
 
         self.engine.adapter = CrashLoopAdapter(self.cfg)
+        self.engine.cfg.csmctl_verify_timeout_sec = 30
         create_hotfix_zip(
             self.cfg.work_root / "bundles" / "crash.zip", target_version="1.0.3-hf.crash", components=["csmctl"]
         )
+        started = time.time()
         res = self._wait_job(
-            self.engine.start_apply_job("crash.zip", operator="alice", job_id="job-crash")["jobId"], timeout=10
+            self.engine.start_apply_job("crash.zip", operator="alice", job_id="job-crash")["jobId"], timeout=8
         )
+        self.assertLess(time.time() - started, 5)
         self.assertEqual(res["state"], "ROLLED_BACK")
+        self.assertTrue(any("崩溃循环" in line for line in res["logs"]))
         csm_meta = json.loads((self.cfg.hotfix_root / "csmctl" / "active" / "patch-meta.json").read_text("utf-8"))
         self.assertEqual(csm_meta["targetVersion"], "1.0.3-hf.1")
 
