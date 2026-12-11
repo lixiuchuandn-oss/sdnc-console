@@ -52,6 +52,10 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+/** 启动校验 token 遇网络不可达/5xx 时的重试间隔与次数（约 10 分钟，覆盖容器升级/回滚窗口） */
+const AUTH_CHECK_RETRY_MS = 3000;
+const AUTH_CHECK_MAX_RETRIES = 200;
+
 /**
  * 获取认证上下文的 Hook
  * 使用前需确保组件树外层包裹了 <AuthProvider>
@@ -81,7 +85,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const [pageTimeoutMinutes, setPageTimeoutMinutes] = useState(60);
 
   useEffect(() => {
-    const initAuth = async () => {
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelled = false;
+    const initAuth = async (attempt = 0) => {
       const storedToken = getToken();
       if (storedToken) {
         try {
@@ -149,22 +155,31 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
               setUser(userData);
             }
             setToken(storedToken);
-          } else {
+          } else if (response.status === 401 || response.status === 403) {
             // token 失效：清理本地态
             removeToken();
             setToken(null);
+          } else {
+            throw new Error(`auth check http ${response.status}`);
           }
         } catch (error) {
-          // 网络或解析异常：同样清理本地态
-          removeToken();
-          setToken(null);
+          // 服务重启/升级窗口内网络不可达或 5xx：保留 token 稍后重试，避免恢复后被迫重新登录
+          if (cancelled) return;
+          if (attempt < AUTH_CHECK_MAX_RETRIES) {
+            retryTimer = setTimeout(() => void initAuth(attempt + 1), AUTH_CHECK_RETRY_MS);
+            return;
+          }
         }
       }
       // 初始化流程结束
-      setLoading(false);
+      if (!cancelled) setLoading(false);
     };
 
-    initAuth();
+    void initAuth();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, []);
 
   useEffect(() => {
