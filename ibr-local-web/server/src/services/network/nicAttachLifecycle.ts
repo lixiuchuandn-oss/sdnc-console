@@ -1181,22 +1181,27 @@ export async function runFactoryReset(params: {
 
 	logs.push('正在启动 VBRAS 服务（按空 startup 重放 VPP/clish；FRR 已单独重置）...');
 	const startRes = startVbras();
-	logs.push(startRes.ok ? 'VBRAS 服务启动命令已发送' : `启动失败: ${startRes.message}`);
-	if (!startRes.ok) {
-		logs.push('错误: 出厂已清空本地配置，但数据面未能启动；请手工排查后初始化网卡');
-		return {
-			ok: false,
-			logs,
-			error: '出厂状态已清空，但 VBRAS 启动失败',
-			agent_all_clean: false,
-			vbras_restarted: false,
-			return_to_os: returnToOs,
-			rebind_failed: rebindFailed,
-		};
+	if (startRes.ok) {
+		logs.push('VBRAS 服务启动命令已发送');
+	} else {
+		// 与 restartVbrasLogged 一致：systemctl 判定失败时仍以 Socket 就绪为准（冷启动常踩启动命令时限）
+		logs.push(`启动命令未在时限内确认: ${startRes.message}；继续等待数据面 Socket...`);
 	}
 	const ready = await waitForVbrasCliSock(params.paths, 60_000);
 	let degraded = false;
 	if (!ready) {
+		if (!startRes.ok) {
+			logs.push('错误: 出厂已清空本地配置，但数据面未能启动；请手工排查后初始化网卡');
+			return {
+				ok: false,
+				logs,
+				error: '出厂状态已清空，但 VBRAS 启动失败',
+				agent_all_clean: false,
+				vbras_restarted: false,
+				return_to_os: returnToOs,
+				rebind_failed: rebindFailed,
+			};
+		}
 		degraded = true;
 		logs.push('警告: 数据面暂未就绪（出厂状态已生效，可稍后再初始化网卡）');
 	} else {

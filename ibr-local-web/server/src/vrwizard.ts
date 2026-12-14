@@ -852,16 +852,73 @@ export function vbrasRunning(): boolean {
 	}
 }
 
+/** systemctl start 会等 ExecStartPost（含 restart frr），冷启动常 >15s；命令超时后继续轮询 Active。 */
+const VBRAS_START_CMD_TIMEOUT_MS = 25_000;
+const VBRAS_START_READY_TOTAL_MS = 35_000;
+
+function sleepSyncMs(ms: number): void {
+	if (ms <= 0) return;
+	const sec = Math.max(0.05, ms / 1000);
+	try {
+		execFileSync('sleep', [String(sec)], { timeout: ms + 2000, stdio: 'ignore' });
+	} catch {
+		const end = Date.now() + ms;
+		while (Date.now() < end) {
+			/* busy-wait fallback */
+		}
+	}
+}
+
+function waitUntilVbrasRunning(timeoutMs: number): boolean {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		if (vbrasRunning()) return true;
+		const left = deadline - Date.now();
+		if (left <= 0) break;
+		sleepSyncMs(Math.min(500, left));
+	}
+	return vbrasRunning();
+}
+
+function isExecTimeout(e: unknown): boolean {
+	const err = e as NodeJS.ErrnoException & { killed?: boolean };
+	if (err?.code === 'ETIMEDOUT' || err?.killed) return true;
+	return /timed out|ETIMEDOUT/i.test(String(err?.message ?? ''));
+}
+
 export function startVbras(): { ok: boolean; changed: boolean; message: string } {
 	try {
 		if (vbrasRunning()) return { ok: true, changed: false, message: 'vbras 已在运行' };
+		const t0 = Date.now();
+		let cmdErr: Error | null = null;
 		try {
-			execFileSync('systemctl', ['start', 'vbras'], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
-			return { ok: true, changed: true, message: '已启动 vbras' };
+			execFileSync('systemctl', ['start', 'vbras'], {
+				encoding: 'utf8',
+				timeout: VBRAS_START_CMD_TIMEOUT_MS,
+				stdio: ['ignore', 'pipe', 'pipe'],
+			});
 		} catch (e) {
-			if (vbrasRunning()) return { ok: true, changed: true, message: '已启动 vbras（启动命令超时，但服务已运行）' };
-			throw e;
+			cmdErr = e as Error;
 		}
+		// 非超时的立刻失败（单元不存在、job failed）只再确认一次 Active，避免空等满预算。
+		if (cmdErr && !isExecTimeout(cmdErr)) {
+			if (vbrasRunning()) {
+				return { ok: true, changed: true, message: '已启动 vbras（启动命令异常，但服务已运行）' };
+			}
+			return { ok: false, changed: false, message: cmdErr.message || '启动失败' };
+		}
+		const remain = Math.max(0, VBRAS_START_READY_TOTAL_MS - (Date.now() - t0));
+		if (vbrasRunning() || waitUntilVbrasRunning(remain)) {
+			if (cmdErr) {
+				return { ok: true, changed: true, message: '已启动 vbras（启动命令超时，但服务已运行）' };
+			}
+			return { ok: true, changed: true, message: '已启动 vbras' };
+		}
+		return {
+			ok: false,
+			changed: false,
+			message: cmdErr?.message || '启动失败：服务未进入 active (running)',
+		};
 	} catch (e) {
 		return { ok: false, changed: false, message: (e as Error).message || '启动失败' };
 	}
