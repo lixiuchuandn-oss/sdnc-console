@@ -15,6 +15,7 @@
   --ha-soft: #f7f8fa;
   --ha-accent: #1677ff;
   --ha-ok: #00b42a;
+  --ha-warn: #d46b08;
   --ha-bad: #f53f3f;
   font-family: inherit;
   color: var(--ha-ink);
@@ -60,8 +61,9 @@
 
 .ha-live-score {
   flex: 0 0 auto;
-  min-width: 88px;
-  height: 88px;
+  min-width: 96px;
+  height: 96px;
+  padding: 0 8px;
   border-radius: 50%;
   border: 1px solid var(--ha-line);
   background: #fff;
@@ -75,6 +77,11 @@
 .ha-live-score.is-ok {
   border-color: rgba(0, 180, 42, 0.35);
   box-shadow: inset 0 0 0 3px rgba(0, 180, 42, 0.08);
+}
+
+.ha-live-score.is-warn {
+  border-color: rgba(255, 125, 0, 0.42);
+  box-shadow: inset 0 0 0 3px rgba(255, 125, 0, 0.1);
 }
 
 .ha-live-score.is-bad {
@@ -94,8 +101,16 @@
   line-height: 1.1;
 }
 
+.ha-live-score-value.is-text {
+  font-size: 18px;
+}
+
 .ha-live-score.is-ok .ha-live-score-value {
   color: var(--ha-ok);
+}
+
+.ha-live-score.is-warn .ha-live-score-value {
+  color: var(--ha-warn);
 }
 
 .ha-live-score.is-bad .ha-live-score-value {
@@ -107,9 +122,11 @@
 }
 
 .ha-live-score-label {
-  margin-top: 2px;
+  margin-top: 3px;
   font-size: 11px;
   color: var(--ha-muted);
+  text-align: center;
+  line-height: 1.2;
 }
 
 .ha-live-meta {
@@ -136,8 +153,92 @@
   color: var(--ha-ink);
 }
 
+.ha-live-chip.is-warn {
+  color: var(--ha-warn);
+  background: rgba(255, 125, 0, 0.08);
+  border-color: rgba(255, 125, 0, 0.28);
+}
+
 .ha-live-body {
   padding: 16px 24px 8px;
+}
+
+.ha-live-banner {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--ha-line);
+  background: var(--ha-soft);
+}
+
+.ha-live-banner.is-ok {
+  border-color: rgba(0, 180, 42, 0.3);
+  background: rgba(0, 180, 42, 0.04);
+}
+
+.ha-live-banner.is-warn {
+  border-color: rgba(255, 125, 0, 0.38);
+  background: rgba(255, 125, 0, 0.05);
+}
+
+.ha-live-banner.is-bad {
+  border-color: rgba(245, 63, 63, 0.32);
+  background: rgba(245, 63, 63, 0.04);
+}
+
+.ha-live-banner-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ha-ink);
+  line-height: 1.4;
+}
+
+.ha-live-banner.is-ok .ha-live-banner-title {
+  color: var(--ha-ok);
+}
+
+.ha-live-banner.is-warn .ha-live-banner-title {
+  color: var(--ha-warn);
+}
+
+.ha-live-banner.is-bad .ha-live-banner-title {
+  color: var(--ha-bad);
+}
+
+.ha-live-banner-desc {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #4e5969;
+  word-break: break-word;
+}
+
+.ha-live-banner-risk {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #ad4e00;
+  line-height: 1.45;
+}
+
+.ha-live-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ha-live-section-head .ha-live-section-label {
+  margin: 0;
+}
+
+.ha-live-section-stats {
+  font-size: 12px;
+  color: var(--ha-muted);
 }
 
 .ha-live-section-label {
@@ -174,9 +275,28 @@
   background: rgba(0, 180, 42, 0.03);
 }
 
+.ha-live-member.is-warn {
+  border-color: rgba(255, 125, 0, 0.38);
+  background: rgba(255, 125, 0, 0.04);
+}
+
 .ha-live-member.is-down {
   border-color: rgba(245, 63, 63, 0.28);
   background: rgba(245, 63, 63, 0.03);
+}
+
+.ha-live-member-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ha-live-member-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
 }
 
 .ha-live-member-role {
@@ -233,6 +353,10 @@
   color: var(--ha-ok);
 }
 
+.ha-live-fact-v.is-warn {
+  color: var(--ha-warn);
+}
+
 .ha-live-fact-v.is-bad {
   color: var(--ha-bad);
 }
@@ -268,6 +392,11 @@
   background: rgba(0, 180, 42, 0.03);
 }
 
+.ha-live-check.is-warn {
+  border-color: rgba(255, 125, 0, 0.38);
+  background: rgba(255, 125, 0, 0.04);
+}
+
 .ha-live-check.is-error {
   border-color: rgba(245, 63, 63, 0.28);
   background: rgba(245, 63, 63, 0.03);
@@ -296,6 +425,12 @@
   color: var(--ha-ok);
   border-color: rgba(0, 180, 42, 0.25);
   background: rgba(0, 180, 42, 0.08);
+}
+
+.ha-live-check.is-warn .ha-live-check-icon {
+  color: var(--ha-warn);
+  border-color: rgba(255, 125, 0, 0.3);
+  background: rgba(255, 125, 0, 0.1);
 }
 
 .ha-live-check.is-error .ha-live-check-icon {
@@ -350,6 +485,12 @@
   color: var(--ha-ok);
   background: rgba(0, 180, 42, 0.08);
   border-color: rgba(0, 180, 42, 0.2);
+}
+
+.ha-live-status.is-warn {
+  color: var(--ha-warn);
+  background: rgba(255, 125, 0, 0.1);
+  border-color: rgba(255, 125, 0, 0.28);
 }
 
 .ha-live-status.is-error {

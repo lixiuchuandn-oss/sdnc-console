@@ -131,3 +131,43 @@ export async function ensureVrConfigPaasNicIdentityColumns() {
     throw error;
   }
 }
+
+/** 兼容旧库：ibr_ha_group.lastLiveReportJson / lastLiveStatus / lastLiveCheckedAt */
+export async function ensureIbrHaGroupLastLiveColumns() {
+  try {
+    if (!AppDataSource.isInitialized) {
+      dbLog.warn('数据库未初始化，跳过 ibr_ha_group.lastLive 检查');
+      return;
+    }
+    const tables = await AppDataSource.query(
+      `SELECT name FROM sqlite_master WHERE type='table' AND name='ibr_ha_group'`,
+    );
+    if (!Array.isArray(tables) || tables.length === 0) return;
+    const cols = await AppDataSource.query(`PRAGMA table_info(ibr_ha_group)`);
+    const names = new Set(
+      Array.isArray(cols) ? cols.map((c: { name?: string }) => String(c.name || '')) : [],
+    );
+    if (!names.has('lastLiveReportJson')) {
+      dbLog.info('为 ibr_ha_group 表添加 lastLiveReportJson 列...');
+      await AppDataSource.query(`ALTER TABLE "ibr_ha_group" ADD COLUMN "lastLiveReportJson" text`);
+    }
+    if (!names.has('lastLiveStatus')) {
+      dbLog.info('为 ibr_ha_group 表添加 lastLiveStatus 列...');
+      await AppDataSource.query(
+        `ALTER TABLE "ibr_ha_group" ADD COLUMN "lastLiveStatus" varchar(32)`,
+      );
+    }
+    if (!names.has('lastLiveCheckedAt')) {
+      dbLog.info('为 ibr_ha_group 表添加 lastLiveCheckedAt 列...');
+      await AppDataSource.query(
+        `ALTER TABLE "ibr_ha_group" ADD COLUMN "lastLiveCheckedAt" datetime`,
+      );
+    }
+  } catch (error) {
+    dbLog.error(
+      'ibr_ha_group.lastLive 迁移失败:',
+      error instanceof Error ? error.message : String(error),
+    );
+    throw error;
+  }
+}

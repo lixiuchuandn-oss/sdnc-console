@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Modal, Progress, message } from 'antd';
+import { Button, Modal, Progress, Tag, Tooltip, message } from 'antd';
 import {
   CheckCircleFilled,
   CloseCircleFilled,
   ClusterOutlined,
+  ExclamationCircleFilled,
   LoadingOutlined,
   NodeIndexOutlined,
   SwapOutlined,
@@ -18,12 +19,18 @@ import { getApiErrorMessage } from '../../../../services/api';
 import { readSideFromIntent, sideLabel } from './haGroupWizardLib';
 import {
   enrichHaLiveStepMessage,
+  formatHaLiveMemberRole,
+  formatHaLiveStepSummary,
   formatIbrNameWithUuid,
+  getHaLiveVerdictMeta,
+  inferHaLiveVerdict,
+  isHaLiveSnapshotStale,
+  isPrimaryDownInReport,
   pickEffectiveIbrName,
 } from './haGroupLiveFormat';
 import './HaHealthCheckModal.css';
 
-type UiStatus = 'wait' | 'process' | 'finish' | 'error' | 'skip';
+type UiStatus = 'wait' | 'process' | 'finish' | 'warn' | 'error' | 'skip';
 
 type UiStep = {
   key: 'role' | 'track' | 'vip';
@@ -36,6 +43,7 @@ type Props = {
   open: boolean;
   group: IbrHaGroup | null;
   onClose: () => void;
+  onReportUpdated?: (groupId: string, report: IbrHaGroupLiveReport) => void;
 };
 
 const INITIAL_STEPS: UiStep[] = [
@@ -62,6 +70,7 @@ function stepIcon(key: UiStep['key']) {
 
 function statusLabel(status: UiStatus): string {
   if (status === 'finish') return '通过';
+  if (status === 'warn') return '警告';
   if (status === 'error') return '未通过';
   if (status === 'process') return '检查中';
   if (status === 'skip') return '跳过';
@@ -105,60 +114,107 @@ function memberByRole(
   group: IbrHaGroup | null,
   report: IbrHaGroupLiveReport | null,
   role: 'primary' | 'backup',
-): { name: string; uuid: string; displayName: string; live?: IbrHaGroupLiveMember } {
+): {
+  name: string;
+  uuid: string;
+  displayName: string;
+  healthStatus: string | null;
+  live?: IbrHaGroupLiveMember;
+} {
   const live = report?.members.find((m) => m.role === role);
   const catalog = group?.members.find((m) => m.role === role);
   const uuid = String(live?.vrUuid || catalog?.vrUuid || '').trim();
   const name = pickEffectiveIbrName(live?.name, catalog?.name, uuid);
+  const healthStatus = live?.healthStatus || catalog?.healthStatus || null;
   return {
     name,
     uuid,
     displayName: formatIbrNameWithUuid(name, uuid),
+    healthStatus,
     live,
   };
 }
 
-const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
+function mapReportToUiSteps(
+  group: IbrHaGroup | null,
+  nextReport: IbrHaGroupLiveReport,
+): UiStep[] {
+  const hints = (['primary', 'backup'] as const).map((role) => {
+    const info = memberByRole(group, nextReport, role);
+    return { role, vrUuid: info.uuid, name: info.name };
+  });
+  return INITIAL_STEPS.map((base) => {
+    const step = nextReport.steps.find((s) => s.key === base.key);
+    if (!step) return { ...base, status: 'wait', description: '无结果' };
+    const description = enrichHaLiveStepMessage(step.message, hints);
+    if (step.status === 'pass') return { ...base, status: 'finish', description };
+    if (step.status === 'warn') return { ...base, status: 'warn', description };
+    if (step.status === 'fail') return { ...base, status: 'error', description };
+    return { ...base, status: 'skip', description };
+  });
+}
+
+const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose, onReportUpdated }) => {
   const [steps, setSteps] = useState<UiStep[]>(INITIAL_STEPS);
   const [running, setRunning] = useState(false);
   const [report, setReport] = useState<IbrHaGroupLiveReport | null>(null);
   const runSeq = useRef(0);
+  const groupRef = useRef(group);
+  groupRef.current = group;
+  const onReportUpdatedRef = useRef(onReportUpdated);
+  onReportUpdatedRef.current = onReportUpdated;
 
   useEffect(() => {
     if (!open) return;
-    setSteps(INITIAL_STEPS);
-    setReport(null);
-    setRunning(false);
     runSeq.current += 1;
+    setRunning(false);
+    const currentGroup = groupRef.current;
+    const saved = currentGroup?.lastLiveReport ?? null;
+    if (saved && Array.isArray(saved.steps) && saved.steps.length > 0) {
+      setReport(saved);
+      setSteps(mapReportToUiSteps(currentGroup, saved));
+    } else {
+      setReport(null);
+      setSteps(INITIAL_STEPS);
+    }
   }, [open, group?.id]);
 
   const passCount = steps.filter((s) => s.status === 'finish').length;
+  const warnCount = steps.filter((s) => s.status === 'warn').length;
   const skipCount = steps.filter((s) => s.status === 'skip').length;
   const failCount = steps.filter((s) => s.status === 'error').length;
-  const doneCount = passCount + skipCount + failCount;
+  const doneCount = passCount + warnCount + skipCount + failCount;
   const done = Boolean(report) && !running;
   const total = steps.length;
+
+  const verdict = useMemo(() => (done && report ? inferHaLiveVerdict(report) : null), [done, report]);
+  const primaryDown = useMemo(() => (done && report ? isPrimaryDownInReport(report) : undefined), [done, report]);
+  const verdictMeta = useMemo(
+    () => getHaLiveVerdictMeta(verdict, { primaryDown }),
+    [verdict, primaryDown],
+  );
 
   const scoreTone = useMemo(() => {
     if (running) return 'is-run';
     if (!done) return 'is-idle';
-    return failCount > 0 ? 'is-bad' : 'is-ok';
-  }, [running, done, failCount]);
+    return verdictMeta.ringTone;
+  }, [running, done, verdictMeta.ringTone]);
 
   const scoreValue = useMemo(() => {
     if (running) return '…';
     if (!done) return '—';
-    // 跳过不计入通过分，避免「未验 track」也显示 3/3
-    return `${passCount}/${total}`;
-  }, [running, done, passCount, total]);
+    return verdictMeta.ringValue;
+  }, [running, done, verdictMeta.ringValue]);
 
   const scoreCaption = useMemo(() => {
     if (running) return '巡检中';
     if (!done) return '未开始';
-    if (failCount > 0) return '存在异常';
-    if (skipCount > 0) return '通过（含跳过）';
-    return '全部通过';
-  }, [running, done, failCount, skipCount]);
+    if (verdict === 'healthy') return skipCount > 0 ? `${passCount} 项通过` : '全部通过';
+    if (verdict === 'failover_active') return '冗余正常';
+    if (verdict === 'degraded_takeover') return primaryDown === false ? '单机运行' : '备已接管';
+    if (verdict === 'critical') return `${failCount} 项未通过`;
+    return '待确认';
+  }, [running, done, verdict, skipCount, passCount, primaryDown, failCount]);
 
   const progressPercent = useMemo(() => {
     if (running) return undefined;
@@ -168,6 +224,7 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
 
   const startHealthCheck = async () => {
     if (!group?.id) return;
+    const groupId = group.id;
     const seq = ++runSeq.current;
     setRunning(true);
     setReport(null);
@@ -188,22 +245,12 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
         await sleep(140);
       }
 
-      const nextReport = await fetchIbrHaGroupLive(group.id);
+      const nextReport = await fetchIbrHaGroupLive(groupId);
+      onReportUpdatedRef.current?.(groupId, nextReport);
       if (runSeq.current !== seq) return;
       setReport(nextReport);
 
-      const hints = (['primary', 'backup'] as const).map((role) => {
-        const info = memberByRole(group, nextReport, role);
-        return { role, vrUuid: info.uuid, name: info.name };
-      });
-      const mapped: UiStep[] = INITIAL_STEPS.map((base) => {
-        const step = nextReport.steps.find((s) => s.key === base.key);
-        if (!step) return { ...base, status: 'wait', description: '无结果' };
-        const description = enrichHaLiveStepMessage(step.message, hints);
-        if (step.status === 'pass') return { ...base, status: 'finish', description };
-        if (step.status === 'fail') return { ...base, status: 'error', description };
-        return { ...base, status: 'skip', description };
-      });
+      const mapped = mapReportToUiSteps(group, nextReport);
 
       for (let i = 0; i < mapped.length; i += 1) {
         if (runSeq.current !== seq) return;
@@ -219,12 +266,23 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
       if (runSeq.current !== seq) return;
       setSteps(mapped);
 
+      const nextVerdict = inferHaLiveVerdict(nextReport);
+      const nextPrimaryDown = isPrimaryDownInReport(nextReport);
+      const nextMeta = getHaLiveVerdictMeta(nextVerdict, { primaryDown: nextPrimaryDown });
       const failed = nextReport.steps.filter((s) => s.status === 'fail').length;
       const skipped = nextReport.steps.filter((s) => s.status === 'skip').length;
       const passed = nextReport.steps.filter((s) => s.status === 'pass').length;
-      if (failed) message.warning(`巡检完成：${failed} 项未通过`);
-      else if (skipped) message.success(`巡检完成：${passed} 项通过，${skipped} 项跳过`);
-      else message.success('巡检完成：全部通过');
+      if (nextVerdict === 'critical' || failed > 0) {
+        message.warning(`巡检完成：${failed} 项未通过`);
+      } else if (nextVerdict === 'degraded_takeover') {
+        message.warning(`巡检完成：${nextMeta.bannerTitle}`);
+      } else if (nextVerdict === 'failover_active') {
+        message.warning('巡检完成：已切换至备节点运行');
+      } else if (skipped) {
+        message.success(`巡检完成：${passed} 项通过，${skipped} 项跳过`);
+      } else {
+        message.success('巡检完成：全部通过');
+      }
     } catch (e) {
       if (runSeq.current !== seq) return;
       const errMsg = getApiErrorMessage(e, '巡检请求失败');
@@ -247,6 +305,17 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
     { role: 'primary', intentLabel: '意图主' },
     { role: 'backup', intentLabel: '意图备' },
   ];
+  const currentHints = members.map((slot) => {
+    const info = memberByRole(group, report, slot.role);
+    return { role: slot.role, vrUuid: info.uuid, name: info.name };
+  });
+  const isStale = Boolean(done && report?.checkedAt && isHaLiveSnapshotStale(report.checkedAt));
+  const summaryText = report?.summary ? enrichHaLiveStepMessage(report.summary, currentHints) : '';
+  const riskNoteText = report?.riskNote ? enrichHaLiveStepMessage(report.riskNote, currentHints) : '';
+  const hasWarnTone =
+    done &&
+    failCount === 0 &&
+    (warnCount > 0 || verdict === 'degraded_takeover' || verdict === 'failover_active');
 
   return (
     <Modal
@@ -276,7 +345,7 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
               </p>
             </div>
             <div className={`ha-live-score ${scoreTone}`} aria-live="polite">
-              <div className="ha-live-score-value">{scoreValue}</div>
+              <div className={`ha-live-score-value${done ? ' is-text' : ''}`}>{scoreValue}</div>
               <div className="ha-live-score-label">{scoreCaption}</div>
             </div>
           </div>
@@ -292,24 +361,75 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
                 最近检查 <strong>{new Date(report.checkedAt).toLocaleString()}</strong>
               </span>
             ) : null}
+            {isStale ? (
+              <span className="ha-live-chip is-warn">历史快照 · 建议重新巡检</span>
+            ) : null}
           </div>
         </header>
 
         <div className="ha-live-body">
+          {done && report && verdictMeta.bannerTitle ? (
+            <div className={`ha-live-banner ${verdictMeta.ringTone}`}>
+              <div className="ha-live-banner-title">{verdictMeta.bannerTitle}</div>
+              {summaryText ? <div className="ha-live-banner-desc">{summaryText}</div> : null}
+              {riskNoteText ? (
+                <div className="ha-live-banner-risk">
+                  <ExclamationCircleFilled />
+                  <span>风险提示：{riskNoteText}</span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <p className="ha-live-section-label">成员实时状态</p>
           <div className="ha-live-members">
             {members.map((slot) => {
-              const { name, uuid, displayName, live } = memberByRole(group, report, slot.role);
+              const { name, uuid, displayName, healthStatus, live } = memberByRole(
+                group,
+                report,
+                slot.role,
+              );
               const state = String(live?.state || '').toUpperCase();
               const track = trackLabel(live?.trackStatus);
               const down = Boolean(live && !live.reachable);
               const master = state === 'MASTER';
+              const roleInfo = formatHaLiveMemberRole(live, Boolean(report));
+              const isOffline = String(healthStatus || '').toUpperCase() === 'OFFLINE';
+              const roleTooltip = live?.instancesError || live?.error || '';
               return (
                 <div
                   key={slot.role}
-                  className={`ha-live-member${down ? ' is-down' : master ? ' is-master' : ''}`}
+                  className={`ha-live-member${
+                    down
+                      ? ' is-down'
+                      : roleInfo.tone === 'warn'
+                        ? ' is-warn'
+                        : master
+                          ? ' is-master'
+                          : ''
+                  }`}
                 >
-                  <div className="ha-live-member-role">{slot.intentLabel}</div>
+                  <div className="ha-live-member-head">
+                    <span className="ha-live-member-role">{slot.intentLabel}</span>
+                    <span className="ha-live-member-tags">
+                      {isOffline ? (
+                        <Tag
+                          color="error"
+                          style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 6px' }}
+                        >
+                          OFFLINE
+                        </Tag>
+                      ) : null}
+                      {slot.role === 'backup' && master ? (
+                        <Tag
+                          color="orange"
+                          style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 6px' }}
+                        >
+                          接管中
+                        </Tag>
+                      ) : null}
+                    </span>
+                  </div>
                   <div className="ha-live-member-name" title={displayName}>
                     {name && uuid ? (
                       <>
@@ -323,14 +443,24 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
                   <div className="ha-live-member-facts">
                     <div className="ha-live-fact">
                       <span className="ha-live-fact-k">实时角色</span>
-                      <span className={`ha-live-fact-v${master ? ' is-ok' : ''}`}>
-                        {!report
-                          ? '待探测'
-                          : down
-                            ? '不可达'
-                            : live?.instancesReadable === false
-                              ? '未读到'
-                              : state || '无'}
+                      <span
+                        className={`ha-live-fact-v${
+                          roleInfo.tone === 'ok'
+                            ? ' is-ok'
+                            : roleInfo.tone === 'warn'
+                              ? ' is-warn'
+                              : roleInfo.tone === 'bad'
+                                ? ' is-bad'
+                                : ''
+                        }`}
+                      >
+                        {roleTooltip ? (
+                          <Tooltip title={roleTooltip}>
+                            <span>{roleInfo.text}</span>
+                          </Tooltip>
+                        ) : (
+                          roleInfo.text
+                        )}
                       </span>
                     </div>
                     <div className="ha-live-fact">
@@ -360,7 +490,9 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
                             ? '—'
                             : live?.virtualIps?.length
                               ? `${live.virtualIps.join(', ')}${live.vipInstalled ? ' · 已挂载' : ' · 未挂载'}`
-                              : '未读到'}
+                              : live?.instancesReason === 'vbras_down'
+                                ? '—（VBRAS 未运行）'
+                                : '未读到'}
                       </span>
                     </div>
                   </div>
@@ -369,18 +501,42 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
             })}
           </div>
 
-          <p className="ha-live-section-label">检查项</p>
+          <div className="ha-live-section-head">
+            <p className="ha-live-section-label">检查项</p>
+            {done ? (
+              <span className="ha-live-section-stats">
+                {formatHaLiveStepSummary({
+                  pass: passCount,
+                  warn: warnCount,
+                  fail: failCount,
+                  skip: skipCount,
+                })}
+              </span>
+            ) : null}
+          </div>
           <div className="ha-live-progress-wrap">
             <Progress
               percent={running ? 88 : progressPercent}
-              status={running ? 'active' : failCount > 0 ? 'exception' : done ? 'success' : 'normal'}
+              status={
+                running
+                  ? 'active'
+                  : failCount > 0
+                    ? 'exception'
+                    : hasWarnTone
+                      ? 'normal'
+                      : done
+                        ? 'success'
+                        : 'normal'
+              }
               showInfo={!running}
               strokeColor={
                 failCount > 0 && done
                   ? '#f53f3f'
-                  : done
-                    ? '#00b42a'
-                    : { from: '#69b1ff', to: '#1677ff' }
+                  : hasWarnTone
+                    ? '#ff7d00'
+                    : done
+                      ? '#00b42a'
+                      : { from: '#69b1ff', to: '#1677ff' }
               }
               trailColor="#eef2f8"
               size="small"
@@ -398,6 +554,8 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
                       <LoadingOutlined spin />
                     ) : s.status === 'finish' ? (
                       <CheckCircleFilled />
+                    ) : s.status === 'warn' ? (
+                      <ExclamationCircleFilled />
                     ) : s.status === 'error' ? (
                       <CloseCircleFilled />
                     ) : (
@@ -425,7 +583,7 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
               重置
             </Button>
             <Button type="primary" loading={running} onClick={() => void startHealthCheck()}>
-              {done || failCount || passCount || skipCount ? '重新巡检' : '开始巡检'}
+              {done || failCount || warnCount || passCount || skipCount ? '重新巡检' : '开始巡检'}
             </Button>
           </div>
         </footer>

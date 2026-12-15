@@ -1,5 +1,6 @@
 import {
   evaluateHaLiveSteps,
+  evaluateHaLiveVerdict,
   formatHaMemberLabel,
   ownedVrrpIdsForMember,
   snapshotFromVrrpPayload,
@@ -271,7 +272,7 @@ VRRP Sync Group = 1, MASTER
   });
 
   it('accepts failover: intent backup is live MASTER', () => {
-    const steps = evaluateHaLiveSteps([
+    const members = [
       member('primary', { state: 'BACKUP', trackStatus: 'GOOD', vipInstalled: false }),
       member('backup', {
         state: 'MASTER',
@@ -279,13 +280,16 @@ VRRP Sync Group = 1, MASTER
         vipInstalled: true,
         trackStatus: 'GOOD',
       }),
-    ]);
-    expect(steps.find((s) => s.key === 'role')?.status).toBe('pass');
-    expect(steps.find((s) => s.key === 'role')?.message).toBe(
-      '意图备 CE4（vr-b） = MASTER，意图主 CE3（vr-a） = BACKUP',
+    ];
+    const steps = evaluateHaLiveSteps(members);
+    expect(steps.find((s) => s.key === 'role')?.status).toBe('warn');
+    expect(steps.find((s) => s.key === 'role')?.message).toMatch(/已发生主备切换/);
+    expect(steps.find((s) => s.key === 'role')?.message).toContain(
+      '意图备 CE4（vr-b） = MASTER（接管中），意图主 CE3（vr-a） = BACKUP',
     );
     expect(steps.find((s) => s.key === 'vip')?.status).toBe('pass');
-    expect(steps.find((s) => s.key === 'vip')?.message).toMatch(/意图备 CE4（vr-b）/);
+    expect(steps.find((s) => s.key === 'vip')?.message).toMatch(/已由 意图备 CE4（vr-b） 接管并挂载/);
+    expect(evaluateHaLiveVerdict(members, steps).verdict).toBe('failover_active');
   });
 
   it('fails split-brain two MASTER', () => {
@@ -463,5 +467,270 @@ VRRP Instance = 1
     ).toBe('意图主 787870796992049685');
     expect(formatHaMemberLabel({ role: 'backup', name: 'vr-CE4', vrUuid: '' })).toBe('意图备 vr-CE4');
     expect(formatHaMemberLabel(undefined)).toBe('—');
+  });
+
+  it('captures vbras_down, groupState=FAULT and concise error when cli.sock refuses connection', () => {
+    const snap = snapshotFromVrrpPayload({
+      role: 'primary',
+      vrUuid: 'vr-ce3',
+      name: 'vr-CE3',
+      healthStatus: 'OFFLINE',
+      data: {
+        instancesRaw: [
+          "Usage: sed [OPTION]... {script-only-if-no-other-script} [input-file]...",
+          "Try 'sed --help' for more information.",
+          "clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused",
+        ].join('\n'),
+        groupsRaw: `
+VRRP Sync Group = 1, FAULT
+  VRRP member instances = 1
+    1
+  Using smtp notification = no
+`,
+      },
+      vrids,
+      groupIds,
+    });
+    expect(snap.reachable).toBe(true);
+    expect(snap.instancesReadable).toBe(false);
+    expect(snap.instancesReason).toBe('vbras_down');
+    expect(snap.groupState).toBe('FAULT');
+    expect(snap.healthStatus).toBe('OFFLINE');
+    expect(snap.instancesError).toMatch(/cli\.sock/);
+    expect(snap.instancesError).not.toMatch(/Usage:\s*sed/);
+  });
+
+  it('classifies primary vbras_down + FAULT + OFFLINE with backup MASTER as degraded_takeover', () => {
+    const members = [
+      member('primary', {
+        name: 'vr-CE3',
+        reachable: true,
+        instancesReadable: false,
+        instancesReason: 'vbras_down',
+        groupState: 'FAULT',
+        healthStatus: 'OFFLINE',
+        state: null,
+        vipInstalled: false,
+        anyVipInstalled: false,
+        trackStatus: null,
+      }),
+      member('backup', {
+        name: 'vr-CE4',
+        reachable: true,
+        state: 'MASTER',
+        groupState: 'MASTER',
+        healthStatus: 'ONLINE',
+        virtualIps: ['34.1.1.254/24'],
+        vipInstalled: true,
+        anyVipInstalled: true,
+        trackStatus: null,
+      }),
+    ];
+    const steps = evaluateHaLiveSteps(members);
+    expect(steps.find((s) => s.key === 'role')?.status).toBe('warn');
+    expect(steps.find((s) => s.key === 'role')?.message).toMatch(/接管为 MASTER/);
+    expect(steps.find((s) => s.key === 'track')?.status).toBe('skip');
+    expect(steps.find((s) => s.key === 'vip')?.status).toBe('pass');
+    expect(steps.find((s) => s.key === 'vip')?.message).toMatch(/接管并挂载 34\.1\.1\.254\/24/);
+    const verdict = evaluateHaLiveVerdict(members, steps);
+    expect(verdict.verdict).toBe('degraded_takeover');
+    expect(verdict.summary).toMatch(/接管（无冗余）/);
+    expect(verdict.riskNote).toBeNull();
+  });
+
+  it('evaluates track on active backup during degraded_takeover without failing on peer FAULT', () => {
+    const goodMembers = [
+      member('primary', {
+        reachable: true,
+        instancesReadable: false,
+        instancesReason: 'vbras_down',
+        groupState: 'FAULT',
+        trackStatus: 'FAULT',
+      }),
+      member('backup', {
+        reachable: true,
+        state: 'MASTER',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: true,
+        trackStatus: 'GOOD',
+        trackGateway: '12.1.1.1',
+      }),
+    ];
+    const goodSteps = evaluateHaLiveSteps(goodMembers);
+    expect(goodSteps.find((s) => s.key === 'track')?.status).toBe('warn');
+    expect(evaluateHaLiveVerdict(goodMembers, goodSteps).verdict).toBe('degraded_takeover');
+
+    const badMembers = [
+      goodMembers[0]!,
+      member('backup', {
+        reachable: true,
+        state: 'MASTER',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: true,
+        trackStatus: 'FAULT',
+        trackGateway: '12.1.1.1',
+      }),
+    ];
+    const badSteps = evaluateHaLiveSteps(badMembers);
+    expect(badSteps.find((s) => s.key === 'track')?.status).toBe('fail');
+    expect(evaluateHaLiveVerdict(badMembers, badSteps).verdict).toBe('critical');
+  });
+
+  it('flags split-brain riskNote when peer is completely unreachable during backup takeover', () => {
+    const members = [
+      member('primary', {
+        reachable: false,
+        error: 'ECONNREFUSED',
+        instancesReadable: false,
+        groupsReadable: false,
+        healthStatus: 'OFFLINE',
+      }),
+      member('backup', {
+        reachable: true,
+        state: 'MASTER',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: true,
+        trackStatus: 'GOOD',
+      }),
+    ];
+    const steps = evaluateHaLiveSteps(members);
+    expect(steps.find((s) => s.key === 'role')?.status).toBe('warn');
+    expect(steps.find((s) => s.key === 'vip')?.status).toBe('warn');
+    expect(steps.find((s) => s.key === 'vip')?.message).toMatch(/无法排除双挂 VIP \/ 脑裂风险/);
+    const verdict = evaluateHaLiveVerdict(members, steps);
+    expect(verdict.verdict).toBe('degraded_takeover');
+    expect(verdict.riskNote).toMatch(/无法排除双挂 VIP \/ 脑裂风险，请确认对端已停机/);
+  });
+
+  it('marks backup down while primary remains MASTER as degraded_takeover solo run', () => {
+    const members = [
+      member('primary', {
+        reachable: true,
+        state: 'MASTER',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: true,
+        trackStatus: null,
+      }),
+      member('backup', {
+        reachable: true,
+        instancesReadable: false,
+        instancesReason: 'vbras_down',
+        groupState: 'FAULT',
+        healthStatus: 'OFFLINE',
+      }),
+    ];
+    const steps = evaluateHaLiveSteps(members);
+    expect(steps.find((s) => s.key === 'role')?.status).toBe('warn');
+    expect(steps.find((s) => s.key === 'role')?.message).toMatch(/维持 MASTER（单机运行）/);
+    expect(steps.find((s) => s.key === 'vip')?.status).toBe('pass');
+    const verdict = evaluateHaLiveVerdict(members, steps);
+    expect(verdict.verdict).toBe('degraded_takeover');
+    expect(verdict.summary).toMatch(/单机运行/);
+    expect(verdict.riskNote).toBeNull();
+  });
+
+  it('keeps critical verdict when unread peer has no down evidence or shows stale-agent MASTER', () => {
+    const ambiguous = [
+      member('primary', {
+        reachable: true,
+        instancesReadable: false,
+        instancesReason: 'unread',
+        groupState: 'MASTER',
+        healthStatus: 'ONLINE',
+      }),
+      member('backup', {
+        reachable: true,
+        state: 'MASTER',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: true,
+        trackStatus: 'GOOD',
+      }),
+    ];
+    const stepsAmbiguous = evaluateHaLiveSteps(ambiguous);
+    expect(stepsAmbiguous.find((s) => s.key === 'role')?.status).toBe('fail');
+    expect(stepsAmbiguous.find((s) => s.key === 'vip')?.status).toBe('warn');
+    expect(evaluateHaLiveVerdict(ambiguous, stepsAmbiguous).verdict).toBe('critical');
+
+    const staleAgentSplit = [
+      member('primary', {
+        reachable: true,
+        instancesReadable: false,
+        instancesReason: 'unread',
+        groupState: 'MASTER',
+        healthStatus: 'OFFLINE',
+      }),
+      ambiguous[1]!,
+    ];
+    const stepsStale = evaluateHaLiveSteps(staleAgentSplit);
+    expect(stepsStale.find((s) => s.key === 'role')?.status).toBe('fail');
+    expect(evaluateHaLiveVerdict(staleAgentSplit, stepsStale).verdict).toBe('critical');
+  });
+
+  it('warns on VIP and adds riskNote when unread peer is only evidenced by OFFLINE healthStatus', () => {
+    const members = [
+      member('primary', {
+        reachable: true,
+        instancesReadable: false,
+        instancesReason: 'unread',
+        groupState: 'BACKUP',
+        healthStatus: 'OFFLINE',
+      }),
+      member('backup', {
+        reachable: true,
+        state: 'MASTER',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: true,
+        trackStatus: null,
+      }),
+    ];
+    const steps = evaluateHaLiveSteps(members);
+    expect(steps.find((s) => s.key === 'role')?.status).toBe('warn');
+    expect(steps.find((s) => s.key === 'vip')?.status).toBe('warn');
+    const verdict = evaluateHaLiveVerdict(members, steps);
+    expect(verdict.verdict).toBe('degraded_takeover');
+    expect(verdict.riskNote).toBeTruthy();
+  });
+
+  it('fails VIP with critical verdict if confirmed-down peer still holds VIP', () => {
+    const members = [
+      member('primary', {
+        reachable: true,
+        state: 'FAULT',
+        groupState: 'FAULT',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: false,
+        anyVipInstalled: true,
+      }),
+      member('backup', {
+        reachable: true,
+        state: 'MASTER',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: true,
+      }),
+    ];
+    const steps = evaluateHaLiveSteps(members);
+    expect(steps.find((s) => s.key === 'vip')?.status).toBe('fail');
+    expect(evaluateHaLiveVerdict(members, steps).verdict).toBe('critical');
+  });
+
+  it('returns healthy verdict when primary is MASTER with VIP and backup is BACKUP', () => {
+    const members = [
+      member('primary', {
+        state: 'MASTER',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: true,
+        trackStatus: 'GOOD',
+      }),
+      member('backup', {
+        state: 'BACKUP',
+        virtualIps: ['12.1.1.254/24'],
+        vipInstalled: false,
+        trackStatus: 'GOOD',
+      }),
+    ];
+    const steps = evaluateHaLiveSteps(members);
+    const verdict = evaluateHaLiveVerdict(members, steps);
+    expect(verdict.verdict).toBe('healthy');
+    expect(verdict.riskNote).toBeNull();
   });
 });

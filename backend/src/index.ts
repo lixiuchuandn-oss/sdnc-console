@@ -293,10 +293,12 @@ export function startServer(): void {
           ensureUsersPasswordChangedAtColumn,
           ensureVrConfigRolePreSnapshotColumn,
           ensureVrConfigPaasNicIdentityColumns,
+          ensureIbrHaGroupLastLiveColumns,
         } = await import('./config/database');
         await ensureUsersPasswordChangedAtColumn();
         await ensureVrConfigRolePreSnapshotColumn();
         await ensureVrConfigPaasNicIdentityColumns();
+        await ensureIbrHaGroupLastLiveColumns();
       } catch (e) {
         logger.warn('schema 列检查失败:', e);
       }

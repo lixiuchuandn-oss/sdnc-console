@@ -7,10 +7,18 @@ export type IbrHaGroupMember = {
 	vrUuid: string;
 	name: string | null;
 	managementIp: string | null;
+	healthStatus?: string | null;
 	vrrpPriority: number | null;
 };
 
 export type IbrHaGroupStatus = 'draft' | 'configured' | 'degraded' | 'unknown';
+
+export type IbrHaGroupLiveVerdict =
+	| 'healthy'
+	| 'failover_active'
+	| 'degraded_takeover'
+	| 'critical'
+	| 'unknown';
 
 export type HaGroupHealthCode =
 	| 'ok'
@@ -40,6 +48,10 @@ export type IbrHaGroup = {
 	configHealthMessage?: string | null;
 	configHealthCheckedAt?: string | null;
 	memberHealth?: HaMemberHealth[];
+	lastLiveStatus?: IbrHaGroupLiveVerdict | null;
+	lastLiveSummary?: string | null;
+	lastLiveCheckedAt?: string | null;
+	lastLiveReport?: IbrHaGroupLiveReport | null;
 };
 
 export type IbrHaGroupHealthReport = {
@@ -103,7 +115,7 @@ export type IbrHaGroupLiveStepKey = 'role' | 'track' | 'vip';
 
 export type IbrHaGroupLiveStep = {
 	key: IbrHaGroupLiveStepKey;
-	status: 'pass' | 'fail' | 'skip';
+	status: 'pass' | 'warn' | 'fail' | 'skip';
 	message: string;
 };
 
@@ -113,7 +125,11 @@ export type IbrHaGroupLiveMember = {
 	name: string | null;
 	reachable: boolean;
 	error?: string;
+	healthStatus?: string | null;
 	state: string | null;
+	groupState?: string | null;
+	instancesReason?: 'vbras_down' | 'unread' | null;
+	instancesError?: string | null;
 	vrid: number | null;
 	/** 本组实例 Virtual Router ID（可多个；不是 keepalived 实例序号） */
 	memberVrids?: number[];
@@ -137,6 +153,9 @@ export type IbrHaGroupLiveReport = {
 	members: IbrHaGroupLiveMember[];
 	steps: IbrHaGroupLiveStep[];
 	checkedAt: string;
+	verdict?: IbrHaGroupLiveVerdict;
+	summary?: string;
+	riskNote?: string | null;
 };
 
 export async function fetchIbrHaGroupLive(id: string): Promise<IbrHaGroupLiveReport> {

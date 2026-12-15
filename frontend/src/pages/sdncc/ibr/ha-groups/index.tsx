@@ -28,6 +28,7 @@ import {
 	type HaGroupHealthCode,
 	type IbrHaGroup,
 	type IbrHaGroupDeployPreview,
+	type IbrHaGroupLiveReport,
 	type IbrHaGroupMember,
 	type IbrHaGroupReconcileReport,
 	type IbrHaGroupStatus,
@@ -35,6 +36,12 @@ import {
 import { loadIbrVrCatalog } from '../lib/ibrVrCatalog';
 import { hasPermissionForAction } from '../../../../utils/accessMapping';
 import { readSideFromIntent, sideLabel } from './haGroupWizardLib';
+import {
+	getHaLiveVerdictMeta,
+	inferHaLiveVerdict,
+	isHaLiveSnapshotStale,
+	isPrimaryDownInReport,
+} from './haGroupLiveFormat';
 import HaHealthCheckModal from './HaHealthCheckModal';
 
 const STATUS_LABEL: Record<IbrHaGroupStatus, string> = {
@@ -68,10 +75,16 @@ function memberByRole(members: IbrHaGroupMember[], role: 'primary' | 'backup'): 
 function formatMemberCell(member?: IbrHaGroupMember): React.ReactNode {
 	if (!member) return '—';
 	const title = member.name || member.vrUuid;
+	const isOffline = String(member.healthStatus || '').toUpperCase() === 'OFFLINE';
 	return (
 		<span title={member.vrUuid}>
 			{title}
 			{member.managementIp ? ` · ${member.managementIp}` : ''}
+			{isOffline ? (
+				<Tag color="red" style={{ marginInlineStart: 6, marginInlineEnd: 0 }}>
+					离线
+				</Tag>
+			) : null}
 		</span>
 	);
 }
@@ -145,7 +158,25 @@ const IbrHaGroupsPage: React.FC = () => {
 			try {
 				const withHealth = await fetchIbrHaGroups({ skipCache: true, includeHealth: true });
 				if (gen !== loadGenRef.current) return;
-				setRows(withHealth);
+				setRows((prev) => {
+					const prevMap = new Map(prev.map((item) => [item.id, item]));
+					return withHealth.map((next) => {
+						const cur = prevMap.get(next.id);
+						if (!cur?.lastLiveCheckedAt) return next;
+						const curTs = new Date(cur.lastLiveCheckedAt).getTime();
+						const nextTs = next.lastLiveCheckedAt ? new Date(next.lastLiveCheckedAt).getTime() : 0;
+						if (curTs > nextTs) {
+							return {
+								...next,
+								lastLiveStatus: cur.lastLiveStatus,
+								lastLiveSummary: cur.lastLiveSummary,
+								lastLiveCheckedAt: cur.lastLiveCheckedAt,
+								lastLiveReport: cur.lastLiveReport,
+							};
+						}
+						return next;
+					});
+				});
 			} catch (he) {
 				if (gen !== loadGenRef.current) return;
 				message.warning(`配置健康暂不可用：${getApiErrorMessage(he, '请稍后刷新')}`);
@@ -279,6 +310,26 @@ const IbrHaGroupsPage: React.FC = () => {
 		[load],
 	);
 
+	const openHealthModal = useCallback((row: IbrHaGroup) => {
+		setHealthRow(row);
+		setHealthModalOpen(true);
+	}, []);
+
+	const handleLiveReportUpdated = useCallback(
+		(groupId: string, report: IbrHaGroupLiveReport) => {
+			const verdict = inferHaLiveVerdict(report);
+			const patch = {
+				lastLiveStatus: verdict,
+				lastLiveSummary: report.summary ?? null,
+				lastLiveCheckedAt: report.checkedAt,
+				lastLiveReport: report,
+			};
+			setRows((prev) => prev.map((item) => (item.id === groupId ? { ...item, ...patch } : item)));
+			setHealthRow((prev) => (prev && prev.id === groupId ? { ...prev, ...patch } : prev));
+		},
+		[],
+	);
+
 	const columns = useMemo((): ColumnsType<IbrHaGroup> => {
 		return [
 			{
@@ -350,6 +401,45 @@ const IbrHaGroupsPage: React.FC = () => {
 				},
 			},
 			{
+				title: '运行状态',
+				key: 'runtimeStatus',
+				render: (_v, row) => {
+					const hasOffline = row.members.some(
+						(m) => String(m.healthStatus || '').toUpperCase() === 'OFFLINE',
+					);
+					const primaryDown = isPrimaryDownInReport(row.lastLiveReport);
+					const meta = getHaLiveVerdictMeta(row.lastLiveStatus, { primaryDown });
+					const stale = isHaLiveSnapshotStale(row.lastLiveCheckedAt);
+					const liveRiskNote = row.lastLiveReport?.riskNote;
+					let tagNode: React.ReactNode;
+					if (!row.lastLiveStatus && hasOffline) {
+						tagNode = <Tag color="orange">未巡检 · 成员离线</Tag>;
+					} else if (row.lastLiveStatus === 'healthy' && hasOffline) {
+						tagNode = <Tag color="orange">健康 · 成员离线</Tag>;
+					} else {
+						tagNode = <Tag color={meta.tagColor}>{meta.tagLabel}</Tag>;
+					}
+					const tip = [
+						row.lastLiveSummary || '尚未执行手动运行时巡检',
+						liveRiskNote ? `风险提示：${liveRiskNote}` : '',
+						row.lastLiveCheckedAt
+							? `巡检于 ${formatTime(row.lastLiveCheckedAt)}${stale ? '（快照已超过 30 分钟，建议重新巡检）' : ''}`
+							: '',
+						hasOffline ? '提示：当前有成员实例在控制器目录呈 OFFLINE。' : '',
+						'来自最近一次手动 HA 健康巡检，不等于「配置健康」；列表刷新不会自动探测设备。点击查看详情或重新巡检。',
+					]
+						.filter(Boolean)
+						.join('\n');
+					return (
+						<Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
+							<span role="button" style={{ cursor: 'pointer' }} onClick={() => openHealthModal(row)}>
+								{tagNode}
+							</span>
+						</Tooltip>
+					);
+				},
+			},
+			{
 				title: '创建时间',
 				dataIndex: 'createdAt',
 				key: 'createdAt',
@@ -379,10 +469,7 @@ const IbrHaGroupsPage: React.FC = () => {
 							{
 								key: 'health',
 								label: '健康巡检',
-								onClick: () => {
-									setHealthRow(row);
-									setHealthModalOpen(true);
-								},
+								onClick: () => openHealthModal(row),
 							},
 							...(canWrite
 								? [
@@ -400,7 +487,7 @@ const IbrHaGroupsPage: React.FC = () => {
 				),
 			},
 		];
-	}, [canWrite, handleDelete, handleViewConfig, navigate, openReconcileModal]);
+	}, [canWrite, handleDelete, handleViewConfig, navigate, openHealthModal, openReconcileModal]);
 
 	return (
 		<PageContainer
@@ -622,6 +709,7 @@ const IbrHaGroupsPage: React.FC = () => {
 					setHealthModalOpen(false);
 					setHealthRow(null);
 				}}
+				onReportUpdated={handleLiveReportUpdated}
 			/>
 		</PageContainer>
 	);

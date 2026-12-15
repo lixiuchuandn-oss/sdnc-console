@@ -1,5 +1,6 @@
 import { In } from 'typeorm';
 import { AppDataSource } from '../../config/database';
+import { logger } from '../../utils/logger';
 import { IbrHaGroup, type IbrHaGroupStatus } from '../../entities/vRouter/IbrHaGroup';
 import { IbrHaGroupMember, type IbrHaGroupMemberRole } from '../../entities/vRouter/IbrHaGroupMember';
 import { SRv6Tunnel } from '../../entities/vRouter/SRv6Tunnel';
@@ -30,7 +31,9 @@ import {
 import {
   collectHaLiveMembers,
   evaluateHaLiveSteps,
+  evaluateHaLiveVerdict,
   type HaGroupLiveReport,
+  type HaLiveVerdict,
 } from './haGroupInspect';
 import {
   assertNoBlockingDeployDrift,
@@ -51,6 +54,14 @@ import {
 } from './haGroupTunnelMetadata';
 
 const HA_GROUP_ELIGIBLE_ROLES = new Set(['CE', '标准']);
+const haLog = logger.child('IbrHaGroup');
+const VALID_LIVE_VERDICTS = new Set<HaLiveVerdict>([
+  'healthy',
+  'failover_active',
+  'degraded_takeover',
+  'critical',
+  'unknown',
+]);
 
 export class IbrHaGroupError extends Error {
   statusCode: number;
@@ -81,6 +92,7 @@ export type IbrHaGroupMemberView = {
   vrUuid: string;
   name: string | null;
   managementIp: string | null;
+  healthStatus: string | null;
   vrrpPriority: number | null;
 };
 
@@ -98,6 +110,10 @@ export type IbrHaGroupView = {
   configHealthMessage?: string | null;
   configHealthCheckedAt?: string | null;
   memberHealth?: HaMemberHealth[];
+  lastLiveStatus?: HaLiveVerdict | null;
+  lastLiveSummary?: string | null;
+  lastLiveCheckedAt?: string | null;
+  lastLiveReport?: HaGroupLiveReport | null;
 };
 
 export type IbrHaGroupWriteResult = {
@@ -151,6 +167,44 @@ function readVrManagementIpFromCache(data: Record<string, unknown>): string | nu
   const ip = data.management_ip ?? data.managementIp;
   if (ip == null || String(ip).trim() === '') return null;
   return String(ip);
+}
+
+function readVrHealthStatusFromCache(data: Record<string, unknown>): string | null {
+  const status = data.health_status ?? data.healthStatus;
+  if (status == null || String(status).trim() === '') return null;
+  return String(status).trim().toUpperCase();
+}
+
+function parseStoredLiveVerdict(raw: string | null | undefined): HaLiveVerdict | null {
+  const val = String(raw || '').trim() as HaLiveVerdict;
+  return VALID_LIVE_VERDICTS.has(val) ? val : null;
+}
+
+function parseStoredLiveReport(raw: string | null | undefined): HaGroupLiveReport | null {
+  if (!raw?.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as HaGroupLiveReport | null;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray(parsed.steps) &&
+      Array.isArray(parsed.members)
+    ) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function toIsoOrNull(value: Date | string | null | undefined): string | null {
+  if (!value) return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+  const text = String(value).trim();
+  return text || null;
 }
 
 function normalizeUuid(value: unknown): string {
@@ -327,6 +381,7 @@ async function enrichMembers(members: IbrHaGroupMember[]): Promise<IbrHaGroupMem
         {
           name: readVrNameFromCache(data, r.uuid),
           managementIp: readVrManagementIpFromCache(data),
+          healthStatus: readVrHealthStatusFromCache(data),
         },
       ] as const;
     }),
@@ -338,6 +393,7 @@ async function enrichMembers(members: IbrHaGroupMember[]): Promise<IbrHaGroupMem
       vrUuid: m.vrUuid,
       name: map.get(m.vrUuid)?.name ?? null,
       managementIp: map.get(m.vrUuid)?.managementIp ?? null,
+      healthStatus: map.get(m.vrUuid)?.healthStatus ?? null,
       vrrpPriority: m.vrrpPriority ?? null,
     }));
 }
@@ -451,6 +507,14 @@ async function toView(group: IbrHaGroup): Promise<IbrHaGroupView> {
   const members = group.members?.length
     ? group.members
     : await memberRepo().find({ where: { groupId: group.id } });
+  const lastLiveReport = parseStoredLiveReport(group.lastLiveReportJson);
+  const lastLiveStatus =
+    parseStoredLiveVerdict(group.lastLiveStatus) ??
+    parseStoredLiveVerdict(lastLiveReport?.verdict) ??
+    null;
+  const lastLiveSummary = lastLiveReport?.summary ?? null;
+  const lastLiveCheckedAt =
+    toIsoOrNull(group.lastLiveCheckedAt) ?? toIsoOrNull(lastLiveReport?.checkedAt) ?? null;
   return {
     id: group.id,
     name: group.name,
@@ -461,6 +525,10 @@ async function toView(group: IbrHaGroup): Promise<IbrHaGroupView> {
     members: await enrichMembers(members),
     createdAt: group.createdAt.toISOString(),
     updatedAt: group.updatedAt.toISOString(),
+    lastLiveStatus,
+    lastLiveSummary,
+    lastLiveCheckedAt,
+    lastLiveReport,
   };
 }
 
@@ -488,18 +556,41 @@ export const ibrHaGroupService = {
     const { group, intent } = await requireDeployableGroup(id);
     const view = await toView(group);
     const names: Partial<Record<'primary' | 'backup', string | null>> = {};
-    for (const m of view.members) names[m.role] = m.name;
-    const members = await collectHaLiveMembers({ intent, names });
+    const healthStatuses: Partial<Record<'primary' | 'backup', string | null>> = {};
+    for (const m of view.members) {
+      names[m.role] = m.name;
+      healthStatuses[m.role] = m.healthStatus;
+    }
+    const members = await collectHaLiveMembers({ intent, names, healthStatuses });
+    const steps = evaluateHaLiveSteps(members);
+    const { verdict, summary, riskNote } = evaluateHaLiveVerdict(members, steps);
     const side = intent.side || null;
-    return {
+    const checkedAt = new Date().toISOString();
+    const report: HaGroupLiveReport = {
       groupId: group.id,
       name: group.name,
       lifecycleStatus: group.status,
       side,
       members,
-      steps: evaluateHaLiveSteps(members),
-      checkedAt: new Date().toISOString(),
+      steps,
+      checkedAt,
+      verdict,
+      summary,
+      riskNote,
     };
+    // 用原生 UPDATE 落库，避免触发 @UpdateDateColumn 导致 HA 列表排序因巡检而跳变
+    try {
+      await AppDataSource.query(
+        `UPDATE "ibr_ha_group" SET "lastLiveReportJson" = ?, "lastLiveStatus" = ?, "lastLiveCheckedAt" = ? WHERE "id" = ?`,
+        [JSON.stringify(report), verdict, checkedAt, group.id],
+      );
+    } catch (e) {
+      haLog.warn(
+        `保存 HA 组 ${group.id} 巡检结果失败（已返回本次报告）:`,
+        e instanceof Error ? e.message : String(e),
+      );
+    }
+    return report;
   },
 
   async inspectDeployDrift(
@@ -683,6 +774,9 @@ export const ibrHaGroupService = {
         backupUuid: backup?.vrUuid,
       });
       group.vrrpIntentJson = serializeVrrpIntent(validated);
+      group.lastLiveReportJson = null;
+      group.lastLiveStatus = null;
+      group.lastLiveCheckedAt = null;
       // 意图变更后须重新下发，避免界面仍显示「已配置」却未推新策略
       if (group.status === 'configured' || group.status === 'degraded') {
         group.status = 'draft';
@@ -735,11 +829,14 @@ export const ibrHaGroupService = {
           }),
         ),
       );
-      // 成员变更后须重新下发 VRRP
+      // 成员变更后须重新下发 VRRP 并清空上一对成员的历史巡检快照
+      group.lastLiveReportJson = null;
+      group.lastLiveStatus = null;
+      group.lastLiveCheckedAt = null;
       if (group.status === 'configured' || group.status === 'degraded') {
         group.status = 'draft';
-        await gRepo.save(group);
       }
+      await gRepo.save(group);
       const refreshed = await gRepo.findOne({ where: { id }, relations: ['members'] });
       if (!refreshed) throw new IbrHaGroupError('HA 组不存在', 404);
       const tunnelRepo = manager.getRepository(SRv6Tunnel);
