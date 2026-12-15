@@ -64,10 +64,14 @@ function sha256File(filePath) {
   return h.digest('hex');
 }
 
+function readLfBytes(filePath) {
+  return Buffer.from(fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n'), 'utf8');
+}
+
 function computeConsoleDepHash() {
   const h = crypto.createHash('sha256');
-  h.update(fs.readFileSync(path.join(BACKEND_ROOT, 'package-lock.json')));
-  h.update(fs.readFileSync(path.join(FRONTEND_ROOT, 'package-lock.json')));
+  h.update(readLfBytes(path.join(BACKEND_ROOT, 'package-lock.json')));
+  h.update(readLfBytes(path.join(FRONTEND_ROOT, 'package-lock.json')));
   return h.digest('hex');
 }
 

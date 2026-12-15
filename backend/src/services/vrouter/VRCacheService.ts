@@ -246,22 +246,23 @@ export class VRCacheService {
         vrCacheLog.warn('VR1 全量分页后无有效行');
       }
 
-      await repo.clear();
-
-      const entities = rows
-        .map((row: any) => {
-          const id = row.uuid || row.id || row.vm_id;
-          return repo.create({
-            uuid: id,
-            data: JSON.stringify(row),
-          });
-        })
-        .filter((e: any) => !!e.uuid);
-
-      await repo.save(entities);
+      const { sql, rowCount } = buildVrCacheBasicReplaceSql(
+        rows as Array<Record<string, unknown>>,
+      );
+      try {
+        await execSqlite(sql);
+      } catch (err) {
+        try {
+          await runSqlite('ROLLBACK');
+        } catch {
+          /* exec 在 BEGIN 之前失败时没有活动事务 */
+        }
+        throw err;
+      }
+      part.rowCount = rowCount;
       part.ok = true;
       vrCacheLog.info(
-        `VR1 同步完成: 写入 ${entities.length} 条（分页 ${pagesFetched} 次${reportedTotal != null ? `，对端 total=${reportedTotal}` : ''}）`,
+        `VR1 同步完成: 写入 ${rowCount} 条（分页 ${pagesFetched} 次${reportedTotal != null ? `，对端 total=${reportedTotal}` : ''}）`,
       );
       return part;
     } catch (err) {
@@ -452,6 +453,26 @@ function execSqlite(sql: string): Promise<void> {
 
 function sqlLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
+}
+
+/** 整段替换必须在同一次 exec 里，避免列表或巡检读到 DELETE 之后、INSERT 之前的空/半完整 vr_cache_basic。 */
+export function buildVrCacheBasicReplaceSql(rows: Array<Record<string, unknown>>): {
+  sql: string;
+  rowCount: number;
+} {
+  const stamp = new Date().toISOString().replace('T', ' ').replace('Z', '');
+  const inserts: string[] = [];
+  for (const row of rows) {
+    const id = String(row.uuid || row.id || row.vm_id || '').trim();
+    if (!id) continue;
+    inserts.push(
+      `INSERT OR REPLACE INTO "vr_cache_basic" ("uuid", "data", "updated_at") VALUES (${sqlLiteral(id)}, ${sqlLiteral(JSON.stringify(row))}, ${sqlLiteral(stamp)});`,
+    );
+  }
+  const sql = ['BEGIN IMMEDIATE;', 'DELETE FROM "vr_cache_basic";', ...inserts, 'COMMIT;'].join(
+    '\n',
+  );
+  return { sql, rowCount: inserts.length };
 }
 
 /** 整段替换必须在同一次 exec 里，避免列表读到 DELETE 之后、INSERT 之前的空表。 */

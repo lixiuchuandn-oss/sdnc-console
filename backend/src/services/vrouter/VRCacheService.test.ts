@@ -56,6 +56,9 @@ describe('VRCacheService single-flight and fast mode', () => {
         rows = [...entities];
         return entities;
       }),
+      replaceRowsSilently: (entities: Array<Record<string, unknown>>) => {
+        rows = [...entities];
+      },
     };
   };
 
@@ -63,6 +66,7 @@ describe('VRCacheService single-flight and fast mode', () => {
   let extendedRepo: ReturnType<typeof createRepo>;
   let deviceRepo: ReturnType<typeof createRepo>;
   let configRepo: ReturnType<typeof createRepo>;
+  let syncBasicRepoFromExecSql: (sql: string) => void;
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -85,9 +89,27 @@ describe('VRCacheService single-flight and fast mode', () => {
           return createRepo();
       }
     });
+    syncBasicRepoFromExecSql = (sql: string) => {
+      if (!sql.includes('DELETE FROM "vr_cache_basic";')) return;
+      const inserted: Array<Record<string, unknown>> = [];
+      for (const line of sql.split('\n')) {
+        const m = line.match(
+          /^INSERT OR REPLACE INTO "vr_cache_basic" \("uuid", "data", "updated_at"\) VALUES \('((?:[^']|'')*)', '((?:[^']|'')*)', '[^']*'\);$/,
+        );
+        if (!m) continue;
+        inserted.push({
+          uuid: m[1].replace(/''/g, "'"),
+          data: m[2].replace(/''/g, "'"),
+        });
+      }
+      basicRepo.replaceRowsSilently(inserted);
+    };
     AppDataSource.driver.databaseConnection = {
       run: jest.fn((sql: string, cb: (err: Error | null) => void) => cb(null)),
-      exec: jest.fn((sql: string, cb: (err: Error | null) => void) => cb(null)),
+      exec: jest.fn((sql: string, cb: (err: Error | null) => void) => {
+        syncBasicRepoFromExecSql(sql);
+        cb(null);
+      }),
     };
   });
 
@@ -167,7 +189,7 @@ describe('VRCacheService single-flight and fast mode', () => {
     await waitUntil(() => svc.getLastSyncDiagnostics()?.vr2_mode === 'full');
   });
 
-  it('replaces the device mirror in one exec and keeps it when replace fails', async () => {
+  it('replaces basic cache and device mirror atomically and keeps them when replace fails', async () => {
     mockFetchVr1.mockResolvedValue({
       rows: [{ uuid: 'vr-1', name: 'vr-PE1' }],
       bizError: null,
@@ -191,13 +213,23 @@ describe('VRCacheService single-flight and fast mode', () => {
     await svc.syncAll({ mode: 'full' });
 
     expect(run).not.toHaveBeenCalled();
-    expect(exec).toHaveBeenCalledTimes(1);
-    const script = String(exec.mock.calls[0][0]);
-    expect(script.startsWith('BEGIN IMMEDIATE;')).toBe(true);
-    expect(script).toContain('DELETE FROM "vr_cache_device";');
-    expect(script).toContain("o''brien");
-    expect(script.trimEnd().endsWith('COMMIT;')).toBe(true);
+    expect(exec).toHaveBeenCalledTimes(2);
+    const basicScript = String(exec.mock.calls[0][0]);
+    expect(basicScript.startsWith('BEGIN IMMEDIATE;')).toBe(true);
+    expect(basicScript).toContain('DELETE FROM "vr_cache_basic";');
+    expect(basicScript).toContain('INSERT OR REPLACE INTO "vr_cache_basic"');
+    expect(basicScript).toContain('vr-PE1');
+    expect(basicScript.trimEnd().endsWith('COMMIT;')).toBe(true);
+
+    const deviceScript = String(exec.mock.calls[1][0]);
+    expect(deviceScript.startsWith('BEGIN IMMEDIATE;')).toBe(true);
+    expect(deviceScript).toContain('DELETE FROM "vr_cache_device";');
+    expect(deviceScript).toContain("o''brien");
+    expect(deviceScript.trimEnd().endsWith('COMMIT;')).toBe(true);
+    expect(basicRepo.clear).not.toHaveBeenCalled();
     expect(deviceRepo.clear).not.toHaveBeenCalled();
+    expect(svc.getLastSyncDiagnostics()?.vr1.ok).toBe(true);
+    expect(svc.getLastSyncDiagnostics()?.vr1.rowCount).toBe(1);
     expect(svc.getLastSyncDiagnostics()?.device.ok).toBe(true);
     expect(svc.getLastSyncDiagnostics()?.device.rowCount).toBe(1);
     expect(svc.getLastSyncDiagnostics()?.device.cache_cleared_on_failure).toBeUndefined();
@@ -206,7 +238,8 @@ describe('VRCacheService single-flight and fast mode', () => {
     exec.mockClear();
     configRepo.find.mockRejectedValueOnce(new Error('db locked'));
     await svc.syncAll({ mode: 'full' });
-    expect(exec).not.toHaveBeenCalled();
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(String(exec.mock.calls[0][0])).toContain('DELETE FROM "vr_cache_basic";');
     expect(run).not.toHaveBeenCalled();
     expect(deviceRepo.clear).not.toHaveBeenCalled();
     expect(svc.getLastSyncDiagnostics()?.device.ok).toBe(false);
@@ -215,14 +248,32 @@ describe('VRCacheService single-flight and fast mode', () => {
     run.mockClear();
     exec.mockClear();
     configRepo.find.mockResolvedValue([{ uuid: 'vr-1', name: 'vr-PE1' }]);
-    exec.mockImplementationOnce((_sql: string, cb: (err: Error | null) => void) => {
-      cb(new Error('exec failed'));
+    exec.mockImplementation((sql: string, cb: (err: Error | null) => void) => {
+      if (sql.includes('vr_cache_device')) {
+        cb(new Error('exec failed'));
+        return;
+      }
+      syncBasicRepoFromExecSql(sql);
+      cb(null);
     });
     await svc.syncAll({ mode: 'full' });
-    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledTimes(2);
     expect(run).toHaveBeenCalledWith('ROLLBACK', expect.any(Function));
     expect(deviceRepo.clear).not.toHaveBeenCalled();
     expect(svc.getLastSyncDiagnostics()?.device.ok).toBe(false);
     expect(svc.getLastSyncDiagnostics()?.device.cache_cleared_on_failure).toBeUndefined();
+
+    run.mockClear();
+    exec.mockClear();
+    exec.mockImplementation((sql: string, cb: (err: Error | null) => void) => {
+      if (sql.includes('vr_cache_basic')) {
+        cb(new Error('basic exec failed'));
+        return;
+      }
+      cb(null);
+    });
+    await svc.syncAll({ mode: 'full' });
+    expect(run).toHaveBeenCalledWith('ROLLBACK', expect.any(Function));
+    expect(svc.getLastSyncDiagnostics()?.vr1.ok).toBe(false);
   });
 });

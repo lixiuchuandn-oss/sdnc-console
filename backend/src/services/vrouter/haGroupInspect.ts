@@ -268,11 +268,25 @@ export function snapshotFromVrrpPayload(options: {
   };
 }
 
+/** 按「意图主/意图备 名称（uuid）」格式化成员展示；无名称或名称等于 uuid 时只保留 uuid，避免重复。 */
+export function formatHaMemberLabel(
+  m: Pick<HaLiveMemberSnapshot, 'role' | 'name' | 'vrUuid'> | undefined,
+): string {
+  if (!m) return '—';
+  const roleText = m.role === 'primary' ? '意图主' : '意图备';
+  const uuid = String(m.vrUuid || '').trim();
+  const rawName = String(m.name || '').trim();
+  const displayName = rawName && rawName !== uuid ? rawName : '';
+  if (displayName && uuid) return `${roleText} ${displayName}（${uuid}）`;
+  if (displayName) return `${roleText} ${displayName}`;
+  if (uuid) return `${roleText} ${uuid}`;
+  return roleText;
+}
+
 export function evaluateHaLiveSteps(members: HaLiveMemberSnapshot[]): HaLiveStep[] {
   const primary = members.find((m) => m.role === 'primary');
   const backup = members.find((m) => m.role === 'backup');
-  const label = (m: HaLiveMemberSnapshot | undefined) =>
-    m ? `${m.role === 'primary' ? '意图主' : '意图备'} ${m.name || m.vrUuid}` : '—';
+  const label = formatHaMemberLabel;
 
   const roleStep = (): HaLiveStep => {
     if (!primary?.reachable) {

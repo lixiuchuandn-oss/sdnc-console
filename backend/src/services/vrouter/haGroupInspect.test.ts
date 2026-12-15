@@ -1,5 +1,6 @@
 import {
   evaluateHaLiveSteps,
+  formatHaMemberLabel,
   ownedVrrpIdsForMember,
   snapshotFromVrrpPayload,
   type HaLiveMemberSnapshot,
@@ -280,8 +281,11 @@ VRRP Sync Group = 1, MASTER
       }),
     ]);
     expect(steps.find((s) => s.key === 'role')?.status).toBe('pass');
+    expect(steps.find((s) => s.key === 'role')?.message).toBe(
+      '意图备 CE4（vr-b） = MASTER，意图主 CE3（vr-a） = BACKUP',
+    );
     expect(steps.find((s) => s.key === 'vip')?.status).toBe('pass');
-    expect(steps.find((s) => s.key === 'vip')?.message).toMatch(/意图备 CE4/);
+    expect(steps.find((s) => s.key === 'vip')?.message).toMatch(/意图备 CE4（vr-b）/);
   });
 
   it('fails split-brain two MASTER', () => {
@@ -405,9 +409,9 @@ VRRP Instance = 1
       }),
     ]);
     expect(steps.find((s) => s.key === 'role')?.status).toBe('fail');
-    expect(steps.find((s) => s.key === 'role')?.message).toMatch(/show vrrp instances/);
+    expect(steps.find((s) => s.key === 'role')?.message).toMatch(/意图主 CE1（vr-a） 未读到 show vrrp instances/);
     expect(steps.find((s) => s.key === 'vip')?.status).toBe('fail');
-    expect(steps.find((s) => s.key === 'vip')?.message).toMatch(/show vrrp instances/);
+    expect(steps.find((s) => s.key === 'vip')?.message).toMatch(/意图主 CE1（vr-a） 未读到 show vrrp instances/);
     expect(steps.find((s) => s.key === 'track')?.status).toBe('pass');
   });
 
@@ -438,5 +442,26 @@ VRRP Instance = 1
     expect(snap.state).toBe('BACKUP');
     expect(snap.vipInstalled).toBe(false);
     expect(snap.trackStatus).toBe('FAULT');
+  });
+
+  it('formats HA member label as name(uuid) without duplicating uuid', () => {
+    expect(
+      formatHaMemberLabel({ role: 'primary', name: 'vr-CE3', vrUuid: '787870796992049685' }),
+    ).toBe('意图主 vr-CE3（787870796992049685）');
+    expect(
+      formatHaMemberLabel({ role: 'primary', name: null, vrUuid: '787870796992049685' }),
+    ).toBe('意图主 787870796992049685');
+    expect(
+      formatHaMemberLabel({ role: 'primary', name: '', vrUuid: '787870796992049685' }),
+    ).toBe('意图主 787870796992049685');
+    expect(
+      formatHaMemberLabel({
+        role: 'primary',
+        name: '787870796992049685',
+        vrUuid: '787870796992049685',
+      }),
+    ).toBe('意图主 787870796992049685');
+    expect(formatHaMemberLabel({ role: 'backup', name: 'vr-CE4', vrUuid: '' })).toBe('意图备 vr-CE4');
+    expect(formatHaMemberLabel(undefined)).toBe('—');
   });
 });

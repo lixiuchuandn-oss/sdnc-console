@@ -16,6 +16,11 @@ import {
 } from '../../../../services/ibrHaGroupApi';
 import { getApiErrorMessage } from '../../../../services/api';
 import { readSideFromIntent, sideLabel } from './haGroupWizardLib';
+import {
+  enrichHaLiveStepMessage,
+  formatIbrNameWithUuid,
+  pickEffectiveIbrName,
+} from './haGroupLiveFormat';
 import './HaHealthCheckModal.css';
 
 type UiStatus = 'wait' | 'process' | 'finish' | 'error' | 'skip';
@@ -100,11 +105,15 @@ function memberByRole(
   group: IbrHaGroup | null,
   report: IbrHaGroupLiveReport | null,
   role: 'primary' | 'backup',
-): { name: string; live?: IbrHaGroupLiveMember } {
+): { name: string; uuid: string; displayName: string; live?: IbrHaGroupLiveMember } {
   const live = report?.members.find((m) => m.role === role);
   const catalog = group?.members.find((m) => m.role === role);
+  const uuid = String(live?.vrUuid || catalog?.vrUuid || '').trim();
+  const name = pickEffectiveIbrName(live?.name, catalog?.name, uuid);
   return {
-    name: live?.name || catalog?.name || catalog?.vrUuid || live?.vrUuid || '—',
+    name,
+    uuid,
+    displayName: formatIbrNameWithUuid(name, uuid),
     live,
   };
 }
@@ -183,12 +192,17 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
       if (runSeq.current !== seq) return;
       setReport(nextReport);
 
+      const hints = (['primary', 'backup'] as const).map((role) => {
+        const info = memberByRole(group, nextReport, role);
+        return { role, vrUuid: info.uuid, name: info.name };
+      });
       const mapped: UiStep[] = INITIAL_STEPS.map((base) => {
         const step = nextReport.steps.find((s) => s.key === base.key);
         if (!step) return { ...base, status: 'wait', description: '无结果' };
-        if (step.status === 'pass') return { ...base, status: 'finish', description: step.message };
-        if (step.status === 'fail') return { ...base, status: 'error', description: step.message };
-        return { ...base, status: 'skip', description: step.message };
+        const description = enrichHaLiveStepMessage(step.message, hints);
+        if (step.status === 'pass') return { ...base, status: 'finish', description };
+        if (step.status === 'fail') return { ...base, status: 'error', description };
+        return { ...base, status: 'skip', description };
       });
 
       for (let i = 0; i < mapped.length; i += 1) {
@@ -285,7 +299,7 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
           <p className="ha-live-section-label">成员实时状态</p>
           <div className="ha-live-members">
             {members.map((slot) => {
-              const { name, live } = memberByRole(group, report, slot.role);
+              const { name, uuid, displayName, live } = memberByRole(group, report, slot.role);
               const state = String(live?.state || '').toUpperCase();
               const track = trackLabel(live?.trackStatus);
               const down = Boolean(live && !live.reachable);
@@ -296,8 +310,15 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose }) => {
                   className={`ha-live-member${down ? ' is-down' : master ? ' is-master' : ''}`}
                 >
                   <div className="ha-live-member-role">{slot.intentLabel}</div>
-                  <div className="ha-live-member-name" title={live?.vrUuid || name}>
-                    {name}
+                  <div className="ha-live-member-name" title={displayName}>
+                    {name && uuid ? (
+                      <>
+                        <span>{name}</span>
+                        <span className="ha-live-member-uuid">（{uuid}）</span>
+                      </>
+                    ) : (
+                      displayName
+                    )}
                   </div>
                   <div className="ha-live-member-facts">
                     <div className="ha-live-fact">

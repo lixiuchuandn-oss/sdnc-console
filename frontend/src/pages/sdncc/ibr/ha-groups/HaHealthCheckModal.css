@@ -196,6 +196,12 @@
   text-overflow: ellipsis;
 }
 
+.ha-live-member-uuid {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--ha-muted);
+}
+
 .ha-live-member-facts {
   margin-top: 10px;
   display: flex;
