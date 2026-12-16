@@ -89,20 +89,43 @@ export function hasRawDiagnosticNoise(text: string): boolean {
   );
 }
 
+const PROBE_ERR_VBRAS_DOWN = '数据面服务（vbras）未运行';
+const PROBE_ERR_KONFD_DOWN = '控制面服务（konfd）未运行';
+const PROBE_ERR_NO_MGMT_IP = '未上报管理口 IP';
+const PROBE_ERR_TIMEOUT = '设备探测超时';
+const PROBE_ERR_MGMT_UNREACHABLE = '设备管理口不可达';
+
+const CE_PING_BLOCKING_ERRORS = new Set<string>([
+  PROBE_ERR_VBRAS_DOWN,
+  PROBE_ERR_KONFD_DOWN,
+  PROBE_ERR_NO_MGMT_IP,
+  PROBE_ERR_TIMEOUT,
+  PROBE_ERR_MGMT_UNREACHABLE,
+]);
+
+/** 源端 CE 实时探测已确认无法经数据面发包或不可达时，返回可读的跳过说明；否则返回 null。 */
+export function formatCePingBlockedDetail(
+  sourceProbeError: string | null | undefined,
+): string | null {
+  const reason = String(sourceProbeError ?? '').trim();
+  if (!reason || !CE_PING_BLOCKING_ERRORS.has(reason)) return null;
+  return `源端${reason}，未发起探测`;
+}
+
 export function formatSrv6ProbeError(raw: unknown, kind: 'probe' | 'ping' = 'probe'): string {
   const fallback = kind === 'ping' ? 'Ping 探测失败' : '读取设备状态失败';
   const text = String(raw ?? '').trim();
   if (!text) return fallback;
 
   if (isVbrasDownText(text)) {
-    return '数据面服务（vbras）未运行';
+    return PROBE_ERR_VBRAS_DOWN;
   }
   if (
     /konfd\.socket['"`\s):,-]*(?:Connection refused|No such file|Cannot connect)|failed to connect.*konfd\.socket/i.test(
       text,
     )
   ) {
-    return '控制面服务（konfd）未运行';
+    return PROBE_ERR_KONFD_DOWN;
   }
   if (
     /Exiting:\s*failed to connect to any daemons|Is the bgpd daemon running|Can't connect to .*bgpd|vtysh.*(?:failed|not found)/i.test(
@@ -112,17 +135,17 @@ export function formatSrv6ProbeError(raw: unknown, kind: 'probe' | 'ping' = 'pro
     return 'BGP 服务未运行';
   }
   if (/尚未上报管理口\s*IP/i.test(text)) {
-    return '未上报管理口 IP';
+    return PROBE_ERR_NO_MGMT_IP;
   }
   if (
     /无法连接设备\s*local-web[\s\S]*(?:ETIMEDOUT|timeout)|ETIMEDOUT|timeout of \d+\s*ms exceeded|\btimed?\s*out\b/i.test(
       text,
     )
   ) {
-    return '设备探测超时';
+    return PROBE_ERR_TIMEOUT;
   }
   if (/无法连接设备\s*local-web|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ENETUNREACH/i.test(text)) {
-    return '设备管理口不可达';
+    return PROBE_ERR_MGMT_UNREACHABLE;
   }
   if (/尚未提供北向 API|未提供 ping 接口|返回了前端页面/i.test(text)) {
     return '设备 Console 版本不支持该接口';
@@ -305,7 +328,7 @@ export function evaluateSrv6HealthVerdict(
 const tunnelRepo = () => AppDataSource.getRepository(SRv6Tunnel);
 const vrRepo = () => AppDataSource.getRepository(VRConfig);
 
-type ExpectNeighbor = {
+export type ExpectNeighbor = {
   slot: 'peA' | 'peB' | 'ceA' | 'ceB';
   vrUuid: string;
   remoteIp: string;
@@ -444,9 +467,9 @@ export function findLiveNeighbor<T extends { neighbor?: string; state?: string |
   return matches.find((r) => isBgpSessionUp(r.state)) ?? matches[0];
 }
 
-async function loadBgpRows(
-  vrUuid: string,
-): Promise<{ ok: true; rows: IbrBgpNeighborRow[] } | { ok: false; error: string }> {
+export type BgpProbeResult = { ok: true; rows: IbrBgpNeighborRow[] } | { ok: false; error: string };
+
+async function loadBgpRows(vrUuid: string): Promise<BgpProbeResult> {
   try {
     const managementIp = await ibrLocalWebClient.getManagementIpForVr(vrUuid);
     const data = await ibrLocalWebClient.getForwardingBgpSummary(managementIp);
@@ -468,9 +491,41 @@ async function loadBgpRows(
   }
 }
 
-async function evaluateNeighborGroup(
+/**
+ * 在同一次巡检内复用 `privateBgp` 对各 VR 的实时探测 Promise：
+ * - 仅对在 `privateExpectations` 中出现的 VR 复用结果；
+ * - 无论 `evaluateNeighborGroup` 与 `evaluateCeReach` 谁先调用，同一 VR 只触发一次实时探测；
+ * - 未出现在 `privateExpectations` 中的 VR 直接返回 null（由 `evaluateCeReach` 回退正常 ping）。
+ */
+export function createPrivateBgpProbeReuse(
+  privateExpectations: ReadonlyArray<Pick<ExpectNeighbor, 'vrUuid'>>,
+  loadRows: (vrUuid: string) => Promise<BgpProbeResult> = loadBgpRows,
+): {
+  loadPrivateBgpRows: (vrUuid: string) => Promise<BgpProbeResult>;
+  getSourceProbeError: (vrUuid: string) => Promise<string | null>;
+} {
+  const privateBgpVrs = new Set(privateExpectations.map((e) => e.vrUuid));
+  const cache = new Map<string, Promise<BgpProbeResult>>();
+  const loadPrivateBgpRows = (vrUuid: string): Promise<BgpProbeResult> => {
+    let pending = cache.get(vrUuid);
+    if (!pending) {
+      pending = loadRows(vrUuid);
+      cache.set(vrUuid, pending);
+    }
+    return pending;
+  };
+  const getSourceProbeError = async (vrUuid: string): Promise<string | null> => {
+    if (!privateBgpVrs.has(vrUuid)) return null;
+    const probe = await loadPrivateBgpRows(vrUuid);
+    return probe.ok ? null : probe.error;
+  };
+  return { loadPrivateBgpRows, getSourceProbeError };
+}
+
+export async function evaluateNeighborGroup(
   expectations: ExpectNeighbor[],
   label: 'public' | 'private',
+  loadRows: (vrUuid: string) => Promise<BgpProbeResult> = loadBgpRows,
 ): Promise<Srv6HealthStep> {
   const key: Srv6HealthStepKey = label === 'public' ? 'bgp' : 'privateBgp';
   if (!expectations.length) {
@@ -496,7 +551,7 @@ async function evaluateNeighborGroup(
 
   await Promise.all(
     [...byVr.entries()].map(async ([vrUuid, exps]) => {
-      const live = await loadBgpRows(vrUuid);
+      const live = await loadRows(vrUuid);
       if (!live.ok) {
         for (const e of exps) {
           fails.push(`${e.slot} → ${e.remoteIp}：${live.error}`);
@@ -711,7 +766,7 @@ async function pingOnce(
 }
 
 async function resolveCeLanIpv4(
-  tunnel: SRv6Tunnel,
+  tunnel: Pick<SRv6Tunnel, 'endpointFingerprint'>,
   slot: 'ceA' | 'ceB',
   vrUuid: string,
 ): Promise<string> {
@@ -726,7 +781,15 @@ async function resolveCeLanIpv4(
   return String(computeCeFingerprint(cfg).lanIpv4 || '').trim();
 }
 
-async function evaluateCeReach(tunnel: SRv6Tunnel): Promise<Srv6HealthStep> {
+export type CeReachOptions = {
+  getSourceProbeError?: (vrUuid: string) => Promise<string | null> | string | null;
+  ping?: (fromVrUuid: string, targetIp: string) => Promise<{ ok: boolean; detail: string }>;
+};
+
+export async function evaluateCeReach(
+  tunnel: Pick<SRv6Tunnel, 'ceA' | 'ceB' | 'endpointFingerprint'>,
+  options?: CeReachOptions,
+): Promise<Srv6HealthStep> {
   const ceA = String(tunnel.ceA || '').trim();
   const ceB = String(tunnel.ceB || '').trim();
   if (!ceA || !ceB) {
@@ -749,7 +812,22 @@ async function evaluateCeReach(tunnel: SRv6Tunnel): Promise<Srv6HealthStep> {
     };
   }
 
-  const [a2b, b2a] = await Promise.all([pingOnce(ceA, ipB), pingOnce(ceB, ipA)]);
+  const pingFn = options?.ping ?? pingOnce;
+  const checkDirection = async (
+    fromVrUuid: string,
+    targetIp: string,
+  ): Promise<{ ok: boolean; detail: string }> => {
+    const sourceError = options?.getSourceProbeError
+      ? await options.getSourceProbeError(fromVrUuid)
+      : null;
+    const blocked = formatCePingBlockedDetail(sourceError);
+    if (blocked) {
+      return { ok: false, detail: blocked };
+    }
+    return pingFn(fromVrUuid, targetIp);
+  };
+
+  const [a2b, b2a] = await Promise.all([checkDirection(ceA, ipB), checkDirection(ceB, ipA)]);
   if (a2b.ok && b2a.ok) {
     return {
       key: 'ceReach',
@@ -814,12 +892,13 @@ export async function buildSrv6TunnelHealth(tunnelId: string): Promise<Srv6Tunne
   );
 
   const expected = collectExpectedNeighbors({ tunnel, publicBgpIndexBySlot });
+  const { loadPrivateBgpRows, getSourceProbeError } = createPrivateBgpProbeReuse(expected.private);
 
   const [bgpStep, privateStep, dataplaneStep, ceReachStep] = await Promise.all([
     evaluateNeighborGroup(expected.public, 'public'),
-    evaluateNeighborGroup(expected.private, 'private'),
+    evaluateNeighborGroup(expected.private, 'private', loadPrivateBgpRows),
     evaluateDataplane(tunnel),
-    evaluateCeReach(tunnel),
+    evaluateCeReach(tunnel, { getSourceProbeError }),
   ]);
 
   const steps: Srv6HealthStep[] = [bgpStep, privateStep, dataplaneStep, ceReachStep];

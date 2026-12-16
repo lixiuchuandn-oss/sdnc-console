@@ -1,8 +1,12 @@
 import {
   collectExpectedNeighbors,
   collectExpectedSidRoutes,
+  createPrivateBgpProbeReuse,
+  evaluateCeReach,
+  evaluateNeighborGroup,
   evaluateSrv6HealthVerdict,
   findLiveNeighbor,
+  formatCePingBlockedDetail,
   formatSrv6PingFailure,
   formatSrv6ProbeError,
   isBgpSessionUp,
@@ -12,6 +16,7 @@ import {
   sanitizeSrv6HealthReport,
   sanitizeSrv6StepMessage,
   sidRoutePresentInLive,
+  type BgpProbeResult,
 } from './srv6.health';
 
 describe('srv6.health helpers', () => {
@@ -316,5 +321,172 @@ describe('srv6.health helpers', () => {
       steps: [{ key: 'bgp', status: 'pass', message: 'BGP 公网邻居均已 Established（2）' }],
     });
     expect(cleanReport.summary).toBe('全部通过');
+  });
+
+  test('formatCePingBlockedDetail classifies blocking probe errors vs non-blocking errors', () => {
+    const blockingErrors = [
+      '数据面服务（vbras）未运行',
+      '控制面服务（konfd）未运行',
+      '设备管理口不可达',
+      '设备探测超时',
+      '未上报管理口 IP',
+    ];
+    for (const err of blockingErrors) {
+      expect(formatCePingBlockedDetail(err)).toBe(`源端${err}，未发起探测`);
+    }
+
+    const mapped = formatSrv6ProbeError(
+      "clib_socket_init: connect '/run/vbras/cli.sock': Connection refused",
+    );
+    expect(formatCePingBlockedDetail(mapped)).toBe(
+      '源端数据面服务（vbras）未运行，未发起探测',
+    );
+
+    const nonBlockingErrors: Array<string | null | undefined> = [
+      'BGP 服务未运行',
+      '设备鉴权失败',
+      '设备暂不支持该巡检接口',
+      '设备接口返回异常',
+      '设备命令执行失败',
+      null,
+      undefined,
+      '',
+    ];
+    for (const err of nonBlockingErrors) {
+      expect(formatCePingBlockedDetail(err)).toBeNull();
+    }
+  });
+
+  test('evaluateCeReach skips ping only for blocked source CE and keeps fail status', async () => {
+    const tunnel = {
+      ceA: 'ce-a',
+      ceB: 'ce-b',
+      endpointFingerprint: {
+        ceA: { lanIpv4: '12.1.1.1' },
+        ceB: { lanIpv4: '34.1.1.3' },
+      },
+    };
+
+    const pingBothBlocked = jest.fn(async () => ({ ok: true, detail: 'unreachable' }));
+    const bothBlockedStep = await evaluateCeReach(tunnel, {
+      getSourceProbeError: async () => '数据面服务（vbras）未运行',
+      ping: pingBothBlocked,
+    });
+    expect(pingBothBlocked).not.toHaveBeenCalled();
+    expect(bothBlockedStep).toEqual({
+      key: 'ceReach',
+      status: 'fail',
+      message:
+        'CE A → CE B LAN 34.1.1.3：源端数据面服务（vbras）未运行，未发起探测；CE B → CE A LAN 12.1.1.1：源端数据面服务（vbras）未运行，未发起探测',
+    });
+    expect(evaluateSrv6HealthVerdict([bothBlockedStep]).verdict).toBe('critical');
+    expect(sanitizeSrv6StepMessage(bothBlockedStep.message, 'ceReach')).toBe(
+      bothBlockedStep.message,
+    );
+
+    const pingOneBlockedFail = jest.fn(async () => ({
+      ok: false,
+      detail: '不可达（发 3 收 0，丢包 100%）',
+    }));
+    const oneBlockedFailStep = await evaluateCeReach(tunnel, {
+      getSourceProbeError: async (vrUuid) =>
+        vrUuid === 'ce-b' ? '数据面服务（vbras）未运行' : null,
+      ping: pingOneBlockedFail,
+    });
+    expect(pingOneBlockedFail).toHaveBeenCalledTimes(1);
+    expect(pingOneBlockedFail).toHaveBeenCalledWith('ce-a', '34.1.1.3');
+    expect(oneBlockedFailStep.status).toBe('fail');
+    expect(oneBlockedFailStep.message).toContain(
+      'CE A → CE B LAN 34.1.1.3：不可达（发 3 收 0，丢包 100%）',
+    );
+    expect(oneBlockedFailStep.message).toContain(
+      'CE B → CE A LAN 12.1.1.1：源端数据面服务（vbras）未运行，未发起探测',
+    );
+
+    const pingOneBlockedPass = jest.fn(async () => ({
+      ok: true,
+      detail: '34.1.1.3 可达，丢包 0%',
+    }));
+    const oneBlockedPassStep = await evaluateCeReach(tunnel, {
+      getSourceProbeError: async (vrUuid) =>
+        vrUuid === 'ce-b' ? '数据面服务（vbras）未运行' : null,
+      ping: pingOneBlockedPass,
+    });
+    expect(pingOneBlockedPass).toHaveBeenCalledTimes(1);
+    expect(pingOneBlockedPass).toHaveBeenCalledWith('ce-a', '34.1.1.3');
+    expect(oneBlockedPassStep).toEqual({
+      key: 'ceReach',
+      status: 'fail',
+      message: 'CE B → CE A LAN 12.1.1.1：源端数据面服务（vbras）未运行，未发起探测',
+    });
+
+    const pingNonBlocking = jest.fn(async (_from: string, target: string) => ({
+      ok: true,
+      detail: `${target} 可达，丢包 0%`,
+    }));
+    const nonBlockingStep = await evaluateCeReach(tunnel, {
+      getSourceProbeError: async (vrUuid) =>
+        vrUuid === 'ce-a' ? 'BGP 服务未运行' : null,
+      ping: pingNonBlocking,
+    });
+    expect(pingNonBlocking).toHaveBeenCalledTimes(2);
+    expect(nonBlockingStep.status).toBe('pass');
+
+    const pingRecovered = jest.fn(async (_from: string, target: string) => ({
+      ok: true,
+      detail: `${target} 可达，丢包 0%`,
+    }));
+    const recoveredStep = await evaluateCeReach(tunnel, {
+      getSourceProbeError: async () => null,
+      ping: pingRecovered,
+    });
+    expect(pingRecovered).toHaveBeenCalledTimes(2);
+    expect(recoveredStep.status).toBe('pass');
+  });
+
+  test('createPrivateBgpProbeReuse deduplicates concurrent probes and falls back when VR absent', async () => {
+    const tunnel = {
+      ceA: 'ce-a',
+      ceB: 'ce-b',
+      endpointFingerprint: {
+        ceA: { lanIpv4: '12.1.1.1' },
+        ceB: { lanIpv4: '34.1.1.3' },
+      },
+    };
+    const privateExpectations = [
+      { slot: 'ceA' as const, vrUuid: 'ce-a', remoteIp: '11.1.1.1', kind: 'private' as const },
+    ];
+    const loadRows = jest.fn(
+      async (_vrUuid: string): Promise<BgpProbeResult> => ({
+        ok: false,
+        error: '数据面服务（vbras）未运行',
+      }),
+    );
+    const ping = jest.fn(async () => ({
+      ok: false,
+      detail: '不可达（发 3 收 0，丢包 100%）',
+    }));
+
+    const { loadPrivateBgpRows, getSourceProbeError } = createPrivateBgpProbeReuse(
+      privateExpectations,
+      loadRows,
+    );
+
+    const [ceReachStep, privateStep] = await Promise.all([
+      evaluateCeReach(tunnel, { getSourceProbeError, ping }),
+      evaluateNeighborGroup(privateExpectations, 'private', loadPrivateBgpRows),
+    ]);
+
+    expect(loadRows).toHaveBeenCalledTimes(1);
+    expect(loadRows).toHaveBeenCalledWith('ce-a');
+    expect(loadRows).not.toHaveBeenCalledWith('ce-b');
+    expect(ping).toHaveBeenCalledTimes(1);
+    expect(ping).not.toHaveBeenCalledWith('ce-a', expect.anything());
+    expect(ping).toHaveBeenCalledWith('ce-b', '12.1.1.1');
+    expect(privateStep.status).toBe('fail');
+    expect(ceReachStep.status).toBe('fail');
+    expect(ceReachStep.message).toContain(
+      'CE A → CE B LAN 34.1.1.3：源端数据面服务（vbras）未运行，未发起探测',
+    );
   });
 });
