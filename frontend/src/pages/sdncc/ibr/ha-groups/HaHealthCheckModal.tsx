@@ -528,7 +528,7 @@ const HaHealthCheckModal: React.FC<Props> = ({ open, group, onClose, onReportUpd
                         ? 'success'
                         : 'normal'
               }
-              showInfo={!running}
+              showInfo={false}
               strokeColor={
                 failCount > 0 && done
                   ? '#f53f3f'

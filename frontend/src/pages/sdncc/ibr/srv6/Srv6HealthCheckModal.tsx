@@ -12,7 +12,6 @@ import {
 } from '@ant-design/icons';
 import type {
   Srv6EndpointRuntime,
-  Srv6HaSlotRuntime,
   Srv6HealthVerdict,
   Srv6TunnelHealthReport,
   Srv6TunnelTrafficSnapshot,
@@ -24,7 +23,7 @@ import {
   pickEffectiveIbrName,
 } from '../ha-groups/haGroupLiveFormat';
 import {
-  evaluateCeHaDisplay,
+  formatSrv6DisplayText,
   formatTrafficSnapshotLines,
   inferSrv6HealthVerdict,
 } from './srv6LiveFormat';
@@ -54,7 +53,6 @@ type TunnelLite = {
   lastHealthReport?: Srv6TunnelHealthReport | null;
   lastTrafficSnapshot?: Srv6TunnelTrafficSnapshot | null;
   endpointRuntime?: Partial<Record<'peA' | 'peB' | 'ceA' | 'ceB', Srv6EndpointRuntime>>;
-  haRuntime?: { ceA?: Srv6HaSlotRuntime | null; ceB?: Srv6HaSlotRuntime | null };
 };
 
 type Props = {
@@ -111,10 +109,11 @@ function mapReportToUiSteps(nextReport: Srv6TunnelHealthReport): Srv6HealthUiSte
   return INITIAL_STEPS.map((base) => {
     const step = nextReport.steps.find((s) => s.key === base.key);
     if (!step) return { ...base, status: 'wait', description: '无结果' };
-    if (step.status === 'pass') return { ...base, status: 'finish', description: step.message };
-    if (step.status === 'warn') return { ...base, status: 'warn', description: step.message };
-    if (step.status === 'fail') return { ...base, status: 'error', description: step.message };
-    return { ...base, status: 'skip', description: step.message };
+    const messageText = formatSrv6DisplayText(step.message, 400);
+    if (step.status === 'pass') return { ...base, status: 'finish', description: messageText };
+    if (step.status === 'warn') return { ...base, status: 'warn', description: messageText };
+    if (step.status === 'fail') return { ...base, status: 'error', description: messageText };
+    return { ...base, status: 'skip', description: messageText };
   });
 }
 
@@ -161,15 +160,6 @@ export const Srv6HealthCheckModal: React.FC<Props> = ({
     () => (done && report ? inferSrv6HealthVerdict(report) : null),
     [done, report],
   );
-  const haAlertContexts = useMemo(() => {
-    const out: Array<{ slot: 'CE-A' | 'CE-B'; ha: Srv6HaSlotRuntime }> = [];
-    if (tunnel?.haRuntime?.ceA) out.push({ slot: 'CE-A', ha: tunnel.haRuntime.ceA });
-    if (tunnel?.haRuntime?.ceB) out.push({ slot: 'CE-B', ha: tunnel.haRuntime.ceB });
-    return out.filter((item) => {
-      const s = item.ha.lastLiveStatus;
-      return s === 'degraded_takeover' || s === 'failover_active' || s === 'critical';
-    });
-  }, [tunnel?.haRuntime]);
 
   const scoreTone = useMemo(() => {
     if (running) return 'is-run';
@@ -258,7 +248,7 @@ export const Srv6HealthCheckModal: React.FC<Props> = ({
       else message.success('巡检完成：全部通过');
     } catch (e: any) {
       if (runSeq.current !== seq) return;
-      const errMsg = e?.message || '巡检请求失败';
+      const errMsg = formatSrv6DisplayText(e?.message, 120) || '巡检请求失败';
       message.error(`巡检失败：${errMsg}`);
       setSteps(INITIAL_STEPS.map((s) => ({ ...s, status: 'error', description: errMsg })));
     } finally {
@@ -293,7 +283,7 @@ export const Srv6HealthCheckModal: React.FC<Props> = ({
             : tunnel?.status || '创建中';
 
   const isStale = Boolean(done && report?.checkedAt && isHaLiveSnapshotStale(report.checkedAt));
-  const summaryText = report?.summary || '';
+  const summaryText = formatSrv6DisplayText(report?.summary, 160);
   const hasWarnTone =
     done &&
     failCount === 0 &&
@@ -365,24 +355,6 @@ export const Srv6HealthCheckModal: React.FC<Props> = ({
             </div>
           ) : null}
 
-          {haAlertContexts.length > 0 ? (
-            <div className="srv6-health-ha-note">
-              <ExclamationCircleFilled style={{ marginTop: 2, flex: '0 0 auto' }} />
-              <div>
-                {haAlertContexts.map(({ slot, ha }) => {
-                  const disp = evaluateCeHaDisplay(ha);
-                  return (
-                    <div key={slot}>
-                      <strong>{slot} HA 上下文：</strong>
-                      {disp?.tagText || ha.haGroupName}
-                      {ha.lastLiveSummary ? ` — ${ha.lastLiveSummary}` : ''}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-
           <p className="srv6-health-section-label">端点</p>
           <div className="srv6-health-endpoints">
             {endpoints.map((ep) => {
@@ -393,18 +365,10 @@ export const Srv6HealthCheckModal: React.FC<Props> = ({
               const displayTitle = formatIbrNameWithUuid(cleanName, uuid);
               const rt = tunnel?.endpointRuntime?.[ep.slot];
               const isOffline = String(rt?.healthStatus || '').toUpperCase() === 'OFFLINE';
-              const ceHa =
-                ep.slot === 'ceA'
-                  ? tunnel?.haRuntime?.ceA
-                  : ep.slot === 'ceB'
-                    ? tunnel?.haRuntime?.ceB
-                    : null;
-              const ceHaDisp = ceHa ? evaluateCeHaDisplay(ceHa) : null;
-              const haWarn = ceHaDisp && ceHaDisp.kind !== 'none';
               return (
                 <div
                   key={ep.role}
-                  className={`srv6-health-endpoint${isOffline ? ' is-down' : haWarn ? ' is-warn' : ''}`}
+                  className={`srv6-health-endpoint${isOffline ? ' is-down' : ''}`}
                   title={displayTitle}
                 >
                   <div className="srv6-health-endpoint-head">
@@ -416,14 +380,6 @@ export const Srv6HealthCheckModal: React.FC<Props> = ({
                           style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: '15px', padding: '0 4px' }}
                         >
                           OFFLINE
-                        </Tag>
-                      ) : null}
-                      {ceHaDisp ? (
-                        <Tag
-                          color={ceHaDisp.tagColor}
-                          style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: '15px', padding: '0 4px' }}
-                        >
-                          {ceHaDisp.tagText}
                         </Tag>
                       ) : null}
                     </span>
@@ -464,7 +420,7 @@ export const Srv6HealthCheckModal: React.FC<Props> = ({
                         ? 'success'
                         : 'normal'
               }
-              showInfo={!running}
+              showInfo={false}
               strokeColor={
                 failCount > 0 && done
                   ? '#f53f3f'

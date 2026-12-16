@@ -1,27 +1,11 @@
-import type { Srv6HaSlotRuntime } from '../../../../services/api';
 import {
-  evaluateCeHaDisplay,
   formatBytes,
+  formatSrv6DisplayText,
   formatTrafficDirectionSnapshot,
   formatTrafficSnapshotLines,
   getSrv6RuntimeColumnMeta,
   inferSrv6HealthVerdict,
 } from './srv6LiveFormat';
-
-function haSlot(patch: Partial<Srv6HaSlotRuntime>): Srv6HaSlotRuntime {
-  return {
-    haGroupId: 'ha-1',
-    haGroupName: 'CE1-CE2',
-    memberRole: 'backup',
-    lastLiveStatus: 'degraded_takeover',
-    lastLiveSummary: '意图主离线，备节点已接管',
-    lastLiveCheckedAt: '2026-12-16T02:00:00.000Z',
-    primaryDown: true,
-    peerVrUuid: 'ce-1',
-    peerHealthStatus: 'OFFLINE',
-    ...patch,
-  };
-}
 
 describe('srv6LiveFormat', () => {
   it('infers SRv6 health verdict cleanly', () => {
@@ -50,83 +34,43 @@ describe('srv6LiveFormat', () => {
     ).toBe('healthy');
   });
 
-  it('evaluates CE HA badge states accurately across takeover, failover and critical', () => {
-    expect(evaluateCeHaDisplay(haSlot({ memberRole: 'backup', primaryDown: true }))).toMatchObject({
-      kind: 'taking_over',
-      tagText: 'CE1-CE2 · 接管中',
-      tagColor: 'orange',
-    });
-    expect(evaluateCeHaDisplay(haSlot({ memberRole: 'primary', primaryDown: true, peerHealthStatus: 'ONLINE' }))).toMatchObject({
-      kind: 'failed_over',
-      tagText: 'CE1-CE2 · 备接管',
-      tagColor: 'orange',
-    });
-    expect(evaluateCeHaDisplay(haSlot({ memberRole: 'primary', primaryDown: false }))).toMatchObject({
-      kind: 'solo_primary',
-      tagText: 'CE1-CE2 · 单机',
-      tagColor: 'orange',
-    });
+  it('computes runtime column metadata cleanly without HA context', () => {
     expect(
-      evaluateCeHaDisplay(
-        haSlot({ memberRole: 'backup', lastLiveStatus: 'failover_active', peerHealthStatus: 'ONLINE' }),
-      ),
-    ).toMatchObject({
-      kind: 'switched_active',
-      tagText: 'CE1-CE2 · 主用',
-      tagColor: 'gold',
-    });
+      getSrv6RuntimeColumnMeta({ status: null, hasOfflineEndpoint: false }),
+    ).toEqual({ label: '未巡检' });
+
     expect(
-      evaluateCeHaDisplay(haSlot({ lastLiveStatus: 'critical' })),
-    ).toMatchObject({
-      kind: 'critical',
-      tagText: 'CE1-CE2 · 异常',
-      tagColor: 'red',
-    });
+      getSrv6RuntimeColumnMeta({ status: 'unknown', hasOfflineEndpoint: true }),
+    ).toEqual({ label: '未巡检 · 端点离线', color: 'orange' });
+
     expect(
-      evaluateCeHaDisplay(haSlot({ lastLiveStatus: 'healthy', peerHealthStatus: 'OFFLINE' })),
-    ).toMatchObject({
-      kind: 'none',
-      tagText: 'CE1-CE2 · 对端离线',
-      tagColor: 'orange',
-    });
-  });
-
-  it('computes runtime column metadata including backup takeover green healthy and critical peer coverage', () => {
-    // 备隧道自身 4 项全通，即使关联 CE 处于 HA 降级接管，运行状态列仍保持绿「健康」（靠 CE 列橙色 HA 标签提醒）
-    const backupMeta = getSrv6RuntimeColumnMeta({
-      status: 'healthy',
-      hasOfflineEndpoint: false,
-      haA: haSlot({ memberRole: 'backup', primaryDown: true }),
-      haB: null,
-    });
-    expect(backupMeta.label).toBe('健康');
-    expect(backupMeta.color).toBe('green');
-    expect(backupMeta.extraTip).toContain('接管');
-
-    const uninspectedTakeover = getSrv6RuntimeColumnMeta({
-      status: null,
-      hasOfflineEndpoint: false,
-      haA: haSlot({ memberRole: 'backup', primaryDown: true }),
-      haB: null,
-    });
-    expect(uninspectedTakeover.label).toBe('未巡检');
-    expect(uninspectedTakeover.color).toBeUndefined();
-    expect(uninspectedTakeover.extraTip).toContain('接管');
-
-    // 主隧道自身故障，且 HA 备端在线承接 -> 红「故障」+ 提示已由备端承接
-    const primaryMeta = getSrv6RuntimeColumnMeta({
-      status: 'critical',
-      hasOfflineEndpoint: true,
-      haA: haSlot({ memberRole: 'primary', primaryDown: true, peerHealthStatus: 'ONLINE' }),
-      haB: null,
-    });
-    expect(primaryMeta.label).toBe('故障');
-    expect(primaryMeta.color).toBe('red');
-    expect(primaryMeta.extraTip).toContain('HA 备端隧道承接');
+      getSrv6RuntimeColumnMeta({ status: 'healthy', hasOfflineEndpoint: false }),
+    ).toEqual({ label: '健康', color: 'green' });
 
     expect(
       getSrv6RuntimeColumnMeta({ status: 'healthy', hasOfflineEndpoint: true }),
-    ).toEqual({ label: '健康 · 端点离线', color: 'orange', extraTip: undefined });
+    ).toEqual({ label: '健康 · 端点离线', color: 'orange' });
+
+    expect(
+      getSrv6RuntimeColumnMeta({ status: 'degraded', hasOfflineEndpoint: false }),
+    ).toEqual({ label: '降级', color: 'orange' });
+
+    expect(
+      getSrv6RuntimeColumnMeta({ status: 'critical', hasOfflineEndpoint: true }),
+    ).toEqual({ label: '故障', color: 'red' });
+  });
+
+  it('guards display text against raw CLI diagnostics and excessive length', () => {
+    expect(formatSrv6DisplayText('')).toBe('');
+    expect(formatSrv6DisplayText('  2 项未通过：BGP   私网邻居  ')).toBe(
+      '2 项未通过：BGP 私网邻居',
+    );
+    expect(formatSrv6DisplayText('abcdefghij', 6)).toBe('abcde…');
+    expect(
+      formatSrv6DisplayText(
+        "Command failed: /rhos/bin/clish -c do show bgp clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused Usage: sed [OPTION]...",
+      ),
+    ).toBe('设备探测异常，请重新巡检或查看服务端日志');
   });
 
   it('formats cumulative traffic bytes and snapshot lines', () => {

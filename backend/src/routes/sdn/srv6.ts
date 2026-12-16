@@ -41,7 +41,6 @@ import {
   sampleSrv6TunnelTrafficSnapshot,
 } from './srv6.runtime';
 import {
-  buildCeHaRuntimeIndex,
   buildSrv6TunnelRuntimeProjection,
   readVrHealthStatus,
   shouldClearSrv6HealthOnUpdate,
@@ -100,12 +99,6 @@ async function loadSrv6RuntimeContext(
       if (id) uuids.add(id);
     }
   }
-  for (const g of groups) {
-    for (const m of g.members || []) {
-      const id = String(m.vrUuid || '').trim();
-      if (id) uuids.add(id);
-    }
-  }
   const cacheRows = uuids.size
     ? await vrCacheBasicRepo().find({
         where: { uuid: In([...uuids]) },
@@ -116,8 +109,7 @@ async function loadSrv6RuntimeContext(
   for (const row of cacheRows) {
     healthStatusByVr.set(row.uuid, readVrHealthStatus(row.data));
   }
-  const haRuntimeIndex = buildCeHaRuntimeIndex(groups, healthStatusByVr);
-  return { haIndex, healthStatusByVr, haRuntimeIndex };
+  return { haIndex, healthStatusByVr };
 }
 
 const applyArchiveToTunnelEntity = (
@@ -166,15 +158,11 @@ srv6Routes.get('/', async (req, res, next) => {
       }
     }
     const list = await repo().find({ order: { createdAt: 'DESC' } });
-    const { haIndex, healthStatusByVr, haRuntimeIndex } = await loadSrv6RuntimeContext(list);
+    const { haIndex, healthStatusByVr } = await loadSrv6RuntimeContext(list);
     const rawById = new Map(list.map((t) => [t.id, t]));
     const presented = presentSrv6TunnelsWithLiveHa(list, haIndex).map((t) => ({
       ...t,
-      ...buildSrv6TunnelRuntimeProjection(
-        rawById.get(t.id) || t,
-        healthStatusByVr,
-        haRuntimeIndex,
-      ),
+      ...buildSrv6TunnelRuntimeProjection(rawById.get(t.id) || t, healthStatusByVr),
     }));
     const includeHealth =
       String(req.query.includeHealth || '') === '1' ||
@@ -828,11 +816,11 @@ srv6Routes.get('/:id', async (req, res, next) => {
       res.status(404).json({ message: '未找到隧道' });
       return;
     }
-    const { haIndex, healthStatusByVr, haRuntimeIndex } = await loadSrv6RuntimeContext([item]);
+    const { haIndex, healthStatusByVr } = await loadSrv6RuntimeContext([item]);
     const [presented] = presentSrv6TunnelsWithLiveHa([item], haIndex);
     res.json({
       ...presented,
-      ...buildSrv6TunnelRuntimeProjection(item, healthStatusByVr, haRuntimeIndex),
+      ...buildSrv6TunnelRuntimeProjection(item, healthStatusByVr),
     });
   } catch (e) {
     next(e);

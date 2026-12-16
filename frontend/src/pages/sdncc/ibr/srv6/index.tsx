@@ -9,7 +9,6 @@ import type { ColumnsType } from 'antd/es/table';
 import {
   apiPost,
   type Srv6EndpointRuntime,
-  type Srv6HaSlotRuntime,
   type Srv6HealthVerdict,
   type Srv6TunnelHealthReport,
   type Srv6TunnelTrafficSnapshot,
@@ -21,7 +20,7 @@ import { loadIbrVrCatalog } from '../lib/ibrVrCatalog';
 import { isHaLiveSnapshotStale } from '../ha-groups/haGroupLiveFormat';
 import Srv6HealthCheckModal from './Srv6HealthCheckModal';
 import {
-  evaluateCeHaDisplay,
+  formatSrv6DisplayText,
   formatTrafficSnapshotLines,
   getSrv6RuntimeColumnMeta,
   inferSrv6HealthVerdict,
@@ -55,7 +54,6 @@ interface Srv6TunnelRow {
   configHealthIssueCount?: number;
   configHealthCheckedAt?: string | null;
   endpointRuntime?: Partial<Record<'peA' | 'peB' | 'ceA' | 'ceB', Srv6EndpointRuntime>>;
-  haRuntime?: { ceA?: Srv6HaSlotRuntime | null; ceB?: Srv6HaSlotRuntime | null };
   lastHealthStatus?: Srv6HealthVerdict | null;
   lastHealthSummary?: string | null;
   lastHealthCheckedAt?: string | null;
@@ -86,7 +84,6 @@ function mapSrv6TunnelRow(it: any): Srv6TunnelRow {
     configHealthIssueCount: it.configHealthIssueCount ?? 0,
     configHealthCheckedAt: it.configHealthCheckedAt ?? null,
     endpointRuntime: it.endpointRuntime ?? undefined,
-    haRuntime: it.haRuntime ?? undefined,
     lastHealthStatus: it.lastHealthStatus ?? null,
     lastHealthSummary: it.lastHealthSummary ?? null,
     lastHealthCheckedAt: it.lastHealthCheckedAt ?? null,
@@ -124,15 +121,12 @@ function renderSrv6ListCeCell(
   uuid: string,
   haGroupName: string | null | undefined,
   runtime: Srv6EndpointRuntime | undefined,
-  haRuntime: Srv6HaSlotRuntime | null | undefined,
   vrLabel: (id?: string | null) => string,
-  onOpenHaGroups: () => void,
 ) {
   const device = vrLabel(uuid);
   const offlineTag = renderEndpointOfflineTag(runtime?.healthStatus);
-  const haMeta = evaluateCeHaDisplay(haRuntime);
-  if (!haMeta && !haGroupName && !offlineTag) return device;
-  if (!haMeta && !haGroupName) {
+  if (!haGroupName && !offlineTag) return device;
+  if (!haGroupName) {
     return (
       <span title={uuid}>
         {device}
@@ -140,22 +134,12 @@ function renderSrv6ListCeCell(
       </span>
     );
   }
-  const tagText = haMeta?.tagText || haGroupName || '';
-  const tip = haMeta?.tipLines?.length
-    ? haMeta.tipLines.join('\n')
-    : `端点设备：${device}`;
   return (
-    <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
+    <Tooltip title={`端点设备：${device}`}>
       <span>
         {device}
         {offlineTag}
-        <Tag
-          color={haMeta?.tagColor}
-          style={{ marginLeft: 6, marginInlineEnd: 0, cursor: 'pointer' }}
-          onClick={onOpenHaGroups}
-        >
-          {tagText}
-        </Tag>
+        <Tag style={{ marginLeft: 6, marginInlineEnd: 0 }}>{haGroupName}</Tag>
       </span>
     </Tooltip>
   );
@@ -529,9 +513,7 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
           row.ceA,
           row.ceAHaGroupName,
           row.endpointRuntime?.ceA,
-          row.haRuntime?.ceA,
           vrLabel,
-          () => navigate('/admin/interconnect/ha-groups'),
         ),
     },
     {
@@ -556,9 +538,7 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
           row.ceB,
           row.ceBHaGroupName,
           row.endpointRuntime?.ceB,
-          row.haRuntime?.ceB,
           vrLabel,
-          () => navigate('/admin/interconnect/ha-groups'),
         ),
     },
     {
@@ -627,13 +607,11 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
         const meta = getSrv6RuntimeColumnMeta({
           status: row.lastHealthStatus,
           hasOfflineEndpoint,
-          haA: row.haRuntime?.ceA,
-          haB: row.haRuntime?.ceB,
         });
         const stale = isHaLiveSnapshotStale(row.lastHealthCheckedAt);
+        const summaryTip = formatSrv6DisplayText(row.lastHealthSummary, 160);
         const tip = [
-          row.lastHealthSummary || '尚未执行手动健康巡检',
-          meta.extraTip || '',
+          summaryTip || '尚未执行手动健康巡检',
           row.lastHealthCheckedAt
             ? `巡检于 ${new Date(row.lastHealthCheckedAt).toLocaleString()}${stale ? '（快照已超过 30 分钟，建议重新巡检）' : ''}`
             : '',

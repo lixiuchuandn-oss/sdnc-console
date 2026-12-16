@@ -1,28 +1,17 @@
-import type { IbrHaGroup } from '../../entities/vRouter/IbrHaGroup';
 import type { SRv6Tunnel } from '../../entities/vRouter/SRv6Tunnel';
 import type { Srv6TunnelTrafficSnapshot } from '../../entities/vRouter/srv6Tunnel.types';
-import type { HaGroupLiveReport, HaLiveVerdict } from '../../services/vrouter/haGroupInspect';
-import type { Srv6HealthVerdict, Srv6TunnelHealthReport } from './srv6.health';
+import {
+  sanitizeSrv6HealthReport,
+  type Srv6HealthVerdict,
+  type Srv6TunnelHealthReport,
+} from './srv6.health';
 
 export type Srv6EndpointRuntime = {
   healthStatus: string | null;
 };
 
-export type Srv6HaSlotRuntime = {
-  haGroupId: string;
-  haGroupName: string;
-  memberRole: 'primary' | 'backup';
-  lastLiveStatus: HaLiveVerdict | null;
-  lastLiveSummary: string | null;
-  lastLiveCheckedAt: string | null;
-  primaryDown: boolean | null;
-  peerVrUuid: string;
-  peerHealthStatus: string | null;
-};
-
 export type Srv6TunnelRuntimeProjection = {
   endpointRuntime: Record<'peA' | 'peB' | 'ceA' | 'ceB', Srv6EndpointRuntime>;
-  haRuntime: { ceA: Srv6HaSlotRuntime | null; ceB: Srv6HaSlotRuntime | null };
   lastHealthStatus: Srv6HealthVerdict | null;
   lastHealthSummary: string | null;
   lastHealthCheckedAt: string | null;
@@ -33,14 +22,6 @@ export type Srv6TunnelRuntimeProjection = {
 const VALID_HEALTH_VERDICTS = new Set<Srv6HealthVerdict>([
   'healthy',
   'degraded',
-  'critical',
-  'unknown',
-]);
-
-const VALID_HA_VERDICTS = new Set<HaLiveVerdict>([
-  'healthy',
-  'failover_active',
-  'degraded_takeover',
   'critical',
   'unknown',
 ]);
@@ -74,11 +55,6 @@ function parseHealthVerdict(raw: string | null | undefined): Srv6HealthVerdict |
   return VALID_HEALTH_VERDICTS.has(val) ? val : null;
 }
 
-function parseHaVerdict(raw: string | null | undefined): HaLiveVerdict | null {
-  const val = norm(raw) as HaLiveVerdict;
-  return VALID_HA_VERDICTS.has(val) ? val : null;
-}
-
 export function parseStoredSrv6HealthReport(
   raw: string | null | undefined,
 ): Srv6TunnelHealthReport | null {
@@ -86,7 +62,7 @@ export function parseStoredSrv6HealthReport(
   try {
     const parsed = JSON.parse(raw) as Srv6TunnelHealthReport | null;
     if (parsed && typeof parsed === 'object' && Array.isArray(parsed.steps)) {
-      return parsed;
+      return sanitizeSrv6HealthReport(parsed);
     }
     return null;
   } catch {
@@ -117,103 +93,6 @@ export function parseStoredSrv6TrafficSnapshot(
   }
 }
 
-function parseStoredHaLiveReport(raw: string | null | undefined): HaGroupLiveReport | null {
-  if (!raw?.trim()) return null;
-  try {
-    const parsed = JSON.parse(raw) as HaGroupLiveReport | null;
-    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.members)) {
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export function parseHaGroupPrimaryDown(rawReportJson: string | null | undefined): boolean | null {
-  const report = parseStoredHaLiveReport(rawReportJson);
-  if (!report) return null;
-  const backup = report.members.find((m) => m.role === 'backup');
-  if (
-    backup &&
-    backup.reachable &&
-    backup.instancesReadable !== false &&
-    String(backup.state || '').toUpperCase() === 'MASTER'
-  ) {
-    return true;
-  }
-  const primary = report.members.find((m) => m.role === 'primary');
-  if (
-    primary &&
-    primary.reachable &&
-    primary.instancesReadable !== false &&
-    String(primary.state || '').toUpperCase() === 'MASTER'
-  ) {
-    return false;
-  }
-  return null;
-}
-
-export function parseHaGroupLastSummary(rawReportJson: string | null | undefined): string | null {
-  const report = parseStoredHaLiveReport(rawReportJson);
-  const text = report?.summary ? String(report.summary).trim() : '';
-  return text || null;
-}
-
-type HaGroupRuntimeInput = Pick<
-  IbrHaGroup,
-  'id' | 'name' | 'lastLiveStatus' | 'lastLiveReportJson' | 'lastLiveCheckedAt'
-> & {
-  members?: Array<{ role?: string | null; vrUuid?: string | null }>;
-};
-
-export function buildCeHaRuntimeIndex(
-  groups: HaGroupRuntimeInput[],
-  healthStatusByVr: ReadonlyMap<string, string | null>,
-): Map<string, Srv6HaSlotRuntime> {
-  const index = new Map<string, Srv6HaSlotRuntime>();
-  for (const g of groups || []) {
-    const haGroupId = norm(g.id);
-    const haGroupName = norm(g.name);
-    const members = g.members || [];
-    const primaryUuid = norm(members.find((m) => m.role === 'primary')?.vrUuid);
-    const backupUuid = norm(members.find((m) => m.role === 'backup')?.vrUuid);
-    if (!haGroupId || !primaryUuid || !backupUuid || primaryUuid === backupUuid) continue;
-
-    const liveReport = parseStoredHaLiveReport(g.lastLiveReportJson);
-    const lastLiveStatus =
-      parseHaVerdict(g.lastLiveStatus) ?? parseHaVerdict(liveReport?.verdict) ?? null;
-    const lastLiveSummary = parseHaGroupLastSummary(g.lastLiveReportJson);
-    const lastLiveCheckedAt =
-      toIsoOrNull(g.lastLiveCheckedAt) ?? toIsoOrNull(liveReport?.checkedAt) ?? null;
-    const primaryDown = parseHaGroupPrimaryDown(g.lastLiveReportJson);
-
-    index.set(primaryUuid, {
-      haGroupId,
-      haGroupName,
-      memberRole: 'primary',
-      lastLiveStatus,
-      lastLiveSummary,
-      lastLiveCheckedAt,
-      primaryDown,
-      peerVrUuid: backupUuid,
-      peerHealthStatus: healthStatusByVr.get(backupUuid) ?? null,
-    });
-    index.set(backupUuid, {
-      haGroupId,
-      haGroupName,
-      memberRole: 'backup',
-      lastLiveStatus,
-      lastLiveSummary,
-      lastLiveCheckedAt,
-      primaryDown,
-      peerVrUuid: primaryUuid,
-      peerHealthStatus: healthStatusByVr.get(primaryUuid) ?? null,
-    });
-  }
-  return index;
-}
-
 export type Srv6TunnelSnapshotInput = Pick<
   SRv6Tunnel,
   | 'peA'
@@ -229,7 +108,6 @@ export type Srv6TunnelSnapshotInput = Pick<
 export function buildSrv6TunnelRuntimeProjection(
   tunnel: Srv6TunnelSnapshotInput,
   healthStatusByVr: ReadonlyMap<string, string | null>,
-  haByVrUuid: ReadonlyMap<string, Srv6HaSlotRuntime>,
 ): Srv6TunnelRuntimeProjection {
   const peA = norm(tunnel.peA);
   const peB = norm(tunnel.peB);
@@ -251,10 +129,6 @@ export function buildSrv6TunnelRuntimeProjection(
       peB: { healthStatus: peB ? healthStatusByVr.get(peB) ?? null : null },
       ceA: { healthStatus: ceA ? healthStatusByVr.get(ceA) ?? null : null },
       ceB: { healthStatus: ceB ? healthStatusByVr.get(ceB) ?? null : null },
-    },
-    haRuntime: {
-      ceA: ceA ? haByVrUuid.get(ceA) ?? null : null,
-      ceB: ceB ? haByVrUuid.get(ceB) ?? null : null,
     },
     lastHealthStatus,
     lastHealthSummary,

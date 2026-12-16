@@ -1,7 +1,5 @@
 import {
-  buildCeHaRuntimeIndex,
   buildSrv6TunnelRuntimeProjection,
-  parseHaGroupPrimaryDown,
   readVrHealthStatus,
   shouldClearSrv6HealthOnUpdate,
 } from './srv6.runtimeView';
@@ -14,85 +12,13 @@ describe('srv6.runtimeView', () => {
     expect(readVrHealthStatus(null)).toBeNull();
   });
 
-  it('determines HA primaryDown polarity from stored live report JSON', () => {
-    expect(
-      parseHaGroupPrimaryDown(
-        JSON.stringify({
-          members: [
-            { role: 'primary', reachable: true, instancesReadable: false, state: null },
-            { role: 'backup', reachable: true, instancesReadable: true, state: 'MASTER' },
-          ],
-        }),
-      ),
-    ).toBe(true);
-    expect(
-      parseHaGroupPrimaryDown(
-        JSON.stringify({
-          members: [
-            { role: 'primary', reachable: true, instancesReadable: true, state: 'MASTER' },
-            { role: 'backup', reachable: true, instancesReadable: true, state: 'BACKUP' },
-          ],
-        }),
-      ),
-    ).toBe(false);
-    expect(parseHaGroupPrimaryDown('{bad')).toBeNull();
-  });
-
-  it('builds CE HA runtime index with peer health status', () => {
-    const healthMap = new Map<string, string | null>([
-      ['ce-1', 'OFFLINE'],
-      ['ce-2', 'ONLINE'],
-    ]);
-    const idx = buildCeHaRuntimeIndex(
-      [
-        {
-          id: 'ha-1',
-          name: 'CE1-CE2',
-          lastLiveStatus: 'degraded_takeover',
-          lastLiveCheckedAt: new Date('2026-12-16T01:00:00.000Z'),
-          lastLiveReportJson: JSON.stringify({
-            summary: '意图主 OFFLINE，已由备接管',
-            members: [
-              { role: 'primary', reachable: true, instancesReadable: false, state: null },
-              { role: 'backup', reachable: true, instancesReadable: true, state: 'MASTER' },
-            ],
-          }),
-          members: [
-            { role: 'primary', vrUuid: 'ce-1' },
-            { role: 'backup', vrUuid: 'ce-2' },
-          ],
-        },
-      ],
-      healthMap,
-    );
-
-    expect(idx.get('ce-1')).toMatchObject({
-      haGroupId: 'ha-1',
-      haGroupName: 'CE1-CE2',
-      memberRole: 'primary',
-      lastLiveStatus: 'degraded_takeover',
-      primaryDown: true,
-      peerVrUuid: 'ce-2',
-      peerHealthStatus: 'ONLINE',
-    });
-    expect(idx.get('ce-2')).toMatchObject({
-      haGroupId: 'ha-1',
-      memberRole: 'backup',
-      lastLiveStatus: 'degraded_takeover',
-      primaryDown: true,
-      peerVrUuid: 'ce-1',
-      peerHealthStatus: 'OFFLINE',
-    });
-  });
-
-  it('hydrates tunnel runtime projection and tolerates corrupt JSON', () => {
+  it('hydrates tunnel runtime projection without haRuntime and tolerates corrupt JSON', () => {
     const healthMap = new Map<string, string | null>([
       ['pe-1', 'ONLINE'],
       ['pe-2', 'ONLINE'],
       ['ce-1', 'OFFLINE'],
       ['ce-2', 'ONLINE'],
     ]);
-    const haIdx = buildCeHaRuntimeIndex([], healthMap);
 
     const broken = buildSrv6TunnelRuntimeProjection(
       {
@@ -106,11 +32,11 @@ describe('srv6.runtimeView', () => {
         lastTrafficSnapshotJson: '{bad',
       },
       healthMap,
-      haIdx,
     );
     expect(broken.endpointRuntime.ceA.healthStatus).toBe('OFFLINE');
     expect(broken.lastHealthReport).toBeNull();
     expect(broken.lastTrafficSnapshot).toBeNull();
+    expect('haRuntime' in broken).toBe(false);
 
     const valid = buildSrv6TunnelRuntimeProjection(
       {
@@ -137,12 +63,46 @@ describe('srv6.runtimeView', () => {
         }),
       },
       healthMap,
-      haIdx,
     );
+    expect('haRuntime' in valid).toBe(false);
+    expect(valid.endpointRuntime.ceA.healthStatus).toBe('OFFLINE');
     expect(valid.lastHealthStatus).toBe('healthy');
     expect(valid.lastHealthSummary).toBe('全部通过');
     expect(valid.lastHealthCheckedAt).toBe('2026-12-16T02:00:00.000Z');
     expect(valid.lastTrafficSnapshot?.aToB.goodTotal?.bytes).toBe(1200);
+  });
+
+  it('sanitizes legacy persisted health snapshots containing raw CLI diagnostics', () => {
+    const healthMap = new Map<string, string | null>([['ce-1', 'OFFLINE']]);
+    const legacyStepMsg =
+      "未通过 1/1：ceA → 11.1.1.1：设备不可达（Command failed: /rhos/bin/clish --lock -c do show bgp summary clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused Usage: sed [OPTION]...）";
+    const projected = buildSrv6TunnelRuntimeProjection(
+      {
+        peA: 'pe-1',
+        peB: 'pe-2',
+        ceA: 'ce-1',
+        ceB: 'ce-2',
+        lastHealthStatus: 'critical',
+        lastHealthCheckedAt: new Date('2026-12-16T02:00:00.000Z'),
+        lastHealthReportJson: JSON.stringify({
+          tunnelId: 't1',
+          name: 'ce1-pe1-pe2-ce3',
+          lifecycleStatus: 'available',
+          verdict: 'critical',
+          summary: legacyStepMsg,
+          checkedAt: '2026-12-16T02:00:00.000Z',
+          steps: [{ key: 'privateBgp', status: 'fail', message: legacyStepMsg }],
+        }),
+        lastTrafficSnapshotJson: null,
+      },
+      healthMap,
+    );
+    expect(projected.lastHealthSummary).toBe('1 项未通过：BGP 私网邻居');
+    expect(projected.lastHealthReport?.steps[0]?.message).toBe(
+      '未通过 1/1：ceA → 11.1.1.1：数据面服务（vbras）未运行',
+    );
+    expect(projected.lastHealthSummary).not.toContain('Command failed');
+    expect(projected.lastHealthReport?.steps[0]?.message).not.toContain('Usage: sed');
   });
 
   it('clears persisted health only when endpoints or policy change', () => {

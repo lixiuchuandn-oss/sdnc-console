@@ -3,10 +3,14 @@ import {
   collectExpectedSidRoutes,
   evaluateSrv6HealthVerdict,
   findLiveNeighbor,
+  formatSrv6PingFailure,
+  formatSrv6ProbeError,
   isBgpSessionUp,
   isSidRouteExpectation,
   normalizeNeighborIp,
   resolvePublicBgpIndex,
+  sanitizeSrv6HealthReport,
+  sanitizeSrv6StepMessage,
   sidRoutePresentInLive,
 } from './srv6.health';
 
@@ -173,13 +177,144 @@ describe('srv6.health helpers', () => {
       evaluateSrv6HealthVerdict([
         { key: 'bgp', status: 'pass', message: 'ok' },
         { key: 'privateBgp', status: 'warn', message: 'partial' },
-      ]).verdict,
-    ).toBe('degraded');
+      ]),
+    ).toEqual({ verdict: 'degraded', summary: '1 项存在降级提示：BGP 私网邻居' });
     expect(
       evaluateSrv6HealthVerdict([
         { key: 'bgp', status: 'warn', message: 'warn' },
-        { key: 'ceReach', status: 'fail', message: 'timeout' },
+        { key: 'ceReach', status: 'fail', message: 'Command failed: raw output' },
       ]),
-    ).toEqual({ verdict: 'critical', summary: 'timeout' });
+    ).toEqual({ verdict: 'critical', summary: '1 项未通过：CE A → CE B 可达性；1 项警告' });
+    const multiFail = evaluateSrv6HealthVerdict([
+      { key: 'privateBgp', status: 'fail', message: 'Command failed: raw' },
+      { key: 'ceReach', status: 'fail', message: 'ping failed' },
+    ]);
+    expect(multiFail).toEqual({
+      verdict: 'critical',
+      summary: '2 项未通过：BGP 私网邻居、CE A → CE B 可达性',
+    });
+    expect(multiFail.summary).not.toContain('Command failed');
+  });
+
+  test('formatSrv6ProbeError maps CLI, daemon, transport and HTTP errors concisely', () => {
+    const rawVbrasDown =
+      "Command failed: /rhos/bin/clish --lock --log -x /rhos/etc/cli/enable-view -w configure-view --socket=/tmp/konfd.socket -c do show bgp summary clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused Usage: sed [OPTION]... Output: clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused";
+    const mappedVbras = formatSrv6ProbeError(rawVbrasDown, 'probe');
+    expect(mappedVbras).toBe('数据面服务（vbras）未运行');
+    expect(mappedVbras).not.toContain('clish');
+    expect(mappedVbras).not.toContain('sed');
+
+    expect(
+      formatSrv6ProbeError("connect to /tmp/konfd.socket: Connection refused", 'probe'),
+    ).toBe('控制面服务（konfd）未运行');
+    expect(
+      formatSrv6ProbeError('Exiting: failed to connect to any daemons. Is the bgpd daemon running?', 'probe'),
+    ).toBe('BGP 服务未运行');
+    expect(
+      formatSrv6ProbeError('该 IBR 尚未上报管理口 IP，无法访问设备 local-web', 'probe'),
+    ).toBe('未上报管理口 IP');
+    expect(
+      formatSrv6ProbeError('无法连接设备 local-web（10.23.5.103:3000）：timeout of 30000ms exceeded', 'probe'),
+    ).toBe('设备探测超时');
+    expect(
+      formatSrv6ProbeError('无法连接设备 local-web（10.23.5.103:3000）：connect ECONNREFUSED 10.23.5.103:3000', 'probe'),
+    ).toBe('设备管理口不可达');
+    expect(formatSrv6ProbeError('设备 local-web 返回 HTTP 401', 'probe')).toBe('设备鉴权失败');
+    expect(formatSrv6ProbeError('设备 local-web 返回 HTTP 404', 'probe')).toBe('设备暂不支持该巡检接口');
+    expect(formatSrv6ProbeError('设备 local-web 返回 HTTP 502', 'probe')).toBe('设备接口返回异常');
+    expect(
+      formatSrv6ProbeError('Command failed: /rhos/bin/clish -c show x Output: boom', 'probe'),
+    ).toBe('设备命令执行失败');
+    expect(
+      formatSrv6ProbeError('Command failed: /rhos/bin/clish -c do ping 1.1.1.1 Output: boom', 'ping'),
+    ).toBe('Ping 执行失败');
+    expect(formatSrv6ProbeError('  自定义短提示  ', 'probe')).toBe('自定义短提示');
+    expect(formatSrv6ProbeError('x'.repeat(100), 'probe')).toBe(`${'x'.repeat(79)}…`);
+  });
+
+  test('formatSrv6PingFailure summarizes stats and falls back cleanly', () => {
+    expect(
+      formatSrv6PingFailure('Command failed: /rhos/bin/clish -c do ping 34.1.1.3 Output: ...', {
+        sent: 3,
+        received: 0,
+        packetLoss: '100%',
+      }),
+    ).toBe('不可达（发 3 收 0，丢包 100%）');
+
+    expect(
+      formatSrv6PingFailure(
+        'Command failed: /rhos/bin/clish --lock -c do ping 34.1.1.3 repeat 3 Output: PING 34.1.1.3 (34.1.1.3) 56(84) bytes of data. --- 34.1.1.3 ping statistics --- 3 packets transmitted, 0 received, 100% packet loss, time 2029ms',
+      ),
+    ).toBe('不可达（发 3 收 0，丢包 100%）');
+
+    expect(
+      formatSrv6PingFailure('Network is unreachable', { sent: 0, received: 0, packetLoss: null }),
+    ).toBe('不可达（无路由）');
+
+    expect(
+      formatSrv6PingFailure("clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused", {
+        sent: 0,
+        received: 0,
+        packetLoss: null,
+      }),
+    ).toBe('数据面服务（vbras）未运行');
+  });
+
+  test('sanitizeSrv6StepMessage and sanitizeSrv6HealthReport strip legacy raw CLI diagnostics', () => {
+    const legacyPrivateMsg =
+      "未通过 4/4：peA → 11.1.1.11：会话状态 Connect；peB → 23.1.1.3：会话状态 Connect；ceB → 23.1.1.2：设备不可达（Command failed: /rhos/bin/clish --lock --log -x /rhos/etc/cli/enable-view -w configure-view --socket=/tmp/konfd.socket -c do show bgp summary clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused Usage: sed [OPTION]... GNU sed home page: <https://www.gnu.org/software/sed/>. Output: clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused Usage: sed [OPTION]...）；ceA → 11.1.1.1：设备不可达（Command failed: /rhos/bin/clish --lock -c do show bgp summary clib_socket_init: connect (fd 4, '/run/vbras/cli.sock'): Connection refused）";
+    const cleanedPrivate = sanitizeSrv6StepMessage(legacyPrivateMsg, 'privateBgp');
+    expect(cleanedPrivate).toBe(
+      '未通过 4/4：peA → 11.1.1.11：会话状态 Connect；peB → 23.1.1.3：会话状态 Connect；ceB → 23.1.1.2：数据面服务（vbras）未运行；ceA → 11.1.1.1：数据面服务（vbras）未运行',
+    );
+    expect(cleanedPrivate).not.toContain('Command failed');
+    expect(cleanedPrivate).not.toContain('Usage: sed');
+    expect(cleanedPrivate).not.toContain('/rhos/bin');
+
+    const legacyPingMsg =
+      'CE A → CE B LAN 34.1.1.3：Command failed: /rhos/bin/clish --lock --log -x /rhos/etc/cli/enable-view -w configure-view --socket=/tmp/konfd.socket -c do ping 34.1.1.3 repeat 3 Output: PING 34.1.1.3 (34.1.1.3) 56(84) bytes of data. --- 34.1.1.3 ping statistics --- 3 packets transmitted, 0 received, 100% packet loss, time 2029ms；CE B → CE A LAN 12.1.1.1：Command failed: /rhos/bin/clish -c do ping 12.1.1.1 repeat 3 Output: PING 12.1.1.1 (12.1.1.1) 56(84) bytes of data. --- 12.1.1.1 ping statistics --- 3 packets transmitted, 0 received, 100% packet loss, time 2031ms';
+    const cleanedPing = sanitizeSrv6StepMessage(legacyPingMsg, 'ceReach');
+    expect(cleanedPing).toBe(
+      'CE A → CE B LAN 34.1.1.3：不可达（发 3 收 0，丢包 100%）；CE B → CE A LAN 12.1.1.1：不可达（发 3 收 0，丢包 100%）',
+    );
+
+    const sanitized = sanitizeSrv6HealthReport({
+      tunnelId: 't-1',
+      name: 'ce1-pe1-pe2-ce3',
+      lifecycleStatus: 'available',
+      topology: 'S',
+      hubPeSlot: null,
+      hubBindings: null,
+      hasInjectedDelta: true,
+      endpoints: [],
+      checkedAt: '2026-12-16T06:07:00.000Z',
+      verdict: 'critical',
+      summary: `${legacyPrivateMsg}；${legacyPingMsg}`,
+      steps: [
+        { key: 'bgp', status: 'pass', message: 'BGP 公网邻居均已 Established（2）' },
+        { key: 'privateBgp', status: 'fail', message: legacyPrivateMsg },
+        { key: 'dataplane', status: 'pass', message: 'SRv6 SID 路由均已出现在设备 IPv6 表（2）' },
+        { key: 'ceReach', status: 'fail', message: legacyPingMsg },
+      ],
+    });
+    expect(sanitized.summary).toBe('2 项未通过：BGP 私网邻居、CE A → CE B 可达性');
+    expect(sanitized.steps[1]?.message).toBe(cleanedPrivate);
+    expect(sanitized.steps[3]?.message).toBe(cleanedPing);
+
+    const cleanReport = sanitizeSrv6HealthReport({
+      tunnelId: 't-2',
+      name: 'clean',
+      lifecycleStatus: 'available',
+      topology: 'S',
+      hubPeSlot: null,
+      hubBindings: null,
+      hasInjectedDelta: true,
+      endpoints: [],
+      checkedAt: '2026-12-16T06:07:00.000Z',
+      verdict: 'healthy',
+      summary: '全部通过',
+      steps: [{ key: 'bgp', status: 'pass', message: 'BGP 公网邻居均已 Established（2）' }],
+    });
+    expect(cleanReport.summary).toBe('全部通过');
   });
 });

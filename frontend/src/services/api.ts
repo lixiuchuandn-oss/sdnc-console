@@ -408,18 +408,6 @@ export type Srv6EndpointRuntime = {
   healthStatus: string | null;
 };
 
-export type Srv6HaSlotRuntime = {
-  haGroupId: string;
-  haGroupName: string;
-  memberRole: 'primary' | 'backup';
-  lastLiveStatus: 'healthy' | 'failover_active' | 'degraded_takeover' | 'critical' | 'unknown' | null;
-  lastLiveSummary: string | null;
-  lastLiveCheckedAt: string | null;
-  primaryDown: boolean | null;
-  peerVrUuid: string;
-  peerHealthStatus: string | null;
-};
-
 export type Srv6TunnelHealthReport = {
   tunnelId: string;
   name: string;
