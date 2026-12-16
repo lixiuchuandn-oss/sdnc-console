@@ -135,13 +135,19 @@ function renderSrv6ListCeCell(
     );
   }
   return (
-    <Tooltip title={`端点设备：${device}`}>
-      <span>
-        {device}
-        {offlineTag}
+    <span>
+      <span title={uuid}>{device}</span>
+      {offlineTag}
+      <Tooltip
+        title={
+          <span style={{ whiteSpace: 'pre-line' }}>
+            {`所属高可用组（HA）：${haGroupName}\n端点设备：${device}\n仅标识静态归属，主备状态请前往「IBR 高可用组」查看。`}
+          </span>
+        }
+      >
         <Tag style={{ marginLeft: 6, marginInlineEnd: 0 }}>{haGroupName}</Tag>
-      </span>
-    </Tooltip>
+      </Tooltip>
+    </span>
   );
 }
 

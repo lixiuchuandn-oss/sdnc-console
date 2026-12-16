@@ -496,11 +496,11 @@ const OfflineUpgradeSettings: React.FC = () => {
                     <Tag>镜像内置基线</Tag>
                   )}
                 </Descriptions.Item>
-                <Descriptions.Item label="前端构建时间戳">
-                  {status?.consoleProbe.frontendBuildStamp?.builtAt || '—'}
-                </Descriptions.Item>
                 <Descriptions.Item label="容器运行态">
                   {consoleComp ? <Tag color={consoleComp.containerStatus === 'running' ? 'green' : 'red'}>{consoleComp.containerStatus}</Tag> : '本机进程'}
+                </Descriptions.Item>
+                <Descriptions.Item label="前端构建时间戳">
+                  {status?.consoleProbe.frontendBuildStamp?.builtAt || '—'}
                 </Descriptions.Item>
               </Descriptions>
             </Col>
