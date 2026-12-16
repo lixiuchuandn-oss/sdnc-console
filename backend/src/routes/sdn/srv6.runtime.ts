@@ -10,10 +10,15 @@
  */
 import { In } from 'typeorm';
 import { AppDataSource } from '../../config/database';
+import { logger } from '../../utils/logger';
 import { IbrHaGroupMember } from '../../entities/vRouter/IbrHaGroupMember';
 import { SRv6Tunnel } from '../../entities/vRouter/SRv6Tunnel';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
-import type { Srv6EndpointFingerprint } from '../../entities/vRouter/srv6Tunnel.types';
+import type {
+  Srv6EndpointFingerprint,
+  Srv6TrafficDirectionSnapshot,
+  Srv6TunnelTrafficSnapshot,
+} from '../../entities/vRouter/srv6Tunnel.types';
 import {
   getManagementIpForVr,
   ibrLocalWebNorthRequest,
@@ -75,6 +80,7 @@ export type Srv6TopologyRuntime = {
 const norm = (a: unknown) => normalizeNeighborIp(String(a ?? '').trim().split('/')[0] || '');
 const s = (v: unknown) => String(v ?? '').trim();
 const CONCURRENCY = 4;
+const srv6RuntimeLog = logger.child('SRv6-Runtime');
 
 /** 上次样本：key = `${vrUuid}|${localsid}`（进程级，仅作跨请求基线；单次请求内用本地 store 隔离） */
 type Sample = { ms: number; good: CounterPair; badPackets: number };
@@ -539,3 +545,114 @@ export const buildSrv6TopologyRuntime = async (
 
   return { checkedAt: new Date().toISOString(), nodes, tunnels, attaches, hubAggregates };
 };
+
+export function toTrafficDirectionSnapshot(
+  dir: Srv6DirectionTraffic | undefined,
+): Srv6TrafficDirectionSnapshot {
+  const out: Srv6TrafficDirectionSnapshot = {
+    state: dir?.state ?? 'unknown',
+  };
+  if (dir?.localsid) out.localsid = dir.localsid;
+  if (dir?.goodTotal) {
+    out.goodTotal = {
+      packets: Number(dir.goodTotal.packets) || 0,
+      bytes: Number(dir.goodTotal.bytes) || 0,
+    };
+  }
+  return out;
+}
+
+export function buildTrafficSnapshot(params: {
+  aToB?: Srv6DirectionTraffic;
+  bToA?: Srv6DirectionTraffic;
+  checkedAt: string;
+  source: 'health' | 'topology';
+  sharedHubInbound?: boolean;
+  hubPeSlot?: 'peA' | 'peB' | null;
+}): Srv6TunnelTrafficSnapshot | null {
+  const aToB = toTrafficDirectionSnapshot(params.aToB);
+  const bToA = toTrafficDirectionSnapshot(params.bToA);
+  if (params.sharedHubInbound && params.hubPeSlot === 'peB') {
+    if (aToB.state === 'active' || aToB.state === 'sampling') aToB.state = 'hub_aggregate';
+  } else if (params.sharedHubInbound && params.hubPeSlot === 'peA') {
+    if (bToA.state === 'active' || bToA.state === 'sampling') bToA.state = 'hub_aggregate';
+  }
+  if (aToB.state === 'unknown' && bToA.state === 'unknown') return null;
+  return {
+    checkedAt: params.checkedAt,
+    source: params.source,
+    aToB,
+    bToA,
+  };
+}
+
+/** 单次巡检顺带单拍采样 PE-A / PE-B 的 localsid 累计计数（不做 3s 双采样），与拓扑同源 */
+export async function sampleSrv6TunnelTrafficSnapshot(
+  tunnel: SRv6Tunnel,
+  checkedAt = new Date().toISOString(),
+): Promise<Srv6TunnelTrafficSnapshot | null> {
+  try {
+    const peA = s(tunnel.peA);
+    const peB = s(tunnel.peB);
+    if (!peA || !peB || peA === peB) return null;
+
+    const [cA, cB] = await Promise.all([fetchCountersOnly(peA), fetchCountersOnly(peB)]);
+    const counters: Record<string, VrCounters | undefined> = { [peA]: cA, [peB]: cB };
+    const { directions } = computeTunnelDirections([toTopologyRow(tunnel)], counters, {
+      commit: false,
+      store: new Map(),
+    });
+    const dir = directions[tunnel.id];
+
+    let sharedHubInbound = false;
+    if (tunnel.tunnelTopology === 'H' && tunnel.hubVrfMode === 'REUSE_VRF' && tunnel.hubPeSlot) {
+      const hubPe = tunnel.hubPeSlot === 'peA' ? peA : peB;
+      try {
+        const count = await AppDataSource.getRepository(SRv6Tunnel).count({
+          where: [
+            { peA: hubPe, hubPeSlot: 'peA', hubVrfMode: 'REUSE_VRF' },
+            { peB: hubPe, hubPeSlot: 'peB', hubVrfMode: 'REUSE_VRF' },
+          ],
+        });
+        sharedHubInbound = count > 1;
+      } catch {
+        sharedHubInbound = false;
+      }
+    }
+
+    return buildTrafficSnapshot({
+      aToB: dir?.aToB,
+      bToA: dir?.bToA,
+      checkedAt,
+      source: 'health',
+      sharedHubInbound,
+      hubPeSlot: tunnel.hubPeSlot ?? null,
+    });
+  } catch (e) {
+    srv6RuntimeLog.warn(
+      `采集 SRv6 隧道 ${tunnel.id} 累计流量快照失败（不影响巡检）:`,
+      e instanceof Error ? e.message : String(e),
+    );
+    return null;
+  }
+}
+
+/** 参数化 UPDATE 落库累计流量快照，避免触动 updatedAt */
+export async function persistSrv6TrafficSnapshots(
+  entries: Array<{ tunnelId: string; snapshot: Srv6TunnelTrafficSnapshot }>,
+): Promise<void> {
+  if (!entries.length) return;
+  try {
+    for (const entry of entries) {
+      await AppDataSource.query(
+        `UPDATE "srv6_tunnels" SET "lastTrafficSnapshotJson" = ? WHERE "id" = ?`,
+        [JSON.stringify(entry.snapshot), entry.tunnelId],
+      );
+    }
+  } catch (e) {
+    srv6RuntimeLog.warn(
+      '保存 SRv6 隧道累计流量快照失败（非致命）:',
+      e instanceof Error ? e.message : String(e),
+    );
+  }
+}

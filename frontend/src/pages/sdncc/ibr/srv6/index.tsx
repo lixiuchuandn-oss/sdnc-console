@@ -6,13 +6,29 @@ import { useNavigate } from 'react-router-dom';
 import PageContainer from '../../../../components/PageContainer';
 import ResourceActionsDropdown from '../../../../components/ResourceActionsDropdown';
 import type { ColumnsType } from 'antd/es/table';
-import { apiPost } from '../../../../services/api';
+import {
+  apiPost,
+  type Srv6EndpointRuntime,
+  type Srv6HaSlotRuntime,
+  type Srv6HealthVerdict,
+  type Srv6TunnelHealthReport,
+  type Srv6TunnelTrafficSnapshot,
+} from '../../../../services/api';
 import { useAuth } from '../../../../contexts/AuthContext';
 import { hasPermissionForAction } from '../../../../utils/accessMapping';
 import type { IbrSectionEmbedProps } from '../lib/embedProps';
 import { loadIbrVrCatalog } from '../lib/ibrVrCatalog';
+import { isHaLiveSnapshotStale } from '../ha-groups/haGroupLiveFormat';
 import Srv6HealthCheckModal from './Srv6HealthCheckModal';
+import {
+  evaluateCeHaDisplay,
+  formatTrafficSnapshotLines,
+  getSrv6RuntimeColumnMeta,
+  inferSrv6HealthVerdict,
+} from './srv6LiveFormat';
 // 复用 VR 页的样式（page-toolbar / toolbar-container / toolbar-actions / vr-table）
+
+const DEFAULT_HIDDEN_COLUMNS = ['traffic'];
 
 interface Srv6TunnelRow {
   id: string;
@@ -33,11 +49,18 @@ interface Srv6TunnelRow {
     peerPublicNeighbor?: string;
   } | null;
   rdRtMeta?: { rtCommon?: string } | null;
-  /** 配置面对账摘要（非 live BGP；无隧道级流量） */
+  /** 配置面对账摘要 */
   configHealth?: 'ok' | 'drift' | 'missing_archive' | 'endpoint_missing' | null;
   configHealthMessage?: string | null;
   configHealthIssueCount?: number;
   configHealthCheckedAt?: string | null;
+  endpointRuntime?: Partial<Record<'peA' | 'peB' | 'ceA' | 'ceB', Srv6EndpointRuntime>>;
+  haRuntime?: { ceA?: Srv6HaSlotRuntime | null; ceB?: Srv6HaSlotRuntime | null };
+  lastHealthStatus?: Srv6HealthVerdict | null;
+  lastHealthSummary?: string | null;
+  lastHealthCheckedAt?: string | null;
+  lastHealthReport?: Srv6TunnelHealthReport | null;
+  lastTrafficSnapshot?: Srv6TunnelTrafficSnapshot | null;
 }
 
 function mapSrv6TunnelRow(it: any): Srv6TunnelRow {
@@ -62,21 +85,77 @@ function mapSrv6TunnelRow(it: any): Srv6TunnelRow {
     configHealthMessage: it.configHealthMessage ?? null,
     configHealthIssueCount: it.configHealthIssueCount ?? 0,
     configHealthCheckedAt: it.configHealthCheckedAt ?? null,
+    endpointRuntime: it.endpointRuntime ?? undefined,
+    haRuntime: it.haRuntime ?? undefined,
+    lastHealthStatus: it.lastHealthStatus ?? null,
+    lastHealthSummary: it.lastHealthSummary ?? null,
+    lastHealthCheckedAt: it.lastHealthCheckedAt ?? null,
+    lastHealthReport: it.lastHealthReport ?? null,
+    lastTrafficSnapshot: it.lastTrafficSnapshot ?? null,
   };
+}
+
+function renderEndpointOfflineTag(healthStatus?: string | null) {
+  if (String(healthStatus || '').toUpperCase() !== 'OFFLINE') return null;
+  return (
+    <Tag color="red" style={{ marginLeft: 6, marginInlineEnd: 0 }}>
+      离线
+    </Tag>
+  );
+}
+
+function renderSrv6ListPeCell(
+  uuid: string,
+  runtime: Srv6EndpointRuntime | undefined,
+  vrLabel: (id?: string | null) => string,
+) {
+  const device = vrLabel(uuid);
+  const offlineTag = renderEndpointOfflineTag(runtime?.healthStatus);
+  if (!offlineTag) return device;
+  return (
+    <span title={uuid}>
+      {device}
+      {offlineTag}
+    </span>
+  );
 }
 
 function renderSrv6ListCeCell(
   uuid: string,
   haGroupName: string | null | undefined,
+  runtime: Srv6EndpointRuntime | undefined,
+  haRuntime: Srv6HaSlotRuntime | null | undefined,
   vrLabel: (id?: string | null) => string,
+  onOpenHaGroups: () => void,
 ) {
   const device = vrLabel(uuid);
-  if (!haGroupName) return device;
+  const offlineTag = renderEndpointOfflineTag(runtime?.healthStatus);
+  const haMeta = evaluateCeHaDisplay(haRuntime);
+  if (!haMeta && !haGroupName && !offlineTag) return device;
+  if (!haMeta && !haGroupName) {
+    return (
+      <span title={uuid}>
+        {device}
+        {offlineTag}
+      </span>
+    );
+  }
+  const tagText = haMeta?.tagText || haGroupName || '';
+  const tip = haMeta?.tipLines?.length
+    ? haMeta.tipLines.join('\n')
+    : `端点设备：${device}`;
   return (
-    <Tooltip title={`端点设备：${device}`}>
+    <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
       <span>
         {device}
-        <Tag style={{ marginLeft: 6 }}>{haGroupName}</Tag>
+        {offlineTag}
+        <Tag
+          color={haMeta?.tagColor}
+          style={{ marginLeft: 6, marginInlineEnd: 0, cursor: 'pointer' }}
+          onClick={onOpenHaGroups}
+        >
+          {tagText}
+        </Tag>
       </span>
     </Tooltip>
   );
@@ -140,7 +219,40 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
       try {
         const withHealth = await fetchSrv6Tunnels({ skipCache: true, includeHealth: true });
         if (gen !== loadGenRef.current) return;
-        setTunnels((Array.isArray(withHealth) ? withHealth : []).map(mapSrv6TunnelRow));
+        const mapped = (Array.isArray(withHealth) ? withHealth : []).map(mapSrv6TunnelRow);
+        setTunnels((prev) => {
+          const prevMap = new Map(prev.map((item) => [item.id, item]));
+          return mapped.map((next) => {
+            const cur = prevMap.get(next.id);
+            if (!cur) return next;
+            let merged = next;
+            if (cur.lastHealthCheckedAt) {
+              const curTs = new Date(cur.lastHealthCheckedAt).getTime();
+              const nextTs = next.lastHealthCheckedAt
+                ? new Date(next.lastHealthCheckedAt).getTime()
+                : 0;
+              if (curTs > nextTs) {
+                merged = {
+                  ...merged,
+                  lastHealthStatus: cur.lastHealthStatus,
+                  lastHealthSummary: cur.lastHealthSummary,
+                  lastHealthCheckedAt: cur.lastHealthCheckedAt,
+                  lastHealthReport: cur.lastHealthReport,
+                };
+              }
+            }
+            if (cur.lastTrafficSnapshot?.checkedAt) {
+              const curT = new Date(cur.lastTrafficSnapshot.checkedAt).getTime();
+              const nextT = next.lastTrafficSnapshot?.checkedAt
+                ? new Date(next.lastTrafficSnapshot.checkedAt).getTime()
+                : 0;
+              if (curT > nextT) {
+                merged = { ...merged, lastTrafficSnapshot: cur.lastTrafficSnapshot };
+              }
+            }
+            return merged;
+          });
+        });
       } catch (he: any) {
         if (gen !== loadGenRef.current) return;
         console.warn('SRv6 配置健康 enrich 失败:', he);
@@ -252,6 +364,42 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
     return items;
   };
 
+  const openHealthModal = useCallback((row: Srv6TunnelRow) => {
+    setHealthRow(row);
+    setHealthModalOpen(true);
+  }, []);
+
+  const handleHealthReportUpdated = useCallback(
+    (tunnelId: string, report: Srv6TunnelHealthReport) => {
+      const verdict = inferSrv6HealthVerdict(report);
+      setTunnels((prev) =>
+        prev.map((item) => {
+          if (item.id !== tunnelId) return item;
+          return {
+            ...item,
+            lastHealthStatus: verdict,
+            lastHealthSummary: report.summary ?? null,
+            lastHealthCheckedAt: report.checkedAt,
+            lastHealthReport: report,
+            lastTrafficSnapshot: report.trafficSnapshot ?? item.lastTrafficSnapshot ?? null,
+          };
+        }),
+      );
+      setHealthRow((prev) => {
+        if (!prev || prev.id !== tunnelId) return prev;
+        return {
+          ...prev,
+          lastHealthStatus: verdict,
+          lastHealthSummary: report.summary ?? null,
+          lastHealthCheckedAt: report.checkedAt,
+          lastHealthReport: report,
+          lastTrafficSnapshot: report.trafficSnapshot ?? prev.lastTrafficSnapshot ?? null,
+        };
+      });
+    },
+    [],
+  );
+
   const handleRowActionClick = (row: Srv6TunnelRow): MenuProps['onClick'] => ({ key }) => {
     switch (key) {
       case 'topology':
@@ -263,8 +411,7 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
         navigate(`/admin/interconnect/srv6/create?editId=${encodeURIComponent(row.id)}`);
         break;
       case 'health':
-        setHealthRow(row);
-        setHealthModalOpen(true);
+        openHealthModal(row);
         break;
       case 'delete': {
         Modal.confirm({
@@ -377,14 +524,42 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
     {
       title: 'CE-A',
       key: 'ceA',
-      render: (_: unknown, row) => renderSrv6ListCeCell(row.ceA, row.ceAHaGroupName, vrLabel),
+      render: (_: unknown, row) =>
+        renderSrv6ListCeCell(
+          row.ceA,
+          row.ceAHaGroupName,
+          row.endpointRuntime?.ceA,
+          row.haRuntime?.ceA,
+          vrLabel,
+          () => navigate('/admin/interconnect/ha-groups'),
+        ),
     },
-    { title: 'PE-A', dataIndex: 'peA', key: 'peA', render: (id: string) => vrLabel(id) },
-    { title: 'PE-B', dataIndex: 'peB', key: 'peB', render: (id: string) => vrLabel(id) },
+    {
+      title: 'PE-A',
+      dataIndex: 'peA',
+      key: 'peA',
+      render: (id: string, row) =>
+        renderSrv6ListPeCell(id, row.endpointRuntime?.peA, vrLabel),
+    },
+    {
+      title: 'PE-B',
+      dataIndex: 'peB',
+      key: 'peB',
+      render: (id: string, row) =>
+        renderSrv6ListPeCell(id, row.endpointRuntime?.peB, vrLabel),
+    },
     {
       title: 'CE-B',
       key: 'ceB',
-      render: (_: unknown, row) => renderSrv6ListCeCell(row.ceB, row.ceBHaGroupName, vrLabel),
+      render: (_: unknown, row) =>
+        renderSrv6ListCeCell(
+          row.ceB,
+          row.ceBHaGroupName,
+          row.endpointRuntime?.ceB,
+          row.haRuntime?.ceB,
+          vrLabel,
+          () => navigate('/admin/interconnect/ha-groups'),
+        ),
     },
     {
       title: '生命周期',
@@ -442,13 +617,69 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
       },
     },
     {
+      title: '运行状态',
+      key: 'runtimeStatus',
+      render: (_: unknown, row) => {
+        const hasOfflineEndpoint = (['peA', 'peB', 'ceA', 'ceB'] as const).some(
+          (slot) =>
+            String(row.endpointRuntime?.[slot]?.healthStatus || '').toUpperCase() === 'OFFLINE',
+        );
+        const meta = getSrv6RuntimeColumnMeta({
+          status: row.lastHealthStatus,
+          hasOfflineEndpoint,
+          haA: row.haRuntime?.ceA,
+          haB: row.haRuntime?.ceB,
+        });
+        const stale = isHaLiveSnapshotStale(row.lastHealthCheckedAt);
+        const tip = [
+          row.lastHealthSummary || '尚未执行手动健康巡检',
+          meta.extraTip || '',
+          row.lastHealthCheckedAt
+            ? `巡检于 ${new Date(row.lastHealthCheckedAt).toLocaleString()}${stale ? '（快照已超过 30 分钟，建议重新巡检）' : ''}`
+            : '',
+          hasOfflineEndpoint ? '提示：当前有端点实例在控制器目录呈 OFFLINE。' : '',
+          '来自最近一次手动「健康巡检」，不等于「配置健康」；列表刷新不会自动探测设备。点击查看或重新巡检。',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        return (
+          <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>}>
+            <span role="button" style={{ cursor: 'pointer' }} onClick={() => openHealthModal(row)}>
+              <Tag color={meta.color}>{meta.label}</Tag>
+            </span>
+          </Tooltip>
+        );
+      },
+    },
+    {
       title: '流量',
       key: 'traffic',
-      render: () => (
-        <Tooltip title="设备/CSMCTL 暂无 SRv6 隧道级字节·报文；CE 侧 IPsec 见 IPsecVPN 列表或 IBR Console → SA">
-          <span style={{ color: '#86909c' }}>—</span>
-        </Tooltip>
-      ),
+      render: (_: unknown, row) => {
+        const lines = formatTrafficSnapshotLines(row.lastTrafficSnapshot);
+        const goTopo = () =>
+          navigate(`/admin/interconnect/srv6/architecture?tunnelId=${encodeURIComponent(row.id)}`);
+        if (!lines) {
+          return (
+            <Tooltip title="暂无累计流量快照（可运行一次「健康巡检」或打开「隧道拓扑」采集）；点击前往「隧道拓扑」查看实时速率（bps / pps）">
+              <span role="button" style={{ color: '#86909c', cursor: 'pointer' }} onClick={goTopo}>
+                —
+              </span>
+            </Tooltip>
+          );
+        }
+        return (
+          <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{lines.tooltip}</span>}>
+            <div
+              role="button"
+              style={{ fontSize: 12, lineHeight: '17px', cursor: 'pointer', whiteSpace: 'nowrap' }}
+              onClick={goTopo}
+            >
+              <div>{lines.aToB}</div>
+              <div style={{ color: '#4e5969' }}>{lines.bToA}</div>
+            </div>
+          </Tooltip>
+        );
+      },
     },
     { title: '创建时间', dataIndex: 'createdAt', key: 'time', render: (d: string) => new Date(d).toLocaleString() },
     {
@@ -498,7 +729,11 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
     message.loading({ content: '正在同步 VR 与隧道数据...', key: 'srv6_refresh' });
     try {
       await apiPost('/api/vr-instances/refresh', {});
-      await loadSrv6Tunnels(true);
+      const [, catalog] = await Promise.all([
+        loadSrv6Tunnels(true),
+        loadIbrVrCatalog({ force: true }).catch(() => null),
+      ]);
+      if (catalog?.nameMap) setVrNameMap(catalog.nameMap);
       message.success({ content: '同步完成', key: 'srv6_refresh' });
     } catch {
       message.error({ content: '同步失败，请稍后重试', key: 'srv6_refresh' });
@@ -548,7 +783,7 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
       onRefresh={() => {
         void forceRefresh();
       }}
-      defaultHiddenColumns={[]}
+      defaultHiddenColumns={DEFAULT_HIDDEN_COLUMNS}
       toolbarLeft={(
         <Form
           className="toolbar-container"
@@ -572,6 +807,8 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
             <Select mode="multiple" allowClear placeholder="状态" className="toolbar-filter">
               <Select.Option value="creating">创建中</Select.Option>
               <Select.Option value="available">可用</Select.Option>
+              <Select.Option value="degraded">已降级</Select.Option>
+              <Select.Option value="error">异常</Select.Option>
             </Select>
           </Form.Item>
           <button
@@ -695,6 +932,7 @@ const SRv6Page: React.FC<IbrSectionEmbedProps> = ({ embedded = false, scopedVrUu
           setHealthModalOpen(false);
           setHealthRow(null);
         }}
+        onReportUpdated={handleHealthReportUpdated}
       />
 
     </PageContainer>

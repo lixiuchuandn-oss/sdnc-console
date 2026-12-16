@@ -94,6 +94,22 @@ export class SRv6Tunnel {
   @Column({ type: 'varchar', length: 36, nullable: true })
   peBRrDomainId?: string | null;
 
+  /** 最近一次手动健康巡检完整报告 JSON（与配置健康 / 生命周期解耦） */
+  @Column({ type: 'text', nullable: true })
+  lastHealthReportJson?: string | null;
+
+  /** 最近一次手动健康巡检结论（healthy / degraded / critical / unknown） */
+  @Column({ type: 'varchar', length: 32, nullable: true })
+  lastHealthStatus?: string | null;
+
+  /** 最近一次手动健康巡检时间 */
+  @Column({ type: 'datetime', nullable: true })
+  lastHealthCheckedAt?: Date | null;
+
+  /** 最近一次 PE localsid 累计入向流量快照 JSON（由健康巡检或拓扑运行态写入，不含瞬时速率） */
+  @Column({ type: 'text', nullable: true })
+  lastTrafficSnapshotJson?: string | null;
+
   @CreateDateColumn()
   createdAt!: Date;
 

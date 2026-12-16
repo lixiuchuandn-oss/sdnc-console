@@ -171,3 +171,49 @@ export async function ensureIbrHaGroupLastLiveColumns() {
     throw error;
   }
 }
+
+/** 兼容旧库：srv6_tunnels.lastHealth* 与 lastTrafficSnapshotJson */
+export async function ensureSrv6TunnelRuntimeSnapshotColumns() {
+  try {
+    if (!AppDataSource.isInitialized) {
+      dbLog.warn('数据库未初始化，跳过 srv6_tunnels.runtimeSnapshot 检查');
+      return;
+    }
+    const tables = await AppDataSource.query(
+      `SELECT name FROM sqlite_master WHERE type='table' AND name='srv6_tunnels'`,
+    );
+    if (!Array.isArray(tables) || tables.length === 0) return;
+    const cols = await AppDataSource.query(`PRAGMA table_info(srv6_tunnels)`);
+    const names = new Set(
+      Array.isArray(cols) ? cols.map((c: { name?: string }) => String(c.name || '')) : [],
+    );
+    if (!names.has('lastHealthReportJson')) {
+      dbLog.info('为 srv6_tunnels 表添加 lastHealthReportJson 列...');
+      await AppDataSource.query(`ALTER TABLE "srv6_tunnels" ADD COLUMN "lastHealthReportJson" text`);
+    }
+    if (!names.has('lastHealthStatus')) {
+      dbLog.info('为 srv6_tunnels 表添加 lastHealthStatus 列...');
+      await AppDataSource.query(
+        `ALTER TABLE "srv6_tunnels" ADD COLUMN "lastHealthStatus" varchar(32)`,
+      );
+    }
+    if (!names.has('lastHealthCheckedAt')) {
+      dbLog.info('为 srv6_tunnels 表添加 lastHealthCheckedAt 列...');
+      await AppDataSource.query(
+        `ALTER TABLE "srv6_tunnels" ADD COLUMN "lastHealthCheckedAt" datetime`,
+      );
+    }
+    if (!names.has('lastTrafficSnapshotJson')) {
+      dbLog.info('为 srv6_tunnels 表添加 lastTrafficSnapshotJson 列...');
+      await AppDataSource.query(
+        `ALTER TABLE "srv6_tunnels" ADD COLUMN "lastTrafficSnapshotJson" text`,
+      );
+    }
+  } catch (error) {
+    dbLog.error(
+      'srv6_tunnels.runtimeSnapshot 迁移失败:',
+      error instanceof Error ? error.message : String(error),
+    );
+    throw error;
+  }
+}

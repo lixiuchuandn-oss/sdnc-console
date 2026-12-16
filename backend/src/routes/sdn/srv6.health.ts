@@ -5,6 +5,7 @@ import type {
   Srv6EndpointInjectedDelta,
   Srv6InjectedDelta,
   Srv6Ipv6RouteDelta,
+  Srv6TunnelTrafficSnapshot,
 } from '../../entities/vRouter/srv6Tunnel.types';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
 import {
@@ -17,7 +18,9 @@ import { computeCeFingerprint } from './srv6.archive';
 import { reconcileSrv6Vr } from './srv6.reconcile';
 import { formatIpv6HextetsCanonical, parseIpv6ToHextets } from './srv6.validation';
 
-export type Srv6HealthStepStatus = 'pass' | 'fail' | 'skip';
+export type Srv6HealthStepStatus = 'pass' | 'warn' | 'fail' | 'skip';
+
+export type Srv6HealthVerdict = 'healthy' | 'degraded' | 'critical' | 'unknown';
 
 export type Srv6HealthStepKey = 'bgp' | 'privateBgp' | 'dataplane' | 'ceReach';
 
@@ -48,7 +51,44 @@ export type Srv6TunnelHealthReport = {
   endpoints: Srv6HealthEndpoint[];
   steps: Srv6HealthStep[];
   checkedAt: string;
+  verdict?: Srv6HealthVerdict;
+  summary?: string;
+  trafficSnapshot?: Srv6TunnelTrafficSnapshot | null;
 };
+
+export function evaluateSrv6HealthVerdict(
+  steps: Srv6HealthStep[],
+): { verdict: Srv6HealthVerdict; summary: string } {
+  if (!steps.length) {
+    return { verdict: 'unknown', summary: '暂无巡检数据' };
+  }
+  const failed = steps.filter((s) => s.status === 'fail');
+  if (failed.length > 0) {
+    return {
+      verdict: 'critical',
+      summary: failed.map((s) => s.message).join('；'),
+    };
+  }
+  const warned = steps.filter((s) => s.status === 'warn');
+  if (warned.length > 0) {
+    return {
+      verdict: 'degraded',
+      summary: warned.map((s) => s.message).join('；'),
+    };
+  }
+  const passed = steps.filter((s) => s.status === 'pass').length;
+  const skipped = steps.filter((s) => s.status === 'skip').length;
+  if (passed > 0) {
+    return {
+      verdict: 'healthy',
+      summary:
+        skipped > 0
+          ? `隧道巡检通过（${passed} 项通过，${skipped} 项跳过）`
+          : '隧道巡检全部通过（BGP、数据面与 CE 双向互通正常）',
+    };
+  }
+  return { verdict: 'unknown', summary: '巡检结果待确认' };
+}
 
 const tunnelRepo = () => AppDataSource.getRepository(SRv6Tunnel);
 const vrRepo = () => AppDataSource.getRepository(VRConfig);
@@ -559,6 +599,7 @@ export async function buildSrv6TunnelHealth(tunnelId: string): Promise<Srv6Tunne
   ]);
 
   const steps: Srv6HealthStep[] = [bgpStep, privateStep, dataplaneStep, ceReachStep];
+  const { verdict, summary } = evaluateSrv6HealthVerdict(steps);
 
   return {
     tunnelId: tunnel.id,
@@ -571,5 +612,7 @@ export async function buildSrv6TunnelHealth(tunnelId: string): Promise<Srv6Tunne
     endpoints,
     steps,
     checkedAt: new Date().toISOString(),
+    verdict,
+    summary,
   };
 }

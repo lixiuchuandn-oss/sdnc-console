@@ -1,10 +1,12 @@
 import {
   bgpFromExpectations,
+  buildTrafficSnapshot,
   computeTunnelDirections,
   publicBgpState,
   privateBgpFromExpectations,
   prefixReceivedFromExpectations,
   seedSamplesFromCounters,
+  toTrafficDirectionSnapshot,
   vbrasFromStatus,
   vrrpRoleFromShow,
   __resetRuntimeSamples,
@@ -273,4 +275,58 @@ describe('srv6.runtime vrrpRoleFromShow', () => {
   it('sync group MASTER → master', () => expect(vrrpRoleFromShow(inst('BACKUP'), grp('MASTER'))).toBe('master'));
   it('instances BACKUP when no group → backup', () => expect(vrrpRoleFromShow(inst('BACKUP'), '')).toBe('backup'));
   it('empty → null', () => expect(vrrpRoleFromShow('', '')).toBeNull());
+});
+
+describe('srv6.runtime traffic snapshot helpers', () => {
+  it('strips transient rate fields and keeps goodTotal/localsid/state', () => {
+    expect(
+      toTrafficDirectionSnapshot({
+        state: 'active',
+        localsid: '2200::1:0:0:100',
+        pps: 120,
+        bps: 96000,
+        badDelta: 2,
+        goodTotal: { packets: 500, bytes: 42000 },
+      }),
+    ).toEqual({
+      state: 'active',
+      localsid: '2200::1:0:0:100',
+      goodTotal: { packets: 500, bytes: 42000 },
+    });
+  });
+
+  it('returns null when both directions are unknown', () => {
+    expect(
+      buildTrafficSnapshot({
+        aToB: { state: 'unknown' },
+        bToA: { state: 'unknown' },
+        checkedAt: '2026-12-16T00:00:00.000Z',
+        source: 'health',
+      }),
+    ).toBeNull();
+  });
+
+  it('marks inbound Hub direction as hub_aggregate on REUSE_VRF while preserving not_effective', () => {
+    const snapB = buildTrafficSnapshot({
+      aToB: { state: 'sampling', localsid: '2200::1', goodTotal: { packets: 10, bytes: 1000 } },
+      bToA: { state: 'not_effective' },
+      checkedAt: '2026-12-16T00:00:00.000Z',
+      source: 'health',
+      sharedHubInbound: true,
+      hubPeSlot: 'peB',
+    });
+    expect(snapB?.aToB.state).toBe('hub_aggregate');
+    expect(snapB?.bToA.state).toBe('not_effective');
+
+    const snapA = buildTrafficSnapshot({
+      aToB: { state: 'active', goodTotal: { packets: 10, bytes: 1000 } },
+      bToA: { state: 'sampling', goodTotal: { packets: 20, bytes: 2000 } },
+      checkedAt: '2026-12-16T00:00:00.000Z',
+      source: 'topology',
+      sharedHubInbound: true,
+      hubPeSlot: 'peA',
+    });
+    expect(snapA?.aToB.state).toBe('active');
+    expect(snapA?.bToA.state).toBe('hub_aggregate');
+  });
 });

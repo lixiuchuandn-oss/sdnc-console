@@ -383,10 +383,41 @@ export const fetchSrv6Tunnel = async (
   });
 };
 
+export type Srv6HealthVerdict = 'healthy' | 'degraded' | 'critical' | 'unknown';
+
 export type Srv6TunnelHealthStep = {
   key: 'bgp' | 'privateBgp' | 'dataplane' | 'ceReach';
-  status: 'pass' | 'fail' | 'skip';
+  status: 'pass' | 'warn' | 'fail' | 'skip';
   message: string;
+};
+
+export type Srv6TrafficDirectionSnapshot = {
+  state: 'active' | 'sampling' | 'not_effective' | 'hub_aggregate' | 'unknown';
+  localsid?: string;
+  goodTotal?: { packets: number; bytes: number };
+};
+
+export type Srv6TunnelTrafficSnapshot = {
+  checkedAt: string;
+  source: 'health' | 'topology';
+  aToB: Srv6TrafficDirectionSnapshot;
+  bToA: Srv6TrafficDirectionSnapshot;
+};
+
+export type Srv6EndpointRuntime = {
+  healthStatus: string | null;
+};
+
+export type Srv6HaSlotRuntime = {
+  haGroupId: string;
+  haGroupName: string;
+  memberRole: 'primary' | 'backup';
+  lastLiveStatus: 'healthy' | 'failover_active' | 'degraded_takeover' | 'critical' | 'unknown' | null;
+  lastLiveSummary: string | null;
+  lastLiveCheckedAt: string | null;
+  primaryDown: boolean | null;
+  peerVrUuid: string;
+  peerHealthStatus: string | null;
 };
 
 export type Srv6TunnelHealthReport = {
@@ -409,6 +440,9 @@ export type Srv6TunnelHealthReport = {
   }>;
   steps: Srv6TunnelHealthStep[];
   checkedAt: string;
+  verdict?: Srv6HealthVerdict;
+  summary?: string;
+  trafficSnapshot?: Srv6TunnelTrafficSnapshot | null;
 };
 
 /** 隧道健康巡检：BGP 公网/私网邻居、SRv6 数据面、CE A↔B LAN Ping */

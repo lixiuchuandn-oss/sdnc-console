@@ -1,6 +1,7 @@
 import {
   collectExpectedNeighbors,
   collectExpectedSidRoutes,
+  evaluateSrv6HealthVerdict,
   findLiveNeighbor,
   isBgpSessionUp,
   isSidRouteExpectation,
@@ -150,5 +151,35 @@ describe('srv6.health helpers', () => {
       sidRoutePresentInLive([], 'S  2400::/64 [1/0] via 2400::1:0:0:100, eth0', '2400:0:0:0::/64', '2400:0:0:0:1::100'),
     ).toBe(true);
     expect(sidRoutePresentInLive([], '', '240f:2099::/64', '203::99')).toBe(false);
+  });
+
+  test('evaluateSrv6HealthVerdict distinguishes healthy, skipped, degraded, critical and unknown', () => {
+    expect(evaluateSrv6HealthVerdict([]).verdict).toBe('unknown');
+    expect(
+      evaluateSrv6HealthVerdict([
+        { key: 'bgp', status: 'pass', message: 'ok' },
+        { key: 'privateBgp', status: 'pass', message: 'ok' },
+        { key: 'dataplane', status: 'pass', message: 'ok' },
+        { key: 'ceReach', status: 'pass', message: 'ok' },
+      ]).verdict,
+    ).toBe('healthy');
+    const withSkip = evaluateSrv6HealthVerdict([
+      { key: 'bgp', status: 'pass', message: 'ok' },
+      { key: 'ceReach', status: 'skip', message: 'skipped' },
+    ]);
+    expect(withSkip.verdict).toBe('healthy');
+    expect(withSkip.summary).toContain('跳过');
+    expect(
+      evaluateSrv6HealthVerdict([
+        { key: 'bgp', status: 'pass', message: 'ok' },
+        { key: 'privateBgp', status: 'warn', message: 'partial' },
+      ]).verdict,
+    ).toBe('degraded');
+    expect(
+      evaluateSrv6HealthVerdict([
+        { key: 'bgp', status: 'warn', message: 'warn' },
+        { key: 'ceReach', status: 'fail', message: 'timeout' },
+      ]),
+    ).toEqual({ verdict: 'critical', summary: 'timeout' });
   });
 });

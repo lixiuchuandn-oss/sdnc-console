@@ -1,9 +1,12 @@
 import { Router, Request, Response } from 'express';
 import { In } from 'typeorm';
 import { AppDataSource } from '../../config/database';
+import { logger } from '../../utils/logger';
 import { IbrHaGroup } from '../../entities/vRouter/IbrHaGroup';
 import { SRv6Tunnel, SRv6Status } from '../../entities/vRouter/SRv6Tunnel';
+import { VRCacheBasic } from '../../entities/vRouter/VRCacheBasic';
 import { VRConfig } from '../../entities/vRouter/VRConfig';
+import type { Srv6TunnelTrafficSnapshot } from '../../entities/vRouter/srv6Tunnel.types';
 import {
   pushVRConfig,
   sanitizeConfig,
@@ -27,11 +30,23 @@ import {
   isHubTunnel,
 } from './srv6.hub';
 import { resolveHubBindingsWithInventory } from './srv6.hubInventory';
-import { buildSrv6TunnelHealth } from './srv6.health';
+import { buildSrv6TunnelHealth, evaluateSrv6HealthVerdict } from './srv6.health';
 import { buildSrv6TunnelHealthSummaries } from './srv6.listHealth';
 import { reconcileAllSrv6Vrs } from './srv6.reconcile';
 import { buildSrv6Topology } from './srv6.topology';
-import { buildSrv6TopologyRuntime } from './srv6.runtime';
+import {
+  buildSrv6TopologyRuntime,
+  buildTrafficSnapshot,
+  persistSrv6TrafficSnapshots,
+  sampleSrv6TunnelTrafficSnapshot,
+} from './srv6.runtime';
+import {
+  buildCeHaRuntimeIndex,
+  buildSrv6TunnelRuntimeProjection,
+  readVrHealthStatus,
+  shouldClearSrv6HealthOnUpdate,
+  type Srv6HealthClearComparable,
+} from './srv6.runtimeView';
 import { findSrv6TunnelsReferencingVr } from './srv6.references';
 import { alignReuseVrfTunnelArchive } from './srv6.reuseRdRt';
 import { syncSrv6TunnelPlatformConfigs } from './srv6.sync';
@@ -48,12 +63,61 @@ import {
 } from '../../services/vrouter/haGroupTunnelMetadata';
 
 export const srv6Routes = Router();
+const srv6Log = logger.child('SRv6');
 const repo = () => AppDataSource.getRepository(SRv6Tunnel);
 const vrConfigRepo = () => AppDataSource.getRepository(VRConfig);
+const vrCacheBasicRepo = () => AppDataSource.getRepository(VRCacheBasic);
 
-async function loadCeHaAnnotationIndex() {
+function cloneComparableValue<T>(value: T): T {
+  if (value == null || typeof value !== 'object') return value;
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function captureComparableFields(t: Srv6HealthClearComparable): Srv6HealthClearComparable {
+  return {
+    peA: t.peA,
+    peB: t.peB,
+    ceA: t.ceA,
+    ceB: t.ceB,
+    tunnelTopology: t.tunnelTopology,
+    hubPeSlot: t.hubPeSlot,
+    hubVrfMode: t.hubVrfMode,
+    injectedDelta: cloneComparableValue(t.injectedDelta),
+    endpointFingerprint: cloneComparableValue(t.endpointFingerprint),
+    hubBindings: cloneComparableValue(t.hubBindings),
+  };
+}
+
+async function loadSrv6RuntimeContext(
+  tunnels: Array<Pick<SRv6Tunnel, 'peA' | 'peB' | 'ceA' | 'ceB'>>,
+) {
   const groups = await AppDataSource.getRepository(IbrHaGroup).find({ relations: ['members'] });
-  return buildCeHaAnnotationIndex(groups);
+  const haIndex = buildCeHaAnnotationIndex(groups);
+  const uuids = new Set<string>();
+  for (const t of tunnels) {
+    for (const slot of ['peA', 'peB', 'ceA', 'ceB'] as const) {
+      const id = String(t[slot] || '').trim();
+      if (id) uuids.add(id);
+    }
+  }
+  for (const g of groups) {
+    for (const m of g.members || []) {
+      const id = String(m.vrUuid || '').trim();
+      if (id) uuids.add(id);
+    }
+  }
+  const cacheRows = uuids.size
+    ? await vrCacheBasicRepo().find({
+        where: { uuid: In([...uuids]) },
+        select: ['uuid', 'data'],
+      })
+    : [];
+  const healthStatusByVr = new Map<string, string | null>();
+  for (const row of cacheRows) {
+    healthStatusByVr.set(row.uuid, readVrHealthStatus(row.data));
+  }
+  const haRuntimeIndex = buildCeHaRuntimeIndex(groups, healthStatusByVr);
+  return { haIndex, healthStatusByVr, haRuntimeIndex };
 }
 
 const applyArchiveToTunnelEntity = (
@@ -102,8 +166,16 @@ srv6Routes.get('/', async (req, res, next) => {
       }
     }
     const list = await repo().find({ order: { createdAt: 'DESC' } });
-    const haIndex = await loadCeHaAnnotationIndex();
-    const presented = presentSrv6TunnelsWithLiveHa(list, haIndex);
+    const { haIndex, healthStatusByVr, haRuntimeIndex } = await loadSrv6RuntimeContext(list);
+    const rawById = new Map(list.map((t) => [t.id, t]));
+    const presented = presentSrv6TunnelsWithLiveHa(list, haIndex).map((t) => ({
+      ...t,
+      ...buildSrv6TunnelRuntimeProjection(
+        rawById.get(t.id) || t,
+        healthStatusByVr,
+        haRuntimeIndex,
+      ),
+    }));
     const includeHealth =
       String(req.query.includeHealth || '') === '1' ||
       String(req.query.includeHealth || '').toLowerCase() === 'true';
@@ -286,6 +358,7 @@ srv6Routes.put('/:id', async (req, res, next) => {
       return;
     }
 
+    const prevComparable = captureComparableFields(current);
     repo().merge(current, normalized.value);
     const vrRows = await vrConfigRepo().find({
       where: {
@@ -350,6 +423,13 @@ srv6Routes.put('/:id', async (req, res, next) => {
           current.hubVrfMode,
         );
       }
+    }
+
+    if (shouldClearSrv6HealthOnUpdate(prevComparable, current)) {
+      current.lastHealthReportJson = null;
+      current.lastHealthStatus = null;
+      current.lastHealthCheckedAt = null;
+      current.lastTrafficSnapshotJson = null;
     }
 
     const saved = await repo().save(current);
@@ -446,7 +526,19 @@ srv6Routes.get('/topology-runtime', async (req, res, next) => {
       return;
     }
     const sample = String(req.query.sample || '') === '2' ? 2 : 1;
-    res.json(await buildSrv6TopologyRuntime(ids, { sample }));
+    const runtime = await buildSrv6TopologyRuntime(ids, { sample });
+    const snapshotEntries: Array<{ tunnelId: string; snapshot: Srv6TunnelTrafficSnapshot }> = [];
+    for (const [tunnelId, entry] of Object.entries(runtime.tunnels || {})) {
+      const snapshot = buildTrafficSnapshot({
+        aToB: entry.directions?.aToB,
+        bToA: entry.directions?.bToA,
+        checkedAt: runtime.checkedAt,
+        source: 'topology',
+      });
+      if (snapshot) snapshotEntries.push({ tunnelId, snapshot });
+    }
+    await persistSrv6TrafficSnapshots(snapshotEntries);
+    res.json(runtime);
   } catch (e) {
     next(e);
   }
@@ -671,10 +763,40 @@ srv6Routes.get('/:id/health', async (req, res, next) => {
         return res.status(403).json({ message: '权限不足：需要读取权限 networks.srv6:read' });
       }
     }
-    const report = await buildSrv6TunnelHealth(String(req.params.id || ''));
+    const id = String(req.params.id || '').trim();
+    const tunnel = id ? await repo().findOne({ where: { id } }) : null;
+    if (!tunnel) {
+      res.status(404).json({ message: '未找到隧道' });
+      return;
+    }
+    const [report, rawTraffic] = await Promise.all([
+      buildSrv6TunnelHealth(id),
+      sampleSrv6TunnelTrafficSnapshot(tunnel),
+    ]);
     if (!report) {
       res.status(404).json({ message: '未找到隧道' });
       return;
+    }
+    if (rawTraffic) {
+      report.trafficSnapshot = { ...rawTraffic, checkedAt: report.checkedAt };
+    }
+    const verdict = report.verdict ?? evaluateSrv6HealthVerdict(report.steps).verdict;
+    // 原生 UPDATE 落库，避免触发 @UpdateDateColumn 变更隧道列表顺序，且不覆盖 status 生命周期
+    try {
+      await AppDataSource.query(
+        `UPDATE "srv6_tunnels" SET "lastHealthReportJson" = ?, "lastHealthStatus" = ?, "lastHealthCheckedAt" = ? WHERE "id" = ?`,
+        [JSON.stringify(report), verdict, report.checkedAt, report.tunnelId],
+      );
+    } catch (saveErr) {
+      srv6Log.warn(
+        `保存 SRv6 隧道 ${report.tunnelId} 巡检结果失败（已返回本次报告）:`,
+        saveErr instanceof Error ? saveErr.message : String(saveErr),
+      );
+    }
+    if (report.trafficSnapshot) {
+      await persistSrv6TrafficSnapshots([
+        { tunnelId: report.tunnelId, snapshot: report.trafficSnapshot },
+      ]);
     }
     res.json({ code: 200, msg: 'ok', data: report });
   } catch (e) {
@@ -706,9 +828,12 @@ srv6Routes.get('/:id', async (req, res, next) => {
       res.status(404).json({ message: '未找到隧道' });
       return;
     }
-    const haIndex = await loadCeHaAnnotationIndex();
+    const { haIndex, healthStatusByVr, haRuntimeIndex } = await loadSrv6RuntimeContext([item]);
     const [presented] = presentSrv6TunnelsWithLiveHa([item], haIndex);
-    res.json(presented);
+    res.json({
+      ...presented,
+      ...buildSrv6TunnelRuntimeProjection(item, healthStatusByVr, haRuntimeIndex),
+    });
   } catch (e) {
     next(e);
   }

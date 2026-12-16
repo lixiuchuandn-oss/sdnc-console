@@ -124,3 +124,17 @@ export type Srv6TunnelArchiveFields = {
   peARrDomainId?: string | null;
   peBRrDomainId?: string | null;
 };
+
+export type Srv6TrafficDirectionSnapshot = {
+  state: 'active' | 'sampling' | 'not_effective' | 'hub_aggregate' | 'unknown';
+  localsid?: string;
+  goodTotal?: { packets: number; bytes: number };
+};
+
+/** 持久化在 srv6_tunnels 上的同源累计流量快照（仅存累计计数，不存瞬时速率） */
+export type Srv6TunnelTrafficSnapshot = {
+  checkedAt: string;
+  source: 'health' | 'topology';
+  aToB: Srv6TrafficDirectionSnapshot;
+  bToA: Srv6TrafficDirectionSnapshot;
+};
