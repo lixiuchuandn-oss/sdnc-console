@@ -1,6 +1,6 @@
 {
   "name": "compute-tower-frontend",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "Compute Tower SDNC IBR 控制台前端",
   "private": true,
   "dependencies": {
