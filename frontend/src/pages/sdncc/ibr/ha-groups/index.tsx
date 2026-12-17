@@ -454,7 +454,7 @@ const IbrHaGroupsPage: React.FC = () => {
 						items={[
 							{
 								key: 'view',
-								label: '查看配置',
+								label: '查看详情',
 								onClick: () => void handleViewConfig(row),
 							},
 							...(canWrite
