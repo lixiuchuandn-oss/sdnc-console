@@ -11,10 +11,18 @@ import { iconOf } from '../../../utils/iconOf';
 export const ADMIN_HEADER_HEIGHT_PX = 64;
 
 export function firstMenuPathInCenter(center: { items?: unknown[] }): string | null {
-  const first = (center.items || [])[0] as { key?: string; children?: { key?: string }[] } | undefined;
-  const page = first?.children?.length ? first.children[0] : first;
-  const key = page && 'key' in page ? page.key : undefined;
-  return typeof key === 'string' && key.startsWith('/') ? key : null;
+  for (const raw of center.items || []) {
+    const item = raw as {
+      key?: string;
+      disabled?: boolean;
+      children?: { key?: string; disabled?: boolean }[];
+    };
+    if (item?.disabled) continue;
+    const page = item?.children?.length ? item.children.find((c) => !c?.disabled) : item;
+    const key = page && 'key' in page ? page.key : undefined;
+    if (typeof key === 'string' && key.startsWith('/')) return key;
+  }
+  return null;
 }
 
 /** 组内菜单：含 `parentId` 的项挂到父 RouteSpec 下为子菜单 */
@@ -31,20 +39,24 @@ export function buildGroupMenuChildren(specs: RouteSpec[]) {
           key: root.path,
           label: root.title || root.breadcrumbLabel || root.id,
           icon: iconOf(root.icon),
+          ...(root.menuDisabled ? { disabled: true } : {}),
         };
       }
       return {
         key: `__sub__${root.id}`,
         label: root.title || root.breadcrumbLabel || root.id,
         icon: iconOf(root.icon),
+        ...(root.menuDisabled ? { disabled: true } : {}),
         children: [
           {
             key: root.path,
             label: root.title || root.breadcrumbLabel || root.id,
+            ...(root.menuDisabled ? { disabled: true } : {}),
           },
           ...subs.map((s) => ({
             key: s.path,
             label: s.title || s.breadcrumbLabel || s.id,
+            ...(s.menuDisabled ? { disabled: true } : {}),
           })),
         ],
       };

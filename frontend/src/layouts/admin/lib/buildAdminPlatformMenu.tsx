@@ -42,6 +42,7 @@ export function buildAdminPlatformCenters(): AdminSidebarCenter[] {
         key: s.path,
         label: s.title || s.breadcrumbLabel || s.id,
         icon: iconOf(s.icon),
+        ...(s.menuDisabled ? { disabled: true } : {}),
       }));
     const flatGroupedItems = buildGroupMenuChildren(sortSpecsByGroupAndOrder(groupedSpecs));
 

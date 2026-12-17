@@ -2,10 +2,8 @@ import React, { useMemo } from 'react';
 import type { MenuProps } from 'antd';
 import { Badge, Progress, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { message } from 'antd';
 import ResourceActionsDropdown from '../../../../components/ResourceActionsDropdown';
 import { commonBadgeStyles, commonTableStyles } from '../../../../utils/tableStyles';
-import { openIbrConsole } from '../lib/ibrLocalWebUrl';
 import { ibrVrRowId } from '../lib/ibrVrCatalog';
 import {
   VrRoleTag,
@@ -124,23 +122,9 @@ export function useVrListColumns(params: UseVrListColumnsParams): ColumnsType<Vr
         key: 'name',
         fixed: 'left',
         ellipsis: true,
-        render: (text: unknown, row: VrListRow) => {
-          const label = text != null && String(text).trim() !== '' ? String(text) : '—';
-          const vrUuid = ibrVrRowId(row);
-          if (!vrUuid) return label;
-          return (
-            <Typography.Link
-              onClick={(e) => {
-                e.stopPropagation();
-                if (!openIbrConsole(vrUuid)) {
-                  message.error('无法打开运维控制台');
-                }
-              }}
-            >
-              {label}
-            </Typography.Link>
-          );
-        },
+        // TEMP(yundi): 取消名称列跳转运维控制台的超链接，后续主线放开
+        render: (text: unknown) =>
+          text != null && String(text).trim() !== '' ? String(text) : '—',
       },
       {
         title: 'UUID',

@@ -2400,7 +2400,8 @@ const SRv6CreatePage: React.FC = () => {
         >
           <Radio.Group>
             <Radio value="static">静态 PE–PE</Radio>
-            <Radio value="rr_domain">RR 反射域</Radio>
+            {/* TEMP(yundi): 暂不提供 RR 反射域能力，后续主线放开 */}
+            <Radio value="rr_domain" disabled>RR 反射域</Radio>
           </Radio.Group>
         </Form.Item>
         <Form.Item noStyle shouldUpdate={(prev, cur) => prev[modeField] !== cur[modeField]}>

@@ -13,6 +13,8 @@ export interface RouteSpec {
   icon?: string;
   order?: number;
   hidden?: boolean;
+  /** 侧栏菜单置灰不可点；同时从全局搜索（Ctrl+K）排除并拦截 URL 直达与首页回退 */
+  menuDisabled?: boolean;
   requiredActions?: Record<string, string>;
   parentId?: string;
   subtitle?: string;
@@ -216,6 +218,7 @@ const allRouteSpecs: RouteSpec[] = [
     subtitle: '对端 Route Reflector 档案；SRv6 隧道 PE 侧可引用。',
     icon: 'ApartmentOutlined',
     order: 3,
+    menuDisabled: true, // TEMP(yundi): 侧栏置灰、排除搜索并拦截直达；后续主线放开
     requiredActions: {
       page: 'networks.rr-domains:read',
       read: 'networks.rr-domains:read',
@@ -284,6 +287,7 @@ const allRouteSpecs: RouteSpec[] = [
     subtitle: 'IKEv1/v2 加密站点隧道，支持拓扑可视与连接状态监控。',
     icon: 'LockOutlined',
     order: 3,
+    menuDisabled: true, // TEMP(yundi): 侧栏置灰、排除搜索并拦截直达；后续主线放开
     requiredActions: {
       page: 'networks.ipsec:read',
       read: 'networks.ipsec:read',
@@ -301,6 +305,7 @@ const allRouteSpecs: RouteSpec[] = [
     breadcrumbLabel: '新建连接',
     parentId: 'interconnect-ipsec',
     hidden: true,
+    menuDisabled: true, // TEMP(yundi): 随 IPsecVPN 一并拦截直达；后续主线放开
     requiredActions: {
       page: 'networks.ipsec:write',
       read: 'networks.ipsec:read',
@@ -318,6 +323,7 @@ const allRouteSpecs: RouteSpec[] = [
     breadcrumbLabel: '编辑连接',
     parentId: 'interconnect-ipsec',
     hidden: true,
+    menuDisabled: true, // TEMP(yundi): 随 IPsecVPN 一并拦截直达；后续主线放开
     requiredActions: {
       page: 'networks.ipsec:write',
       read: 'networks.ipsec:read',
@@ -335,6 +341,7 @@ const allRouteSpecs: RouteSpec[] = [
     subtitle: '按优先级的 ACL，匹配源/目的地址与端口。',
     icon: 'FileTextOutlined',
     order: 4,
+    menuDisabled: true, // TEMP(yundi): 侧栏置灰、排除搜索并拦截直达；后续主线放开
     requiredActions: {
       page: 'networks.acl:read',
       read: 'networks.acl:read',
@@ -352,6 +359,7 @@ const allRouteSpecs: RouteSpec[] = [
     subtitle: 'SNAT、DNAT 与静态映射。',
     icon: 'SwapOutlined',
     order: 5,
+    menuDisabled: true, // TEMP(yundi): 侧栏置灰、排除搜索并拦截直达；后续主线放开
     requiredActions: {
       page: 'networks.nat:read',
       read: 'networks.nat:read',

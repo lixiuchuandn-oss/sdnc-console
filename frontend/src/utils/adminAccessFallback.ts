@@ -44,6 +44,7 @@ export function canAccessAdminPath(
   if ((pure === '/admin' || pure === '/admin/') && role === 'admin') return true;
 
   const spec = findRouteSpecForPath(pure);
+  if (spec?.menuDisabled) return false;
   if (role === 'super_admin') return true;
 
   const perms = Array.isArray(user.permissions) ? user.permissions : [];
@@ -61,7 +62,7 @@ export function findFirstAccessibleAdminPath(user: {
   if (role === 'super_admin') return '/admin/interconnect/vr';
 
   const specs = [...routeSpecs]
-    .filter((s) => s.layout === 'admin' && s.requiredActions?.page && !s.path.includes(':'))
+    .filter((s) => s.layout === 'admin' && !s.menuDisabled && s.requiredActions?.page && !s.path.includes(':'))
     .sort((a, b) => {
       const pa = a.homePagePriority ?? 1000;
       const pb = b.homePagePriority ?? 1000;

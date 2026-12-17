@@ -21,6 +21,7 @@ export function buildPageSearchEntries(visibleCenters: AdminSidebarCenter[]): Pa
   visibleCenters.forEach((c) => {
     if (c.key === '/admin/cen_settings') {
       (c.items || []).forEach((it) => {
+        if (it.disabled) return;
         push(
           String(it.key || ''),
           String(it.label || ''),
@@ -33,6 +34,7 @@ export function buildPageSearchEntries(visibleCenters: AdminSidebarCenter[]): Pa
     }
 
     (c.items || []).forEach((p) => {
+      if (p.disabled) return;
       push(
         String(p.key || ''),
         String(p.label || ''),

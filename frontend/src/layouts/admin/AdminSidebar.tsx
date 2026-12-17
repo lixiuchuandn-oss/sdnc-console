@@ -13,6 +13,7 @@ export type AdminMenuItem = {
   key?: React.Key;
   label?: React.ReactNode;
   icon?: React.ReactNode;
+  disabled?: boolean;
   children?: AdminMenuItem[];
   [extra: string]: unknown;
 };

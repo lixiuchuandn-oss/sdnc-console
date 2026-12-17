@@ -40,7 +40,6 @@ import { useVrListColumns, type VrListRow } from './useVrListColumns';
 import { VrDetailDrawer, type VrDetailRow } from './VrDetailDrawer';
 import type { IbrSectionEmbedProps } from '../lib/embedProps';
 import { useIbrEmbedContext } from '../lib/useIbrEmbedContext';
-import { openIbrConsole } from '../lib/ibrLocalWebUrl';
 import { hasPermissionForAction } from '../../../../utils/accessMapping';
 
 /** 与 useTableColumnSettings / TableColumnSettingsButton 的默认隐藏列一致 */
@@ -70,11 +69,10 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
   const [roleVrUuid, setRoleVrUuid] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ uuid: string; label: string } | null>(null);
 
-  const getActionMenu = useCallback((row: VRRow): MenuProps['items'] => {
-    const vrUuid = String(row.uuid || row.vr_unique_id || row.vm_id || '').trim();
+  // TEMP(yundi): 隐藏「运维控制台」入口，后续主线放开
+  const getActionMenu = useCallback((): MenuProps['items'] => {
     const items: MenuProps['items'] = [
       { key: 'detail', label: '查看详情' },
-      { key: 'console', label: '运维控制台', disabled: !vrUuid },
     ];
     if (canWrite) {
       items.push(
@@ -92,13 +90,6 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
     domEvent?.stopPropagation?.();
     // CSMCTL/VRConfig 相关接口使用的是 VR 的 uuid（而不是数据库自增 id）
     const vrUuid = String(row.uuid || row.vr_unique_id || row.vm_id || '').trim();
-    if (key === 'console') {
-      if (!vrUuid) return message.warning('该行缺少可识别的 UUID');
-      if (!openIbrConsole(vrUuid)) {
-        message.error('无法打开运维控制台');
-      }
-      return;
-    }
     if (key === 'detail' || key === 'metadata') {
       setDetailRow(row);
       setDetailDrawerOpen(true);
