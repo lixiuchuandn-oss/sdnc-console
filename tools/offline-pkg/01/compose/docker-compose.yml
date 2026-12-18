@@ -13,7 +13,7 @@ services:
       - sdnc-mongo-data:/data/db
 
   sdnc-csmctl:
-    image: ${SDNC_CSMCTL_IMAGE:-sdnc/csmctl:1.0.3}
+    image: ${SDNC_CSMCTL_IMAGE:-sdnc/csmctl:1.1.0}
     pull_policy: never
     restart: unless-stopped
     ports:
@@ -28,7 +28,7 @@ services:
       - ${SDNC_CSMCTL_HOTFIX_DIR:-/opt/sdnc-stack/hotfix/csmctl}:/opt/csm-controller/hotfix:ro
 
   sdnc-console:
-    image: ${SDNC_CONSOLE_IMAGE:-sdnc/console:1.0.3}
+    image: ${SDNC_CONSOLE_IMAGE:-sdnc/console:1.1.0}
     pull_policy: never
     restart: unless-stopped
     ports:

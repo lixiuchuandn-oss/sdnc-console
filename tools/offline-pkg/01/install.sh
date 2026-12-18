@@ -20,6 +20,28 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing command: $1"
 }
 
+detect_pkg_version() {
+  if [[ -n "${PLATFORM_VERSION:-}" ]]; then
+    printf '%s' "$PLATFORM_VERSION"
+    return 0
+  fi
+  local mf="$ROOT/manifest.json"
+  if [[ -f "$mf" ]]; then
+    local ver=""
+    if command -v python3 >/dev/null 2>&1; then
+      ver="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("platformVersion", ""))' "$mf" 2>/dev/null || true)"
+    fi
+    if [[ -z "$ver" ]]; then
+      ver="$(sed -n 's/.*"platformVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$mf" | head -n1 || true)"
+    fi
+    if [[ -n "$ver" ]]; then
+      printf '%s' "$ver"
+      return 0
+    fi
+  fi
+  printf '%s' "1.1.0"
+}
+
 ensure_compose() {
   if docker compose version >/dev/null 2>&1; then
     COMPOSE=(docker compose)
@@ -96,9 +118,9 @@ load_images() {
   done
   # Hard-require expected tags after load (offline package contract)
   docker image inspect mongo:4.4 >/dev/null 2>&1 || die "mongo:4.4 missing after docker load"
-  docker image inspect sdnc/csmctl:1.0.3 >/dev/null 2>&1 || die "sdnc/csmctl:1.0.3 missing after docker load"
-  docker image inspect sdnc/console:1.0.3 >/dev/null 2>&1 || die "sdnc/console:1.0.3 missing after docker load"
-  log "image tags verified"
+  docker image inspect "sdnc/csmctl:${PKG_VERSION}" >/dev/null 2>&1 || die "sdnc/csmctl:${PKG_VERSION} missing after docker load"
+  docker image inspect "sdnc/console:${PKG_VERSION}" >/dev/null 2>&1 || die "sdnc/console:${PKG_VERSION} missing after docker load"
+  log "image tags verified (platformVersion=${PKG_VERSION})"
 }
 
 generate_token() {
@@ -148,9 +170,9 @@ prepare_stack_layout() {
   cur_token="$(grep -E '^SDNC_UPDATER_TOKEN=' "$STACK_ENV_FILE" | head -n1 | cut -d= -f2- || true)"
 
   COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-${cur_project:-sdnc-console}}"
-  # 镜像标签以本包为准，避免旧 .env 里的测试版本盖住 1.0.3 基线；JWT 与 token 仍沿用已有 .env
-  SDNC_CONSOLE_IMAGE="${SDNC_CONSOLE_IMAGE:-sdnc/console:1.0.3}"
-  SDNC_CSMCTL_IMAGE="${SDNC_CSMCTL_IMAGE:-sdnc/csmctl:1.0.3}"
+  # 镜像标签以本包为准，避免旧 .env 里的旧版本盖住本包基线；JWT 与 token 仍沿用已有 .env
+  SDNC_CONSOLE_IMAGE="${SDNC_CONSOLE_IMAGE:-sdnc/console:${PKG_VERSION}}"
+  SDNC_CSMCTL_IMAGE="${SDNC_CSMCTL_IMAGE:-sdnc/csmctl:${PKG_VERSION}}"
   SDNC_UPDATER_TOKEN="${SDNC_UPDATER_TOKEN:-$cur_token}"
   if [[ -z "$SDNC_UPDATER_TOKEN" ]]; then
     SDNC_UPDATER_TOKEN="$(generate_token)"
@@ -244,6 +266,7 @@ wait_health() {
 }
 
 [[ "$(id -u)" -eq 0 ]] || die "run as root (sudo -i)"
+PKG_VERSION="$(detect_pkg_version)"
 # curl may be absent on minimal images; install.sh health check needs it.
 if ! command -v curl >/dev/null 2>&1; then
   debdir="$ROOT/host-prereq/debs"

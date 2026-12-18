@@ -4,41 +4,47 @@
 
 | 包 | 装在哪 | 用途 |
 |----|--------|------|
-| `01-sdnc-csmctl-mongo-1.0.3-ubuntu2004` | 云侧管理机 | SDNC 控制台 + CSMCTL + MongoDB |
+| `01-sdnc-csmctl-mongo-1.1.0-ubuntu2004` | 云侧管理机 | SDNC 控制台 + CSMCTL + MongoDB |
 | `02-paas-console-2.0.0-ubuntu2004` | IBR 设备 | 设备本机 PaaS Console（Web） |
 | `03-ibr-agent-1.9.9-ubuntu2004` | IBR 设备 | 设备数据面 / IBR agent（vbras 1.9.9） |
 
 `01` 与 `02` 已在干净环境用包内 `install.sh` 验证：不访问镜像仓库、不访问 npm。`03` 不是同一类纯离线包，见下文。
 
-解压后在**该包目录内**以 root 执行安装脚本（`sudo -i`）。装完后的业务顺序：现场交付目录放 `业务配置指南.md`；仓库内权威副本为 [`docs/sdnc-business-config-guide.md`](../../docs/sdnc-business-config-guide.md)。
+解压后在**该包目录内**以 root 执行安装脚本（`sudo -i`）。装完后的业务顺序见同目录的 `业务配置指南.md`（《IBR 业务配置简要指南》）。仓库内权威副本为 `docs/sdnc-business-config-guide.md`。
 
 ---
 
 ## 01 云侧（SDNC + CSMCTL + Mongo）
 
-装管理机。由 [build-01-offline-pkg.sh](./build-01-offline-pkg.sh) 标准化组装，包内已含三份镜像（`sdnc/console:1.0.3`、`sdnc/csmctl:1.0.3`、`mongo:4.4`）、宿主机升级守护载荷 `updater/`（`sdnc-updater.py`、`sdnc-updater.service`、`install-sdnc-updater.sh`）、Ubuntu 20.04 的 Docker 离线 deb、Compose 插件。现场只 `docker load` + `compose up`，不会 `docker pull` / `docker build`。
+装管理机。由 [build-01-offline-pkg.sh](./build-01-offline-pkg.sh) 标准化组装，包内已含三份镜像（`sdnc/console:1.1.0`、`sdnc/csmctl:1.1.0`、`mongo:4.4`）、宿主机升级守护载荷 `updater/`（`sdnc-updater.py`、`sdnc-updater.service`、`install-sdnc-updater.sh`）、Ubuntu 20.04 的 Docker 离线 deb、Compose 插件。现场只 `docker load` + `compose up`，不会 `docker pull` / `docker build`。
 
 ```bash
-tar -xzf 01-sdnc-csmctl-mongo-1.0.3-ubuntu2004.tar.gz
-cd 01-sdnc-csmctl-mongo-1.0.3-ubuntu2004
+tar -xzf 01-sdnc-csmctl-mongo-1.1.0-ubuntu2004.tar.gz
+cd 01-sdnc-csmctl-mongo-1.1.0-ubuntu2004
 bash install.sh
 ```
 
 - 本机没有 Docker 时，脚本用包内 deb 安装并拉起 `docker.socket` / `docker`。不要改走在线 `apt install docker`。
 - 端口：控制台 `5001`，CSMCTL `8016`，Mongo `27017`。安装前确认未被占用。
 - 验收：`curl -sS http://127.0.0.1:5001/health` 返回 `"status":"OK"`，且 `dependencies.csmctl.reachable` 为 true。
-- 浏览器：`http://<管理机>:5001`，默认 `admin` / `admin123`。首次安装会把编排固定落位到 `/opt/sdnc-stack/compose/`（`docker-compose.yml` 与 `.env`，固化 `COMPOSE_PROJECT_NAME`、镜像 Tag 与随机 `SDNC_UPDATER_TOKEN`），并注册拉起宿主机升级守护服务 `sdnc-updater.service`，生产环境修改 `.env` 中的 `JWT_SECRET` 后执行 `docker compose up -d`。
-- 卸载：见下面两种安装场景。包内 `uninstall.sh` 只对解压目录旁的编排执行 `down` 且保留卷；已经装到 `/opt/sdnc-stack` 的环境，用下面的宿主机命令。
+- 浏览器：`http://<管理机>:5001`，默认 `admin` / `admin123`。首次安装会把编排固定落位到 `/opt/sdnc-stack/compose/`（`docker-compose.yml` 与 `.env`，固化 `COMPOSE_PROJECT_NAME`、镜像 Tag 与随机 `SDNC_UPDATER_TOKEN`），并注册拉起宿主机升级守护服务 `sdnc-updater.service`。
+- 生产环境修改 `/opt/sdnc-stack/compose/.env` 里的 `JWT_SECRET`。不要改 `COMPOSE_PROJECT_NAME`（默认 `sdnc-console`），也不要在解压目录里裸跑 `docker compose up -d`。改完后用已落位的编排拉起；项目名不是默认值时，把 `-p` 换成 `.env` 里的 `COMPOSE_PROJECT_NAME`：
 
-版本基线固定为 **1.0.3**（镜像 `sdnc/console:1.0.3`、`sdnc/csmctl:1.0.3`）。之后的热补丁和整镜像升级都从这条基线往上叠，不在 01 全量包里改版本号。
+```bash
+docker compose -p sdnc-console -f /opt/sdnc-stack/compose/docker-compose.yml --env-file /opt/sdnc-stack/compose/.env up -d
+```
+
+- 卸载和重装：见下面三种场景。包内 `uninstall.sh` 只对解压目录旁的编排执行 `down` 且保留卷；已经装到 `/opt/sdnc-stack` 的环境，用下面的宿主机命令。
+
+版本基线为 **1.1.0**（镜像 `sdnc/console:1.1.0`、`sdnc/csmctl:1.1.0`），`install.sh` 会自动按包内 `manifest.json` 的 `platformVersion` 校验并写入镜像标签；之后的热补丁和整镜像升级从这条基线往上叠。
 
 ### 全新环境
 
 机器上没有 SDNC 容器、没有 `/opt/sdnc-stack`。确认 5001、8016、27017 没被占用后，直接：
 
 ```bash
-tar -xzf 01-sdnc-csmctl-mongo-1.0.3-ubuntu2004.tar.gz
-cd 01-sdnc-csmctl-mongo-1.0.3-ubuntu2004
+tar -xzf 01-sdnc-csmctl-mongo-1.1.0-ubuntu2004.tar.gz
+cd 01-sdnc-csmctl-mongo-1.1.0-ubuntu2004
 bash install.sh
 ```
 
@@ -64,7 +70,7 @@ docker compose -p <项目名> -f /opt/sdnc-stack/compose/docker-compose.yml --en
 
 旧方式部署没有 `/opt/sdnc-stack/compose` 时，改到原来的编排目录执行 `docker compose -p <项目名> down`（同样不要 `-v`）。
 
-3. 在新的 01 包目录执行 `bash install.sh`。已有 `/opt/sdnc-stack/compose/.env` 里的 `JWT_SECRET` 和 updater token 会保留；`SDNC_CONSOLE_IMAGE` / `SDNC_CSMCTL_IMAGE` 会改写成包内的 `1.0.3`。容器在原数据卷上重建。
+3. 在新的 01 包目录执行 `bash install.sh`。已有 `/opt/sdnc-stack/compose/.env` 里的 `JWT_SECRET` 和 updater token 会保留；`SDNC_CONSOLE_IMAGE` / `SDNC_CSMCTL_IMAGE` 会改写成包内的 `1.1.0`。容器在原数据卷上重建。
 
 不要对还要保留的卷执行 `docker volume rm`。`sdnc-app-data`（或 `<项目名>_sdnc-app-data`）是控制台库，`sdnc-mongo-data` 是 Mongo。
 

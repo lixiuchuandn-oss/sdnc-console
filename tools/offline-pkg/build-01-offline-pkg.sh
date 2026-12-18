@@ -18,7 +18,7 @@ usage() {
   bash tools/offline-pkg/build-01-offline-pkg.sh [选项]
 
 选项:
-  --version <ver>           平台版本号（默认读取 backend/package.json，如 1.0.3）
+  --version <ver>           平台版本号（默认读取 backend/package.json，如 1.1.0）
   --images-dir <dir>        已有镜像 tar 目录（包含 sdnc-console-<ver>.tar / sdnc-csmctl-<ver>.tar / mongo-4.4.tar）
   --build-images            使用仓库根 Dockerfile 与 ibr-controller/Dockerfile 构建并 docker save（需有 docker 与网/缓存）
   --host-prereq-dir <dir>   可选：宿主机离线 Docker deb / compose 二进制目录（将整体拷入 host-prereq/）
@@ -75,12 +75,14 @@ mkdir -p "$PKG_DIR/images" "$PKG_DIR/compose" "$PKG_DIR/updater" "$OUT_DIR"
 cp -f "$SCRIPT_DIR/01/install.sh" "$PKG_DIR/install.sh"
 cp -f "$SCRIPT_DIR/01/uninstall.sh" "$PKG_DIR/uninstall.sh"
 cp -f "$SCRIPT_DIR/README.md" "$PKG_DIR/README.md"
-sed -i 's/\r$//' "$PKG_DIR/install.sh" "$PKG_DIR/uninstall.sh"
+cp -f "$REPO_ROOT/docs/sdnc-business-config-guide.md" "$PKG_DIR/业务配置指南.md"
+sed -i 's/\r$//' "$PKG_DIR/install.sh" "$PKG_DIR/uninstall.sh" "$PKG_DIR/README.md" "$PKG_DIR/业务配置指南.md"
 chmod +x "$PKG_DIR/install.sh" "$PKG_DIR/uninstall.sh"
 
 # 2) 编排与环境示例
 cp -f "$SCRIPT_DIR/01/compose/docker-compose.yml" "$PKG_DIR/compose/docker-compose.yml"
 cp -f "$SCRIPT_DIR/01/compose/env.example" "$PKG_DIR/compose/env.example"
+sed -i 's/\r$//' "$PKG_DIR/compose/docker-compose.yml" "$PKG_DIR/compose/env.example"
 
 # 3) 宿主机升级守护服务载荷 updater/
 UPDATER_SRC="$REPO_ROOT/tools/sdnc-updater"
