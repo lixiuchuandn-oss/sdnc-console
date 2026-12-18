@@ -139,11 +139,11 @@ describe('DeleteVrInstanceModal', () => {
     expect(message.warning).toHaveBeenCalledWith('实例状态已变化，请刷新后重试。');
   });
 
-  it('shows blocked message for same_identity_alive and identity-reset success on regular delete', async () => {
+  it('blocks same_identity_alive even when hasSnapshot=true and shows identity-reset success on regular delete', async () => {
     previewMock.mockResolvedValueOnce({
       uuid: 'uuid-alive',
       binders: [],
-      hasSnapshot: false,
+      hasSnapshot: true,
       offlineRemovable: false,
       offlineBlockedBySameIdentity: true,
       deviceIdentityCheck: 'same_identity_alive',
@@ -152,16 +152,22 @@ describe('DeleteVrInstanceModal', () => {
       conflicts: [],
     });
 
+    const onCloseBlocked = jest.fn();
     const { unmount } = render(
       <DeleteVrInstanceModal
         open
         uuid="uuid-alive"
         label="vr-CE3"
-        onClose={jest.fn()}
+        onClose={onCloseBlocked}
         onDeleted={jest.fn()}
       />,
     );
     await screen.findByText(/设备当前仍以该身份运行/);
+    expect(screen.getByText('无法删除该 IBR 实例')).toBeInTheDocument();
+    expect(screen.queryByText(/删除后设备将恢复为配置角色前的状态/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '确 定' }));
+    expect(deleteMock).not.toHaveBeenCalled();
+    expect(onCloseBlocked).toHaveBeenCalled();
     unmount();
 
     previewMock.mockResolvedValueOnce({
@@ -197,5 +203,60 @@ describe('DeleteVrInstanceModal', () => {
         expect.objectContaining({ content: '已删除，并已清除设备本地注册身份' }),
       ),
     );
+  });
+
+  it('allows two-step quiet_timeout offline removal when deviceIdentityCheck is same_identity_alive and hasSnapshot=true', async () => {
+    previewMock.mockResolvedValueOnce({
+      uuid: 'uuid-ce3',
+      binders: [],
+      hasSnapshot: true,
+      offlineRemovable: true,
+      offlineReason: 'quiet_timeout',
+      deviceIdentityCheck: 'same_identity_alive',
+      offlineBlockedBySameIdentity: false,
+      quietMinutes: 4153,
+      neverConfigured: false,
+      deviceReverted: false,
+      conflicts: [],
+    });
+    deleteMock.mockResolvedValueOnce({
+      data: {
+        uuid: 'uuid-ce3',
+        deviceReverted: false,
+        registrationFinishCleared: false,
+        deviceIdentityCleared: false,
+        offlineReason: 'quiet_timeout',
+      },
+    });
+    const onClose = jest.fn();
+    const onDeleted = jest.fn();
+
+    render(
+      <DeleteVrInstanceModal
+        open
+        uuid="uuid-ce3"
+        label="vr-CE3"
+        onClose={onClose}
+        onDeleted={onDeleted}
+      />,
+    );
+
+    await screen.findByText(/该实例已失联/);
+    expect(screen.getByText(/设备管理口仍保留原身份/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /继\s*续/ }));
+    await screen.findByText(/请再次确认：将仅移除平台记录/);
+    fireEvent.click(screen.getByRole('button', { name: /确认移除/ }));
+
+    await waitFor(() => {
+      expect(deleteMock).toHaveBeenCalledWith('uuid-ce3', {
+        acknowledgeDrift: false,
+        forceOfflineRemove: true,
+      });
+    });
+    expect(message.success).toHaveBeenCalledWith(
+      expect.objectContaining({ content: '已移除平台记录' }),
+    );
+    expect(onClose).toHaveBeenCalled();
+    expect(onDeleted).toHaveBeenCalled();
   });
 });

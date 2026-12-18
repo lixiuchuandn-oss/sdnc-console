@@ -245,7 +245,8 @@ export async function previewVrInstanceDelete(
     offlineRemovable: verdict.removable,
     offlineReason: verdict.reason,
     deviceIdentityCheck: verdict.deviceIdentityCheck,
-    offlineBlockedBySameIdentity: verdict.deviceIdentityCheck === 'same_identity_alive',
+    offlineBlockedBySameIdentity:
+      !verdict.removable && verdict.deviceIdentityCheck === 'same_identity_alive',
     quietMinutes: verdict.quietMinutes,
     targetCreateDate: verdict.targetCreateDate,
     vr3UpdateDate: verdict.vr3UpdateDate,
@@ -503,8 +504,10 @@ const fetchLiveVrListsOrThrow = async (
  * 2. 实时 VR1 健康状态必须为 stopped（warning/unknown 一律不放行）；
  * 3. 若有 managementIp，探测设备身份（2s）：
  *    - 本机 uuid 为空或与目标不一致 → identity_replaced，0 等待放行；
- *    - 本机 uuid 与目标一致 → same_identity_alive，拒绝强删活机；
- * 4. 设备不可达/无管理 IP/接口不支持(404) → 回落实时 VR3 updateDate 静默老化（默认 ≥ 30 分钟）。
+ *    - 本机 uuid 与目标一致 → 标记 same_identity_alive，在静默阈值内保护活机（继续走第 4 步）；
+ * 4. 统一回落实时 VR3 updateDate 静默老化（默认 ≥ 30 分钟）：
+ *    - same_identity_alive 且静默未达阈值（或 VR3 无时间）→ 拒绝强删，避免误删活机；
+ *    - 静默 ≥ 阈值（含设备不可达、无管理 IP、404 或数据面/代理停服但管理口仍留旧 uuid）→ quiet_timeout 放行。
  */
 export async function detectOfflineRemovableInstance(
   uuid: string,
@@ -573,12 +576,7 @@ export async function detectOfflineRemovableInstance(
           deviceIdentityCheck: 'replaced',
         };
       }
-      return {
-        ...base,
-        removable: false,
-        reason: null,
-        deviceIdentityCheck: 'same_identity_alive',
-      };
+      deviceCheck = 'same_identity_alive';
     } catch (err: unknown) {
       const status = (err as { statusCode?: number })?.statusCode;
       deviceCheck = status === 404 ? 'unsupported' : 'unreachable';

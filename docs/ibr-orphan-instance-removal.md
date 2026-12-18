@@ -80,8 +80,8 @@
            ├─ 条件 1：实时 VR1 health_status 归一为 stopped
            ├─ 条件 2a（快速通道）：调设备 GET /api/public/registration/identity-status（2s）
            │    ├─ 可达且本机 uuid 为空或 != 目标 uuid → 实锤已出厂/换身份，0 等待放行
-           │    └─ 可达且本机 uuid == 目标 uuid → 拒绝强删（活机仅监控异常）
-           ├─ 条件 2b（不可达/无 mgmtIp 兜底）：实时 VR3 updateDate 静默 ≥ 阈值（默认 30 分钟）
+           │    └─ 可达且本机 uuid == 目标 uuid → 标记 same_identity_alive（阈值内保护，超时回落 2b）
+           ├─ 条件 2b（统一静默兜底）：实时 VR3 updateDate 静默 ≥ 阈值（默认 30 分钟）→ 放行 quiet_timeout
            └─ 摘除动作：后端复判 → unregisterVrFromCsm → cleanupVrPlatformRows → 审计
                         （不下发、不等 applied、绝对不调用设备清身份接口）
 ```
@@ -110,19 +110,19 @@
      - 停止：`error` / `failed` / `unhealthy` / `offline` / `stopped`  
      - 其他：未知  
    - **仅当归一结果为 `stopped` 时继续**；运行中、警告、未知状态一律不放行。
-3. **设备口主动身份核验（0 等待快速通道）**：  
+3. **设备口主动身份核验（0 等待快速通道与阈值内活机保护）**：  
    从本地 `VRConfig`（及 `VRCacheDevice`）读取该实例记录的 `managementIp`。若存在且有效，向设备发出只读探测：  
    `GET http://<managementIp>:3000/api/public/registration/identity-status`（携带 `X-SDNC-North-Key`，超时 `2000ms`）：
    - **设备可达且返回有效 JSON**：
      - 若设备本机 `uuid` 为空串或 `!== targetUuid`：**100% 实锤该设备已恢复出厂或已切换为新身份** → **0 等待立即放行**，判定结论 `offlineReason = 'identity_replaced'`，不再要求等待静默时长，也不依赖 VR3 `updateDate`。
-     - 若设备本机 `uuid === targetUuid`：**实锤设备依然在线且身份未变**（可能仅 `monitoring.agent` 异常或刚重启恢复中）→ **拒绝强删**，返回不可摘除并记录 `deviceIdentityCheck = 'same_identity_alive'`，避免误删活机导致数据面配置残留。
+     - 若设备本机 `uuid === targetUuid`：记录 `deviceIdentityCheck = 'same_identity_alive'` 并**继续进入第 4 步静默老化判定**（在静默阈值内保护刚重启/仅监控异常的活机不误删；但当 `vbras` 或 `agent` 长期停服而 PaaS `:3000` 仍存活时，超过静默阈值后不再永久死锁）。
    - **设备不可达 / 超时 / 返回 404（旧版 Paas 未升级）/ 无 `managementIp`**：  
      记录探测状态（`unreachable` / `no_mgmt_ip` / `unsupported`），顺延进入第 4 步静默老化判定。
 4. **统一静默老化兜底**：  
    - 从实时 VR3 行查找目标 `uuid` 的 `updateDate`（或 `update_time`），经 `parseVrTimestampMs` 规范化解析（兼容 `+0000` 无冒号时区偏移、无偏移按 UTC、数字毫秒、数字字符串、`{ $date }`）。
-   - **保守失败**：VR3 记录缺失、或 `updateDate` 缺失/无法解析，一律返回不可判定（不放行强删）。
+   - **保守失败**：VR3 记录缺失、或 `updateDate` 缺失/无法解析，一律返回不可判定（不放行强删；`same_identity_alive` 同样不放行）。
    - 计算 `quietMinutes = Math.max(0, Math.floor((nowMs - updateMs) / 60_000))`。
-   - 仅当 `quietMinutes >= offlineQuietMinutes`（默认 **30 分钟**）时放行，判定结论 `offlineReason = 'quiet_timeout'`。
+   - 仅当 `quietMinutes >= offlineQuietMinutes`（默认 **30 分钟**）时放行，判定结论 `offlineReason = 'quiet_timeout'`（此时若先前探测为 `same_identity_alive`，仍保留 `deviceIdentityCheck = 'same_identity_alive'` 供审计与弹窗区分提示，但依然严格禁止触碰设备配置/身份）。
 5. **废除项**：  
    - 不再读取 `VR2/VRConfig`、不再执行连续 3 次轮询等待 4 秒。  
    - 不再保留「同 IP 孤儿 vs 24h 长期失联」分支逻辑。
@@ -133,7 +133,7 @@
 
 1. 先检查 `binders`，非空则 `409 binders`。
 2. 后端**必须重新执行** `detectOfflineRemovableInstance`（含实时拉取 CSMCTL）：
-   - 不成立（含设备已恢复在线、设备本机仍是同 `uuid`、静默不足阈值等）→ 返回 **`409`**，`reason: 'not_offline_removable'`。
+   - 不成立（含设备已恢复在线、静默不足阈值（含设备仍是同 `uuid` 且未超阈值）、VR3 时间缺失等）→ 返回 **`409`**，`reason: 'not_offline_removable'`。
 3. 判定成立 → 执行 `unregisterVrFromCsm(uuid)`（`already_gone` 视同成功，失败抛 `502 csm_update`）→ 执行 `cleanupVrPlatformRows(uuid)`（清理 `ACLRule`、`ACLGroupBinding`、`ACLGroup`、`NATStaticMapping`、`NATAddressGroup`、`VRConfig`、`VRCacheBasic`、`VRCacheExtended`、`VRCacheDevice`）。
 4. **绝对禁止**：
    - 不调用 `updateVRConfig` 下发任何配置，不等待 `applied`。
@@ -159,7 +159,7 @@
    - `quietMinutes?: number | null`
    - `targetCreateDate?: unknown`（优先实时 `VR1.createDate`，缺失时由 `VR1.id` Mongo ObjectId 解析）
    - `vr3UpdateDate?: unknown`
-   - `offlineBlockedBySameIdentity?: boolean`（可选，供前端提示「设备仍以当前身份运行，暂不可强制移除」）
+   - `offlineBlockedBySameIdentity?: boolean`（仅当 `!offlineRemovable && deviceIdentityCheck === 'same_identity_alive'` 时为 `true`，供前端在阈值内拦截并提示「设备仍以当前身份运行且尚未达失联静默阈值，暂不可强制移除」）
 2. **删除接口 `DELETE /api/vr-instances/:uuid`**：  
    - body 新增 `forceOfflineRemove?: boolean`。
    - `VrInstanceDeleteReason` 新增 `'not_offline_removable'`（替换原 `'not_orphan'`）。
@@ -179,9 +179,9 @@
      - 第一步（「继续」）：说明「检测到该设备已恢复出厂或更换身份，当前平台记录已失效。确认后仅移除平台记录，不会影响设备当前运行。」  
      - 第二步（「确认移除」）：二次确认提交 `forceOfflineRemove: true`。
    - `offlineReason === 'quiet_timeout'`：  
-     - 第一步（「继续」）：说明「该实例已失联（`quietMinutes` 分钟无上报），平台无法确认设备状态。确认后仅移除平台记录，不会清理设备配置；若设备日后带原身份重新连入，需先在设备侧重置或按当前规则重新纳管。」  
+     - 第一步（「继续」）：说明「该实例已失联（`quietMinutes` 分钟无上报），平台无法确认设备状态。确认后仅移除平台记录，不会清理设备配置；若设备日后带原身份重新连入，需先在设备侧重置或按当前规则重新纳管。」（当 `deviceIdentityCheck === 'same_identity_alive'` 时提示「设备管理口仍保留原身份，可能为数据面或代理已长期停止」。）  
      - 第二步（「确认移除」）：二次确认提交 `forceOfflineRemove: true`。
-   - `deviceIdentityCheck === 'same_identity_alive'` 且按 R1 无法删除时：给出明确提示「设备当前仍以该身份运行（仅控制面健康上报异常），为防止数据面配置残留，暂不允许强制移除，请先检查设备 agent 状态。」
+   - `offlineBlockedBySameIdentity === true`（优先于 `hasSnapshot` / `neverConfigured` 判断，防止有快照的停机实例误走 90 秒 R1 超时）：给出明确提示「设备当前仍以该身份运行（仅控制面健康上报异常，且尚未达到失联静默阈值），为防止数据面配置残留，暂不允许强制移除。」并禁用删除提交。
 4. **成功提示修正**：  
    - 当走 `offlineRemovable` 分支删除成功时，前端直接弹出 `message.success('已移除平台记录')`（不再因 `registrationFinishCleared=false` 误弹 8 秒黄色 warning）。
    - 提交返回 `409 not_offline_removable` 时，提示「实例状态已变化，请刷新后重试」并触发重新拉取预览。
@@ -301,8 +301,8 @@
 
 1. **SDNC 后端（`vrInstanceDeleteService.test.ts`、`vrInstances` 路由测试、`deleteRevertFlags.test.ts`）**：
    - `identity_replaced`：实时 VR1 `stopped`，设备 `identity-status` 返回空 `uuid` 或不同 `uuid` → 0 分钟即允许摘除；断言不 POST VR2、不调 `reset-identity`、`unregisterVrFromCsm` 与 `cleanupVrPlatformRows` 被执行。
-   - `same_identity_alive`：实时 VR1 `stopped`，设备 `identity-status` 返回同 `uuid` → 不可摘除（`forceOfflineRemove: true` 抛 `409 not_offline_removable`）。
-   - `quiet_timeout`：设备不可达或无 `managementIp`，实时 VR3 `updateDate` 距今 ≥ 30 分钟 → 允许摘除；不足 30 分钟 → 不可摘除。
+   - `same_identity_alive`：实时 VR1 `stopped`，设备 `identity-status` 返回同 `uuid`：当静默未达 30 分钟或 VR3 时间缺失时不可摘除（`offlineBlockedBySameIdentity: true`，`forceOfflineRemove: true` 抛 `409 not_offline_removable`）；当静默 ≥ 30 分钟时放行 `quiet_timeout` 摘除（保留 `deviceIdentityCheck: 'same_identity_alive'`，`offlineBlockedBySameIdentity: false`）。
+   - `quiet_timeout`：设备不可达、无 `managementIp` 或同身份已达静默阈值，实时 VR3 `updateDate` 距今 ≥ 30 分钟 → 允许摘除；不足 30 分钟 → 不可摘除。
    - 边界与保守失败：实时 VR1/VR3 拉取失败 → `503 device_read`；VR3 `updateDate` 缺失或不可解析 → 保守不判定；`warning`/`unknown` 状态 → 不判定；仍有 `binders` → `409 binders` 优先。
    - 常规删除联动：R1 与 R1.1 成功删除时调用 `resetRegistrationIdentity`；设备不可达时平台仍成功删除并返回提示字段。
    - 时间格式与配置钳制：测试 `+0000`、无偏移 UTC、数字毫秒、Mongo ObjectId 兜底；测试 `ibr.offline_remove.quiet_minutes` 下限钳制（`< 5` 钳制为 `5`）。
@@ -345,3 +345,4 @@
 | --- | --- |
 | 2026-12-04 | 初稿：区分同 IP 孤儿（15 分钟）与长期失联（24 小时），基于本地缓存 + VR1 字段 + VR2 三次读盘判定 |
 | 2026-12-04 | **正式定稿**：经跨仓源码核验与全局评审，推翻 VR1 时间源与 VR2 `applied` 假定；合并「孤儿/长期失联」为统一失联实例摘除（实时 VR1/VR3 + 设备口核验 0 等待快速通道 + 30 分钟短老化兜底）；补齐常规删除联动清设备身份（模块 B）、CSMCTL+Paas 源头防重名（模块 C）与业务选择器防选错兜底（模块 D） |
+| 2026-12-18 | **方案 A 口径修订**：修复设备 PaaS `:3000` 存活但 `vbras`/agent 长期停服时 `same_identity_alive` 永久阻断强删及前端 `hasSnapshot` 掩盖拦截分支导致误等 90 秒超时问题——同 `uuid` 仅在静默阈值内保护活机，超时后统一回落 `quiet_timeout` 放行；前端将 `offlineBlockedBySameIdentity` 提升至 `hasSnapshot` / `neverConfigured` 之前拦截 |

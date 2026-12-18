@@ -614,14 +614,14 @@ describe('offline instance removal (docs/ibr-orphan-instance-removal.md)', () =>
     }
   });
 
-  it('same_identity_alive: blocks offline removal when reachable device still holds the same uuid', async () => {
+  it('same_identity_alive: blocks offline removal within quiet threshold or when VR3 updateDate is missing', async () => {
     fetchLiveVr1.mockResolvedValue({
       rows: [vr1Row({ uuid: OLD, health: 'stopped' })],
       bizError: null,
       pagesFetched: 1,
     });
     fetchLiveVr3.mockResolvedValue({
-      rows: [vr3Row({ uuid: OLD, updateDate: { $date: minutesAgo(120) } })],
+      rows: [vr3Row({ uuid: OLD, updateDate: { $date: minutesAgo(15) } })],
       bizError: null,
       pagesFetched: 1,
     });
@@ -636,12 +636,64 @@ describe('offline instance removal (docs/ibr-orphan-instance-removal.md)', () =>
     expect(preview.offlineRemovable).toBe(false);
     expect(preview.offlineBlockedBySameIdentity).toBe(true);
     expect(preview.deviceIdentityCheck).toBe('same_identity_alive');
+    expect(preview.quietMinutes).toBe(15);
 
     await expect(
       deleteVrInstance(OLD, { forceOfflineRemove: true, offlineNow: () => NOW }),
     ).rejects.toMatchObject({ statusCode: 409, reason: 'not_offline_removable' });
+
+    fetchLiveVr3.mockResolvedValue({
+      rows: [vr3Row({ uuid: OLD, updateDate: null })],
+      bizError: null,
+      pagesFetched: 1,
+    });
+    const noTsPreview = await previewVrInstanceDelete(OLD, { now: () => NOW });
+    expect(noTsPreview.offlineRemovable).toBe(false);
+    expect(noTsPreview.offlineBlockedBySameIdentity).toBe(true);
     expect(unregister).not.toHaveBeenCalled();
     expect(del).not.toHaveBeenCalled();
+  });
+
+  it('same_identity_alive + quiet_timeout: allows offline removal once quiet threshold is reached without touching device', async () => {
+    fetchLiveVr1.mockResolvedValue({
+      rows: [vr1Row({ uuid: OLD, health: 'stopped' })],
+      bizError: null,
+      pagesFetched: 1,
+    });
+    fetchLiveVr3.mockResolvedValue({
+      rows: [vr3Row({ uuid: OLD, updateDate: { $date: minutesAgo(120) } })],
+      bizError: null,
+      pagesFetched: 1,
+    });
+    getDeviceIdentity.mockResolvedValue({
+      ok: true,
+      uuid: OLD,
+      name: 'vr-CE3',
+      registration_status: 'OFFLINE',
+    });
+
+    const preview = await previewVrInstanceDelete(OLD, { now: () => NOW });
+    expect(preview.offlineRemovable).toBe(true);
+    expect(preview.offlineReason).toBe('quiet_timeout');
+    expect(preview.deviceIdentityCheck).toBe('same_identity_alive');
+    expect(preview.offlineBlockedBySameIdentity).toBe(false);
+    expect(preview.quietMinutes).toBe(120);
+
+    const resetDeviceIdentity = jest.fn(async () => undefined);
+    const result = await deleteVrInstance(OLD, {
+      forceOfflineRemove: true,
+      offlineNow: () => NOW,
+      resetDeviceIdentity,
+    });
+    expect(result.offlineReason).toBe('quiet_timeout');
+    expect(result.deviceIdentityCheck).toBe('same_identity_alive');
+    expect(result.quietMinutes).toBe(120);
+    expect(result.deviceReverted).toBe(false);
+    expect(updateVRConfig).not.toHaveBeenCalled();
+    expect(resetDeviceIdentity).not.toHaveBeenCalled();
+    expect(resetDeviceIdentityMock).not.toHaveBeenCalled();
+    expect(unregister).toHaveBeenCalledWith(OLD);
+    expect(del).toHaveBeenCalled();
   });
 
   it('quiet_timeout: falls back to 30m VR3 updateDate aging when device is unreachable or has no mgmt IP', async () => {

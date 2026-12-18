@@ -135,8 +135,9 @@ const DeleteVrInstanceModal: React.FC<Props> = ({ open, uuid, label, onClose, on
 
   const handleOk = async () => {
     const offlineRemovable = Boolean(preview?.offlineRemovable);
+    const sameIdentityAlive = Boolean(preview?.offlineBlockedBySameIdentity);
     const canDelete = Boolean(
-      preview && (offlineRemovable || preview.hasSnapshot || preview.neverConfigured),
+      preview && !sameIdentityAlive && (offlineRemovable || preview.hasSnapshot || preview.neverConfigured),
     );
     if (!preview || blockedBinders.length || !canDelete) return;
     // 失联摘除：第一次点击只进入最终确认页
@@ -210,12 +211,16 @@ const DeleteVrInstanceModal: React.FC<Props> = ({ open, uuid, label, onClose, on
   const offlineReason = preview?.offlineReason ?? null;
   const sameIdentityAlive = Boolean(preview?.offlineBlockedBySameIdentity);
   const leftover = Boolean(
-    preview && !offlineRemovable && !preview.hasSnapshot && !preview.neverConfigured,
+    preview && !offlineRemovable && !sameIdentityAlive && !preview.hasSnapshot && !preview.neverConfigured,
   );
   const canDelete = Boolean(
-    preview && (offlineRemovable || preview.hasSnapshot || preview.neverConfigured) && !blocked && !loadError,
+    preview &&
+      !sameIdentityAlive &&
+      (offlineRemovable || preview.hasSnapshot || preview.neverConfigured) &&
+      !blocked &&
+      !loadError,
   );
-  const okClosesOnly = blocked || leftover || Boolean(loadError);
+  const okClosesOnly = blocked || sameIdentityAlive || leftover || Boolean(loadError);
   const conflicts = preview?.conflicts || [];
   const offlineStepTwo = Boolean(offlineRemovable && offlineConfirmed);
 
@@ -287,6 +292,16 @@ const DeleteVrInstanceModal: React.FC<Props> = ({ open, uuid, label, onClose, on
                   若设备日后带原身份重新连入，需先在设备侧重置或按当前规则重新纳管。
                 </Typography.Paragraph>
               </>
+            ) : preview?.deviceIdentityCheck === 'same_identity_alive' ? (
+              <>
+                <Typography.Paragraph>
+                  该实例已失联（{fmtQuiet(preview?.quietMinutes) || '超过静默阈值'}无上报），但设备管理口仍保留原身份，可能为数据面或代理已长期停止。
+                  确认后仅移除平台记录，不会操作设备。
+                </Typography.Paragraph>
+                <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+                  设备上的配置与本地身份不会被清理；若设备日后恢复运行并带原身份重新连入，需先在设备侧重置或按当前规则重新纳管。
+                </Typography.Paragraph>
+              </>
             ) : (
               <>
                 <Typography.Paragraph>
@@ -298,6 +313,15 @@ const DeleteVrInstanceModal: React.FC<Props> = ({ open, uuid, label, onClose, on
                 </Typography.Paragraph>
               </>
             )
+          ) : sameIdentityAlive ? (
+            <>
+              <Typography.Paragraph>
+                设备当前仍以该身份运行（仅控制面健康上报异常，且尚未达到失联静默阈值），为防止数据面配置残留，暂不允许强制移除。
+              </Typography.Paragraph>
+              <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+                请先检查设备代理状态；若确认不再使用，可先恢复设备代理通信后再删除，或等待超过失联静默阈值后再执行失联摘除。
+              </Typography.Paragraph>
+            </>
           ) : preview?.hasSnapshot ? (
             <>
               <Typography.Paragraph>删除后设备将恢复为配置角色前的状态。</Typography.Paragraph>
@@ -313,15 +337,6 @@ const DeleteVrInstanceModal: React.FC<Props> = ({ open, uuid, label, onClose, on
               <Typography.Paragraph>该实例尚未配置角色，确认后将从列表中移除。</Typography.Paragraph>
               <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
                 {IDENTITY_RESET_HINT}
-              </Typography.Paragraph>
-            </>
-          ) : sameIdentityAlive ? (
-            <>
-              <Typography.Paragraph>
-                设备当前仍以该身份运行（仅控制面健康上报异常），为防止数据面配置残留，暂不允许强制移除。
-              </Typography.Paragraph>
-              <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                请先检查设备代理状态；若确认不再使用，可先恢复设备代理通信后再执行删除。
               </Typography.Paragraph>
             </>
           ) : (
