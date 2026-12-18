@@ -71,6 +71,20 @@ function formatTrafficRateBps(bps: number): string {
   return `${bps.toFixed(0)} bps`;
 }
 
+const OFFLINE_METRIC_HINT = '设备已停止，暂不展示实时监控数据';
+
+function isVrRowStopped(row: VrListRow): boolean {
+  return getVrHealthStatusKey(row.health_status ?? row.healthStatus ?? row.status) === 'stopped';
+}
+
+function renderStoppedMetricPlaceholder(): React.ReactNode {
+  return (
+    <Tooltip title={OFFLINE_METRIC_HINT}>
+      <span style={{ color: 'rgba(0,0,0,0.45)' }}>—</span>
+    </Tooltip>
+  );
+}
+
 function renderVrStatus(raw: unknown): React.ReactNode {
   const key = getVrHealthStatusKey(raw);
   if (key === 'running') {
@@ -193,6 +207,7 @@ export function useVrListColumns(params: UseVrListColumnsParams): ColumnsType<Vr
         title: 'CPU',
         key: 'cpu',
         render: (_v, row) => {
+          if (isVrRowStopped(row)) return renderStoppedMetricPlaceholder();
           const resourceIndicators = parseJsonField(row.resourceIndicators) as Record<string, unknown> | null;
           if (!resourceIndicators) return '—';
           const total = Number(resourceIndicators.cpuTotal ?? 0);
@@ -229,6 +244,7 @@ export function useVrListColumns(params: UseVrListColumnsParams): ColumnsType<Vr
         title: '内存',
         key: 'memory',
         render: (_v, row) => {
+          if (isVrRowStopped(row)) return renderStoppedMetricPlaceholder();
           const resourceIndicators = parseJsonField(row.resourceIndicators) as Record<string, unknown> | null;
           if (!resourceIndicators) return '—';
           const total = Number(resourceIndicators.memoryTotal ?? 0);
@@ -265,6 +281,7 @@ export function useVrListColumns(params: UseVrListColumnsParams): ColumnsType<Vr
         title: '接收（总）',
         key: 'rx_total',
         render: (_v, row) => {
+          if (isVrRowStopped(row)) return renderStoppedMetricPlaceholder();
           const interfaces = collectVrPhysicalInterfaces(row);
           let rx_pps = 0;
           let rx_bps = 0;
@@ -305,6 +322,7 @@ export function useVrListColumns(params: UseVrListColumnsParams): ColumnsType<Vr
         title: '发送（总）',
         key: 'tx_total',
         render: (_v, row) => {
+          if (isVrRowStopped(row)) return renderStoppedMetricPlaceholder();
           const interfaces = collectVrPhysicalInterfaces(row);
           let tx_pps = 0;
           let tx_bps = 0;
