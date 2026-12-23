@@ -34,6 +34,7 @@ extract_app() {
   [[ -f "$tgz" ]] || die "missing $tgz"
   mkdir -p "$INSTALL_DIR"
   log "extract app -> $INSTALL_DIR"
+  rm -rf "$INSTALL_DIR/server/dist" "$INSTALL_DIR/web/dist"
   tar -xzf "$tgz" -C "$INSTALL_DIR"
   [[ -f "$INSTALL_DIR/server/dist/index.js" ]] || die "server/dist/index.js missing after extract"
   [[ -d "$INSTALL_DIR/server/node_modules" ]] || die "server/node_modules missing (offline bundle incomplete)"
@@ -82,7 +83,8 @@ RestartSec=5
 WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
-  systemctl enable --now paas-vr-v2.service
+  systemctl enable paas-vr-v2.service
+  systemctl restart paas-vr-v2.service
   systemctl --no-pager -l status paas-vr-v2.service || true
 }
 
