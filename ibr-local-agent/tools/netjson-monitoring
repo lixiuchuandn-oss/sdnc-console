@@ -24,17 +24,18 @@ show_version() {
 	exit 0
 }
 
-VR_CONF="/usr/local/src/vrconf/registervr.conf"
-VR_CTL="/usr/local/src/vrconf/vrcontrol.conf"
-BASE_DIR="/rhos/etc/agent"
-CONF_DIR="$BASE_DIR/conf"
+VR_CONF="${VR_CONF:-/usr/local/src/vrconf/registervr.conf}"
+VR_CTL="${VR_CTL:-/usr/local/src/vrconf/vrcontrol.conf}"
+BASE_DIR="${BASE_DIR:-/rhos/etc/agent}"
+CONF_DIR="${CONF_DIR:-$BASE_DIR/conf}"
 get_uuid() {
     # 从VR_CONF文件中读取UUID
-    local uuid=$(jq -r .uuid < "$VR_CONF" 2>/dev/null)
+    local uuid
+    uuid=$(jq -r '.uuid // empty' < "$VR_CONF" 2>/dev/null | tr -d '\r\n')
     
     # 如果UUID存在且不为空，直接返回
     if [ -n "$uuid" ] && [ "$uuid" != "null" ]; then
-        echo "$uuid"
+        printf '%s' "$uuid"
         return
     fi
 # # 获取处理器ID
@@ -56,35 +57,100 @@ get_uuid() {
 #     echo "${processor_id}-${mac}"
 }
 
+ensure_base_template() {
+    local input_file="$1"
+    if [ ! -f "$input_file" ]; then
+        local uuid
+        uuid=$(printf '%s' "$(get_uuid)" | tr -d '\r\n')
+        jq -n --arg uuid "$uuid" '{
+            uuid: $uuid,
+            srv6: { srv6list: [] },
+            interfaces: [],
+            resourceIndicators: {},
+            ipsec: [],
+            gateway: ""
+        }' > "$input_file"
+    fi
+}
+
+resolve_mgmt_ipv4() {
+    local ctl_raw="" ctl_host="" ctl_ip="" route_out="" route_dev="" def_if="" ip=""
+
+    # 1) 控制面出接口源地址（兼容无默认路由及访问口/控制面口分离场景）
+    ctl_raw=$(jq -r '([.sdnc_csmctl_address, .sdwan_manageip, .sdnc_console_base] | map(select(type == "string" and length > 0)) | .[0]) // empty' "$VR_CTL" 2>/dev/null | tr -d '\r\n')
+    if [ -n "$ctl_raw" ]; then
+        ctl_host=$(printf '%s' "$ctl_raw" | sed -E 's#^[a-zA-Z]+://##; s#/.*##; s#^\[([^]]+)\].*$#\1#; s#:[0-9]+$##')
+    fi
+
+    if [ -n "$ctl_host" ]; then
+        if [[ "$ctl_host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            ctl_ip="$ctl_host"
+        else
+            ctl_ip=$(getent ahostsv4 "$ctl_host" 2>/dev/null | awk 'NR==1{print $1}')
+        fi
+        if [ -n "$ctl_ip" ]; then
+            route_out=$(ip -4 route get "$ctl_ip" 2>/dev/null | head -n 1)
+            route_dev=$(printf '%s' "$route_out" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+            if [ "$route_dev" = "lo" ]; then
+                ip=""
+            else
+                ip=$(printf '%s' "$route_out" | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+                if [ -z "$ip" ] && [ -n "$route_dev" ]; then
+                    ip=$(ip -4 -o addr show dev "$route_dev" 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+                fi
+                if [[ "$ip" == 127.* ]]; then
+                    ip=""
+                fi
+            fi
+        fi
+    fi
+
+    # 2) 回退默认路由口首个 IPv4
+    if [ -z "$ip" ]; then
+        def_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        if [ -n "$def_if" ]; then
+            ip=$(ip -4 -o addr show dev "$def_if" 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+        fi
+    fi
+
+    # 3) 兜底首个非回环全局 IPv4（避免无 default 路由时误抓 lo 127.0.0.1 或多行拼接）
+    if [ -z "$ip" ]; then
+        ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+    fi
+
+    printf '%s' "$ip" | tr -d '\r\n'
+}
+
 init_template() {
     local template_file="$1"
-    local name="$2"
-    local vpn="$3"
-    local localsid="$4"
-    local pool_id="$5"
-    local uuid="$(get_uuid)"
-
-    # 去除字符串中的回车符
-    name=$(echo "$name" | tr -d '\r')
-    vpn=$(echo "$vpn" | tr -d '\r')
-    localsid=$(echo "$localsid" | tr -d '\r')
-    pool_id=$(echo "$pool_id" | tr -d '\r')
+    local name vpn localsid pool_id uuid
+    name=$(printf '%s' "$2" | tr -d '\r\n')
+    vpn=$(printf '%s' "$3" | tr -d '\r\n')
+    localsid=$(printf '%s' "$4" | tr -d '\r\n')
+    pool_id=$(printf '%s' "$5" | tr -d '\r\n')
+    uuid=$(printf '%s' "$(get_uuid)" | tr -d '\r\n')
 
     if [ ! -f "$template_file" ]; then
-        echo '{
-  "uuid": "'"$uuid"'",
-  "srv6": {
-    "name": "'"$name"'",
-    "vpn": "'"$vpn"'",
-    "localsid": "'"$localsid"'",
-    "pool_id": "'"$pool_id"'",
-    "srv6list": []
-  },
-  "interfaces": [],
-  "resourceIndicators": {},
-  "ipsec": [],
-  "gateway": ""
-}' > "$template_file"
+        jq -n \
+            --arg uuid "$uuid" \
+            --arg name "$name" \
+            --arg vpn "$vpn" \
+            --arg localsid "$localsid" \
+            --arg pool_id "$pool_id" \
+            '{
+                uuid: $uuid,
+                srv6: {
+                    name: $name,
+                    vpn: $vpn,
+                    localsid: $localsid,
+                    pool_id: $pool_id,
+                    srv6list: []
+                },
+                interfaces: [],
+                resourceIndicators: {},
+                ipsec: [],
+                gateway: ""
+            }' > "$template_file"
     fi
 }
 
@@ -122,10 +188,9 @@ collect_srv6_data() {
 	local name vpn localsid seglist ce_data BSID pool_id vm_id
 	local index=0 ls_raw pol_raw steer_raw ls_lines pol_lines localsids_json
 
-	local if=$(ip route | grep "default" | awk '{print $5}')
-	name=$(ip addr show $if | grep "inet " |grep -v "inet6" | awk '{print $2}' | awk -F/ '{print $1}' | tr -d '\r')
-	pool_id=$(jq -r .pool_id < "$VR_CONF")
-	vm_id=$(jq -r .vm_id < "$VR_CONF")
+	name=$(resolve_mgmt_ipv4)
+	pool_id=$(jq -r '.pool_id // empty' "$VR_CONF" 2>/dev/null | tr -d '\r\n')
+	vm_id=$(jq -r '.vm_id // empty' "$VR_CONF" 2>/dev/null | tr -d '\r\n')
 
 	ls_raw=$(vctl show sr localsids | tr -d '\r')
 	pol_raw=$(vctl show sr policies | tr -d '\r')
@@ -205,19 +270,7 @@ add_interfaces_config() {
     local tx_bytes_rate=${11}
 
     # 如果文件不存在，创建包含基本结构的文件
-    if [ ! -f "$input_file" ]; then
-        local uuid="$(get_uuid)"
-        echo '{
-            "uuid": "'"$uuid"'",
-            "srv6": {
-                "srv6list": []
-            },
-            "interfaces": [],
-            "resourceIndicators": {},
-            "ipsec": [],
-            "gateway": ""
-        }' > "$input_file"
-    fi
+    ensure_base_template "$input_file"
     name=$(echo "$name" | tr -d '\r')
     vlan=$(echo "$vlan" | tr -d '\r')
     vrf=$(echo "$vrf" | tr -d '\r')
@@ -494,19 +547,7 @@ add_resource_indicators_config() {
     local memory_used=$5
 
     # 如果文件不存在，创建包含基本结构的文件
-    if [ ! -f "$input_file" ]; then
-        local uuid="$(get_uuid)"
-        echo '{
-            "uuid": "'"$uuid"'",
-            "srv6": {
-                "srv6list": []
-            },
-            "interfaces": [],
-            "resourceIndicators": {},
-            "ipsec": [],
-            "gateway": ""
-        }' > "$input_file"
-    fi
+    ensure_base_template "$input_file"
 
     # 去除字符串中的回车符
     cpu_total=$(echo "$cpu_total" | tr -d '\r')
@@ -640,19 +681,7 @@ add_ipsec_config() {
     local ipsec_json="$2"
 
     # 如果文件不存在，创建包含基本结构的文件
-    if [ ! -f "$input_file" ]; then
-        local uuid="$(get_uuid)"
-        echo '{
-            "uuid": "'"$uuid"'",
-            "srv6": {
-                "srv6list": []
-            },
-            "interfaces": [],
-            "resourceIndicators": {},
-            "ipsec": [],
-            "gateway": ""
-        }' > "$input_file"
-    fi
+    ensure_base_template "$input_file"
 
     # 使用jq更新ipsec字段
     if [ -n "$ipsec_json" ] && [ "$ipsec_json" != "[]" ] && [ "$ipsec_json" != "null" ]; then
@@ -718,19 +747,7 @@ add_gateway_config() {
     local gateway_ip="$2"
 
     # 如果文件不存在，创建包含基本结构的文件
-    if [ ! -f "$input_file" ]; then
-        local uuid="$(get_uuid)"
-        echo '{
-            "uuid": "'"$uuid"'",
-            "srv6": {
-                "srv6list": []
-            },
-            "interfaces": [],
-            "resourceIndicators": {},
-            "ipsec": [],
-            "gateway": ""
-        }' > "$input_file"
-    fi
+    ensure_base_template "$input_file"
 
     gateway_ip=$(echo "$gateway_ip" | tr -d '\r')
 

@@ -160,7 +160,7 @@ fi
 
 
 FETCH_COMMAND="curl -s -k -X POST --connect-timeout 30"
-MANAGEMENT_INTERFACE=${MANAGEMENT_INTERFACE:-$(ip route | grep "default" | awk '{print $5}')}
+MANAGEMENT_INTERFACE=${MANAGEMENT_INTERFACE:-$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')}
 WORKING_DIR="/rhos/etc/agent"
 AUTH_INFO="$WORKING_DIR/auth_info"
 REGISTRATION_INFO="$WORKING_DIR/registration_info"
