@@ -216,6 +216,8 @@ docker compose -f compose/docker-compose.yml ps
 
 **升级（同大版本换补丁）**：新包覆盖镜像 tar → `docker load` → `compose up -d`（volume 保留）。破坏性升级须单独发迁移说明。
 
+**跨网段私有云 IBR 接入前置条件（能力池宿主机一次性配置）**：若纳管跨网段私有云 IBR，需提前在 SDNC 宿主机通过独立 netplan 配置（如 `/etc/netplan/99-sdnc-ibr-mgmt-routes.yaml`）持久化到 IBR 管理网段的回程路由（已有覆盖聚合路由可复用），并在宿主机 UFW / 云安全组中按 **IBR 管理网段**放行入向 `5001/tcp`、`8016/tcp` 及出向 `3000/tcp`（禁止对外开放 `27017`）。完整命令与验收方式见 [`../tools/offline-pkg/README.md`](../tools/offline-pkg/README.md)。
+
 **卸载（保留数据）**：
 
 ```bash
@@ -295,6 +297,7 @@ docker pull mongo:4.4
 | 4 | 浏览器登录 | `admin` / `admin123` 可入；强制改密策略按产品现网 |
 | 5 | IBR 列表同步 | 在有注册设备时能拉到列表（无设备则仅探活通过亦可） |
 | 6 | 重启宿主机或 `compose restart` | 服务自起；volume 数据仍在 |
+| 7 | 跨网段私有云 IBR 接入（如适用） | 宿主机 `ip route get <IBR管理IP>` 走持久化路由；UFW/安全组按网段放行 `5001/8016`；`curl http://<IBR管理IP>:3000/api/public/health` 返回 200 |
 
 ### 6.2 `02` 设备侧
 
@@ -342,3 +345,4 @@ docker pull mongo:4.4
 |------|------|
 | 2026-12-01 | 初版草案：双包原则、镜像命名、目录、安装/验收、与现产物边界 |
 | 2026-12-02 | 01/02 测试机验证；操作入口改指向 `tools/offline-pkg/README.md`；明确 03 并列交付；交叉引用业务配置指南 |
+| 2026-12-25 | 补充跨网段私有云 IBR 接入时能力池 SDNC 宿主机的网段回程路由持久化与 UFW/安全组 `5001`/`8016`/`3000` 放行前置条件 |

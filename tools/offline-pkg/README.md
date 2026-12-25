@@ -28,6 +28,7 @@ bash install.sh
 - 端口：控制台 `5001`，CSMCTL `8016`，Mongo `27017`。安装前确认未被占用。
 - 验收：`curl -sS http://127.0.0.1:5001/health` 返回 `"status":"OK"`，且 `dependencies.csmctl.reachable` 为 true。
 - 浏览器：`http://<管理机>:5001`，默认 `admin` / `admin123`。首次安装会把编排固定落位到 `/opt/sdnc-stack/compose/`（`docker-compose.yml` 与 `.env`，固化 `COMPOSE_PROJECT_NAME`、镜像 Tag 与随机 `SDNC_UPDATER_TOKEN`），并注册拉起宿主机升级守护服务 `sdnc-updater.service`。
+- **跨网段私有云 IBR 接入**：若 SDNC 部署在能力池、IBR 部署在其它网段的私有云/资源池，须按下方「跨网段私有云 IBR 接入前置条件」提前在管理机宿主机打通持久化回程路由及防火墙/安全组策略。
 - 生产环境修改 `/opt/sdnc-stack/compose/.env` 里的 `JWT_SECRET`。不要改 `COMPOSE_PROJECT_NAME`（默认 `sdnc-console`），也不要在解压目录里裸跑 `docker compose up -d`。改完后用已落位的编排拉起；项目名不是默认值时，把 `-p` 换成 `.env` 里的 `COMPOSE_PROJECT_NAME`：
 
 ```bash
@@ -90,6 +91,68 @@ rm -rf /opt/sdnc-stack /etc/sdnc-updater /opt/sdnc-updater /run/sdnc-updater
 ```
 
 然后按「全新环境」执行 `bash install.sh`。
+
+### 跨网段私有云 IBR 接入前置条件（能力池宿主机网络与防护策略）
+
+当 SDNC 部署在能力池虚拟机、而被纳管的 IBR 部署在跨网段私有云或其它资源池时，**SDNC 宿主机侧的管理网回程路由与宿主机防火墙/云安全组放行属于一次性基础设施前置配置**，由能力池/宿主机运维人员完成（SDNC 容器按最小权限运行，不具备也不会篡改宿主机防火墙与内核路由表）。
+
+#### 1. 宿主机管理网段回程路由（须持久化）
+
+1. 先在 SDNC 宿主机确认去往 IBR 管理网段是否已有路由（或已被更大的聚合路由覆盖）：
+
+```bash
+ip route get <IBR管理IP，如 10.205.16.232>
+```
+
+> 提示：若宿主机已有覆盖该网段的聚合路由（例如 `10.192.0.0/12 via 10.202.8.1 dev ens3 proto static` 已覆盖 `10.192.0.0 ~ 10.207.255.255` 内同下一跳的全部子网），则无需重复增加更细子网路由；否则需要补充到 IBR 管理网段的路由。
+
+2. 若缺失或需指定不同网关，**不要仅手工执行临时 `ip route add`/`replace`**（宿主机重启后会丢失）；建议在 Ubuntu 20.04 上新建独立的 netplan 片段文件（避免改坏 cloud-init 生成的 `50-cloud-init.yaml`）：
+
+```yaml
+# /etc/netplan/99-sdnc-ibr-mgmt-routes.yaml
+network:
+  version: 2
+  ethernets:
+    ens3:   # 替换为宿主机实际管理网卡名
+      routes:
+        - to: 10.205.16.0/24   # 替换为私有云 IBR 管理网段（或上级聚合网段）
+          via: 10.202.8.1      # 替换为能力池管理网关
+```
+
+保存后执行校验并生效：
+
+```bash
+chmod 600 /etc/netplan/99-sdnc-ibr-mgmt-routes.yaml
+netplan try   # 确认无误后回车确认，或执行 netplan apply
+```
+
+#### 2. 宿主机防火墙（UFW）与云安全组放行
+
+| 方向 | 源 / 目的 | 协议与端口 | 用途 |
+| --- | --- | --- | --- |
+| **入向（IBR → SDNC）** | 源：`IBR 管理网段` | `5001/tcp` | IBR PaaS 向 SDN Console 上报管理口 IP 与状态 |
+| **入向（IBR → SDNC）** | 源：`IBR 管理网段` | `8016/tcp` | `vrctl.agent` 向 SDN CSMCTL 注册、心跳与拉取配置 |
+| **入向（禁止外放）** | 外部任意地址 | `27017/tcp` | MongoDB 仅限容器内网使用，严禁对外网/业务网段开放 |
+| **出向（SDNC → IBR）** | 目的：`IBR 管理网段` | `3000/tcp` | SDNC 反向调 IBR PaaS 执行健康巡检、删实例前探活与本地身份清理 |
+
+- **UFW 推荐按管理网段 + 最小必要端口一次性放行**，不要每上线一台 IBR 就在宿主机手动逐条追加 `Anywhere ALLOW <单机IP>`（既难维护又会将宿主机全部端口暴露给设备）：
+
+```bash
+ufw allow from 10.205.16.0/24 to any port 5001,8016 proto tcp
+ufw status numbered
+```
+
+- **云安全组与 Docker 网络说明**：能力池若启用了云平台安全组或边界防火墙，须同步放通上述入向 `5001/tcp`、`8016/tcp` 与出向 `3000/tcp`；同时注意 Ubuntu 宿主机上 Docker 映射容器端口时默认直接写入 `iptables`/`DOCKER` 链（可能绕过常规 `ufw` 入站链），建议通过云安全组或 `DOCKER-USER` 链做好访问源收敛。
+
+#### 3. 双向连通验收
+
+在 SDNC 宿主机执行以下三项核对全部通过后，再推进 IBR 注册与角色配置：
+
+```bash
+ip route get <IBR管理IP>
+ufw status | grep -E '5001|8016'   # 若宿主机启用了 UFW
+curl -fsS --connect-timeout 3 http://<IBR管理IP>:3000/api/public/health
+```
 
 ## 02 设备 PaaS Console
 
