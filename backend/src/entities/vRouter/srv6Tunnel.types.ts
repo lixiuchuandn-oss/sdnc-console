@@ -19,6 +19,7 @@ export const SRV6_PUBLIC_EBGP_MULTIHOP = 255;
 export type Srv6Ipv6RouteDelta = {
   destination: string;
   via: string;
+  dev?: string;
   vrf?: string | number | null;
 };
 

@@ -47,6 +47,7 @@ import {
 import { sortVrConfigJsonKeys } from '../vrConfigJsonSort';
 import {
   assertUniqueHubInventoryIfNames,
+  buildIpv6StaticRouteForWan,
   buildHubWanMirrorRowsFromDevice,
   buildWanStaticRoutesFromRows,
   peWizardCidrRule,
@@ -257,17 +258,38 @@ function deviceStaticIfRoleSet(
   return raw;
 }
 
-/** IPv6 路由没有 dev。角色没配则不回显；配了则按目的网段对上设备条目，单条时直接展示以便看出不一致。 */
+/** 角色向导 IPv6 路由回填：优先按目的网段 + 出接口 dev 精确匹配，其次按目的网段 + 网关匹配，再优先无 dev 条目避免跨口误抢 fe80:: 路由，单条直接展示。 */
 function pickIpv6RouteForRole(
   routes: any[],
   roleDest: unknown,
   roleVia: unknown,
   allowSingle: boolean,
+  roleDev?: unknown,
 ) {
   if (!roleText(roleDest) && !roleText(roleVia)) return undefined;
   const dest = roleText(roleDest);
-  const hit = dest ? routes.find((r) => ipv6DestFromRoute(r) === dest) : undefined;
-  if (hit) return hit;
+  const via = roleText(roleVia).toLowerCase();
+  const dev = roleText(roleDev);
+  if (dest && dev) {
+    const byDestDev = routes.find((r) => ipv6DestFromRoute(r) === dest && wanIfNamesMatch(r?.dev, dev));
+    if (byDestDev) return byDestDev;
+  }
+  if (dest && via) {
+    const viaMatches = routes.filter(
+      (r) => ipv6DestFromRoute(r) === dest && roleText(r?.via).toLowerCase() === via,
+    );
+    const preferred =
+      viaMatches.find((r) => (dev ? wanIfNamesMatch(r?.dev, dev) : !roleText(r?.dev))) ||
+      viaMatches.find((r) => !roleText(r?.dev)) ||
+      viaMatches[0];
+    if (preferred) return preferred;
+  }
+  if (dest) {
+    const withoutDev = routes.find((r) => ipv6DestFromRoute(r) === dest && !roleText(r?.dev));
+    if (withoutDev) return withoutDev;
+    const hit = routes.find((r) => ipv6DestFromRoute(r) === dest);
+    if (hit) return hit;
+  }
   if (allowSingle && routes.length === 1) return routes[0];
   return undefined;
 }
@@ -294,7 +316,7 @@ function buildSpokeRoleMirror(
     pcfg.wanRoutePriority,
     true,
   );
-  const wanRoute6 = pickIpv6RouteForRole(routes6, pcfg.ipv6Dest, pcfg.ipv6Via, true);
+  const wanRoute6 = pickIpv6RouteForRole(routes6, pcfg.ipv6Dest, pcfg.ipv6Via, true, wanName);
   const bgpArr = Array.isArray(dev?.bgp) ? dev.bgp : [];
   const publicBgp = bgpArr.find(isPublicBgpEntry);
   const lanConfigs = readLanListFromPe(pe)
@@ -1119,7 +1141,7 @@ const PEWizard: React.FC = () => {
             w.ipv4RoutePriority,
             hubWanMerged.length === 1,
           );
-          const v6 = pickIpv6RouteForRole(routes6, w.ipv6Dest, w.ipv6Via, hubWanMerged.length === 1);
+          const v6 = pickIpv6RouteForRole(routes6, w.ipv6Dest, w.ipv6Via, hubWanMerged.length === 1, ifName);
           const dest4 = roleText(v4?.destination) || roleText(w.ipv4RouteDest) || undefined;
           const prio4 =
             v4?.priority !== undefined && v4?.priority !== null
@@ -1457,9 +1479,7 @@ const PEWizard: React.FC = () => {
       const v6via = String(v?.ipv6Via || '').trim();
       const dest6 = normalizeIPv6Cidr(v6dest);
       if (dest6) {
-        const route6: any = { destination: dest6 };
-        if (v6via) route6.via = v6via;
-        cfg.ipv6_route = [route6];
+        cfg.ipv6_route = [buildIpv6StaticRouteForWan(dest6, v6via, primaryWanDev)];
       }
     }
     if (vrfSet.size > 0) {

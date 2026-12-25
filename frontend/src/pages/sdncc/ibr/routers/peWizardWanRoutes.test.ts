@@ -1,7 +1,9 @@
 import {
   assertUniqueHubInventoryIfNames,
+  buildIpv6StaticRouteForWan,
   buildWanStaticRoutesFromRows,
   enrichHubWanRowsFromDeviceRoutes,
+  isLinkLocalIpv6Host,
   mergeHubWanFormRowsForWizard,
   pickIpv4RouteForWan,
   sanitizeIpv6RoutesForDevice,
@@ -45,11 +47,46 @@ describe('peWizardWanRoutes P2', () => {
     ]);
   });
 
-  it('sanitizeIpv6RoutesForDevice strips dev from ipv6_route', () => {
+  it('sanitizeIpv6RoutesForDevice strips dev for global via and preserves dev for fe80 link-local', () => {
     const out = sanitizeIpv6RoutesForDevice({
-      ipv6_route: [{ destination: '::/0', via: '203::33', dev: 'ge0' }],
+      ipv6_route: [
+        { destination: '::/0', via: '203::33', dev: 'ge0' },
+        { destination: '::/0', via: 'fe80::f816:3eff:fe1a:a71e', dev: 'GigabitEthernet 0/3/0' },
+      ],
     });
     expect(out.ipv6_route[0]).toEqual({ destination: '::/0', via: '203::33' });
+    expect(out.ipv6_route[1]).toEqual({
+      destination: '::/0',
+      via: 'fe80::f816:3eff:fe1a:a71e',
+      dev: 'GigabitEthernet 0/3/0',
+    });
+  });
+
+  it('carries dev automatically when ipv6 via is fe80 link-local and keeps global unicast without dev', () => {
+    expect(isLinkLocalIpv6Host('FE80::1')).toBe(true);
+    expect(isLinkLocalIpv6Host('203::33')).toBe(false);
+    expect(isLinkLocalIpv6Host('fe80::1/64')).toBe(false);
+
+    expect(buildIpv6StaticRouteForWan('::/0', 'fe80::1', 'GigabitEthernet 0/3/0')).toEqual({
+      destination: '::/0',
+      via: 'fe80::1',
+      dev: 'GigabitEthernet 0/3/0',
+    });
+    expect(buildIpv6StaticRouteForWan('::/0', '203::33', 'GigabitEthernet 0/3/0')).toEqual({
+      destination: '::/0',
+      via: '203::33',
+    });
+
+    const { ipv6_route } = buildWanStaticRoutesFromRows([
+      { ifName: 'GigabitEthernet 0/3/0', ipv6Dest: '::/0', ipv6Via: 'fe80::1' },
+      { ifName: 'GigabitEthernet 0/4/0', ipv6Dest: '::/0', ipv6Via: 'fe80::1' },
+      { ifName: 'GigabitEthernet 0/5/0', ipv6Dest: '2408::/64', ipv6Via: '2408::1' },
+    ]);
+    expect(ipv6_route).toEqual([
+      { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' },
+      { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/4/0' },
+      { destination: '2408::/64', via: '2408::1' },
+    ]);
   });
 
   it('pickIpv4RouteForWan matches spaced/unspaced WAN names and dest without dev', () => {
@@ -88,6 +125,20 @@ describe('peWizardWanRoutes P2', () => {
     expect(rows[0].ipv4RoutePriority).toBe(80);
     expect(rows[0].ipv6Via).toBe('203::33');
     expect(rows[1].ipv6Via).toBe('203::44');
+  });
+
+  it('enrichHubWanRowsFromDeviceRoutes prevents global WAN from stealing another WAN fe80 dev route', () => {
+    const rows = enrichHubWanRowsFromDeviceRoutes<WanRouteFormRow>(
+      [{ ifName: 'ge0' }, { ifName: 'ge1' }],
+      {
+        ipv6_route: [
+          { destination: '::/0', via: 'fe80::1', dev: 'ge1' },
+          { destination: '::/0', via: '203::1' },
+        ],
+      },
+    );
+    expect(rows[0].ipv6Via).toBe('203::1');
+    expect(rows[1].ipv6Via).toBe('fe80::1');
   });
 
   it('enrichHubWanRowsFromDeviceRoutes fills ipv4 dest when device omits dev', () => {

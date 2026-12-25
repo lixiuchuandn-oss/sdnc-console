@@ -540,7 +540,7 @@ const pruneBaselineUnboundWan = (
       .map((w) => text(w.ipv6Dest))
       .filter(Boolean),
   );
-  if (droppedDests.size && Array.isArray(baseline.ipv6_route)) {
+  if (Array.isArray(baseline.ipv6_route)) {
     const keptDests = new Set<string>();
     const inv = baseline[TOWER_HUB_INVENTORY_KEY];
     if (isHubInventory(inv)) {
@@ -550,6 +550,11 @@ const pruneBaselineUnboundWan = (
     }
     baseline.ipv6_route = (baseline.ipv6_route as Record<string, unknown>[]).filter((r) => {
       if (!r || typeof r !== 'object' || isPreservedTunnelIpv6Route(r)) return true;
+      const routeDev = text(r.dev);
+      if (routeDev) {
+        return !ifNameIn(routeDev, droppedNames);
+      }
+      if (!droppedDests.size) return true;
       const dest = ipv6Dest(r);
       if (!dest || !droppedDests.has(dest)) return true;
       return keptDests.has(dest);
@@ -735,12 +740,12 @@ const mergeRoleRoutes = (
           return !roleDests.has(ipv6Dest(row));
         })
       : [];
-    // 去重：多 WAN 行同目的/同网关只保留一条（也清理历史重复）
+    // 去重：多 WAN 行同目的/同网关且同出接口（或均无 dev）只保留一条（也清理历史重复）
     const seen6 = new Set<string>();
     baseline.ipv6_route = [...keep, ...fromIncoming].filter((r) => {
       if (!r || typeof r !== 'object' || Array.isArray(r)) return true;
       const row = r as Record<string, unknown>;
-      const key = `${ipv6Dest(row)}|${text(row.via)}|${text(row.vrf)}`;
+      const key = `${ipv6Dest(row)}|${text(row.via)}|${text(row.dev)}|${text(row.vrf)}`;
       if (seen6.has(key)) return false;
       seen6.add(key);
       return true;

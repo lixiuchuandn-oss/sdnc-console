@@ -162,6 +162,61 @@ describe('srv6.health helpers', () => {
     expect(sidRoutePresentInLive([], '', '240f:2099::/64', '203::99')).toBe(false);
   });
 
+  test('collectExpectedSidRoutes and sidRoutePresentInLive handle fe80 link-local via with dev', () => {
+    const routes = collectExpectedSidRoutes({
+      tunnel: {
+        peA: 'pe-a',
+        peB: 'pe-b',
+        injectedDelta: {
+          peA: {
+            ipv6Routes: [
+              {
+                destination: '240f:20b::/64',
+                via: 'fe80::f816:3eff:fe1a:a71e',
+                dev: 'GigabitEthernet 0/3/0',
+              },
+              { destination: '::/0', vrf: 7, via: 'nexthop-vrf 0' },
+            ],
+          },
+        },
+      },
+    });
+    expect(routes).toEqual([
+      {
+        slot: 'peA',
+        vrUuid: 'pe-a',
+        destination: '240f:20b::/64',
+        via: 'fe80::f816:3eff:fe1a:a71e',
+      },
+    ]);
+
+    expect(
+      sidRoutePresentInLive(
+        [
+          {
+            raw: 'S>* 240f:20b::/64 [1/0] via FE80::F816:3EFF:FE1A:A71E, GigabitEthernet0/3/0, weight 1, 00:01:00',
+            protocol: 'S>*',
+            prefix: '240f:20b::/64',
+            next_hop: 'FE80::F816:3EFF:FE1A:A71E',
+            interface: 'GigabitEthernet0/3/0',
+          },
+        ],
+        '',
+        '240f:20b::/64',
+        'fe80::f816:3eff:fe1a:a71e',
+      ),
+    ).toBe(true);
+
+    expect(
+      sidRoutePresentInLive(
+        [],
+        'S>* 240F:20B::/64 [1/0] via FE80::F816:3EFF:FE1A:A71E, GigabitEthernet0/3/0, weight 1, 00:01:00',
+        '240f:20b::/64',
+        'fe80::f816:3eff:fe1a:a71e',
+      ),
+    ).toBe(true);
+  });
+
   test('evaluateSrv6HealthVerdict distinguishes healthy, skipped, degraded, critical and unknown', () => {
     expect(evaluateSrv6HealthVerdict([]).verdict).toBe('unknown');
     expect(

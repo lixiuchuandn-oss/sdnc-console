@@ -146,4 +146,21 @@ describe('srv6.reconcile', () => {
     expect(repairedLedger.ipsec).toBeUndefined();
     expect(repairedLedger.acl).toEqual([{ acl_id: 20 }]);
   });
+
+  it('srv6LedgerEqual matches fe80 ipv6_route with same dev and flags different dev', () => {
+    const base = {
+      bgp: [{ asn: 65001 }],
+      ipv6_route: [{ destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' }],
+    };
+    const sameLedger = {
+      bgp: [{ asn: 65001 }],
+      ipv6_route: [{ destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' }],
+    };
+    const diffDevLedger = {
+      bgp: [{ asn: 65001 }],
+      ipv6_route: [{ destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/4/0' }],
+    };
+    expect(srv6LedgerEqual(sameLedger, base)).toBe(true);
+    expect(srv6LedgerEqual(diffDevLedger, base)).toBe(false);
+  });
 });

@@ -1,8 +1,11 @@
 import {
   buildSrv6PeerRouteDestination,
   extractWanIpv6Gateway,
+  extractWanIpv6GatewayTarget,
   isIpv6HostInCidr,
+  isLinkLocalIpv6Address,
   maskToIpv6Network,
+  resolveSid64NextHop,
   resolveSid64Via,
   SID64_SKIP_ONLINK_MESSAGE,
   SID64_VIA_IN_DEST_MESSAGE,
@@ -115,6 +118,38 @@ describe('srv6Ipv6', () => {
     it('falls back to peer public IPv6 when local WAN has no ipv6_route', () => {
       expect(resolveSid64Via({}, peerCfg, 'ge0')).toBe('203::44');
       expect(resolveSid64Via({ ipv6_route: [] }, peerCfg, 'ge1')).toBe('203::44');
+    });
+
+    it('extracts fe80:: link-local WAN gateway with dev and omits dev for global unicast', () => {
+      expect(isLinkLocalIpv6Address('fe80::f816:3eff:fe1a:a71e')).toBe(true);
+      expect(isLinkLocalIpv6Address('febf::1')).toBe(true);
+      expect(isLinkLocalIpv6Address('203::33')).toBe(false);
+      expect(isLinkLocalIpv6Address('fe80::1/64')).toBe(false);
+
+      const fe80Self = {
+        interfaces_GigabitEthernet: [{ name: 'GigabitEthernet 0/3/0', ipv6_static: '203::22/64' }],
+        ipv6_route: [
+          {
+            destination: '::/0',
+            via: 'fe80::f816:3eff:fe1a:a71e',
+            dev: 'GigabitEthernet 0/3/0',
+          },
+        ],
+      };
+      expect(extractWanIpv6GatewayTarget(fe80Self)).toEqual({
+        via: 'fe80::f816:3eff:fe1a:a71e',
+        dev: 'GigabitEthernet 0/3/0',
+      });
+      expect(resolveSid64NextHop(fe80Self, peerCfg)).toEqual({
+        via: 'fe80::f816:3eff:fe1a:a71e',
+        dev: 'GigabitEthernet 0/3/0',
+      });
+
+      const globalSelf = {
+        interfaces_GigabitEthernet: [{ name: 'GigabitEthernet 0/3/0', ipv6_static: '203::22/64' }],
+        ipv6_route: [{ destination: '::/0', via: '203::1' }],
+      };
+      expect(resolveSid64NextHop(globalSelf, peerCfg)).toEqual({ via: '203::1' });
     });
   });
 

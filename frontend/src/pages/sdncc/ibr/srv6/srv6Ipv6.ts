@@ -3,11 +3,44 @@
  * §14.14.1：SID/64 via 择优（本端 WAN IPv6 网关 → 对端 PE 公网 IPv6 直连）。
  */
 
+export type Sid64NextHop = {
+  via: string;
+  dev?: string;
+};
+
+/** 判断是否为纯链路本地 IPv6 主机地址（fe80::/10，RFC 4291）。 */
+export function isLinkLocalIpv6Address(raw?: string): boolean {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || trimmed.includes('/') || trimmed.includes('.') || /^nexthop-vrf/i.test(trimmed)) {
+    return false;
+  }
+  const halves = trimmed.split('::');
+  if (halves.length > 2) return false;
+  for (const h of halves) {
+    if (!h) continue;
+    for (const g of h.split(':')) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return false;
+    }
+  }
+  const groups = expandIpv6Hextets(trimmed);
+  if (!groups) return false;
+  return (groups[0]! & 0xffc0) === 0xfe80;
+}
+
 const trimIpv6Host = (raw?: string): string | undefined => {
   const s = String(raw ?? '').trim();
   if (!s) return undefined;
   const host = s.split('/')[0]?.trim();
   if (!host || host.toLowerCase().startsWith('fe80:')) return undefined;
+  return host;
+};
+
+/** 静态路由网关主机地址提取：允许链路本地（fe80::/10）及全局单播 IPv6 */
+const trimIpv6GatewayHost = (raw?: string): string | undefined => {
+  const s = String(raw ?? '').trim();
+  if (!s || /^nexthop-vrf/i.test(s)) return undefined;
+  const host = s.split('/')[0]?.trim();
+  if (!host || !host.includes(':')) return undefined;
   return host;
 };
 
@@ -31,10 +64,48 @@ function extractPePublicIpv6(cfg: unknown): string | undefined {
 const pickPublicIpv6RouteVia = (row: Record<string, unknown>): string | undefined => {
   const vrf = row.vrf;
   if (vrf !== undefined && vrf !== null && vrf !== '' && Number(vrf) !== 0) return undefined;
-  const viaRaw = String(row.via ?? '').trim();
-  if (!viaRaw || /^nexthop-vrf/i.test(viaRaw)) return undefined;
-  const host = trimIpv6Host(viaRaw);
-  return host && host.includes(':') ? host : undefined;
+  return trimIpv6GatewayHost(String(row.via ?? ''));
+};
+
+const extractPrimaryPublicIfName = (cfg: Record<string, unknown>): string | undefined => {
+  const pe = cfg.pe && typeof cfg.pe === 'object' ? (cfg.pe as Record<string, unknown>) : undefined;
+  const pub =
+    pe?.publicConfig && typeof pe.publicConfig === 'object'
+      ? (pe.publicConfig as Record<string, unknown>)
+      : undefined;
+  const metaWan = String(pub?.wanName ?? pub?.wanDev ?? '').trim();
+  if (metaWan) return metaWan;
+  const bucketOrder = [
+    'interfaces_GigabitEthernet',
+    ...Object.keys(cfg).filter(
+      (k) =>
+        k !== 'interfaces_GigabitEthernet' &&
+        (k.startsWith('interfaces_') || k.startsWith('subinterfaces_')),
+    ),
+  ];
+  for (const key of bucketOrder) {
+    const arr = cfg[key];
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const row = item as Record<string, unknown>;
+      const vrf = row.vrf;
+      const hasVrf = vrf !== undefined && vrf !== null && String(vrf).trim() !== '' && Number(vrf) !== 0;
+      const name = String(row.name ?? '').trim();
+      if (!hasVrf && name) return name;
+    }
+  }
+  return undefined;
+};
+
+const buildGatewayTarget = (
+  cfg: Record<string, unknown>,
+  via: string,
+  explicitDev?: string,
+): Sid64NextHop => {
+  if (!isLinkLocalIpv6Address(via)) return { via };
+  const dev = String(explicitDev ?? '').trim() || extractPrimaryPublicIfName(cfg);
+  return dev ? { via, dev } : { via };
 };
 
 const listPublicIpv6Routes = (cfg: Record<string, unknown>): Record<string, unknown>[] => {
@@ -64,11 +135,10 @@ const hubWanOrdinalIndex = (cfg: Record<string, unknown>, wanIf: string): number
 };
 
 /**
- * 本端基线中公网 IPv6 静态路由的 via（IPv6 网关）。
- * 仅认无 vrf 且 via 为有效 IPv6（非 nexthop-vrf）。
- * Hub 多 WAN：优先 inventory.ipv6Via → 与 WAN 同序的 ipv6_route → 首条公网路由。
+ * 本端基线中公网 IPv6 静态路由下一跳目标（含 fe80:: 时解析对应出接口 dev）。
+ * Hub 多 WAN：优先 inventory.ipv6Via → 与 WAN 同序的 ipv6_route → dev 匹配 → 首条公网路由。
  */
-export function extractWanIpv6Gateway(cfg: unknown, wanIf?: string): string | undefined {
+export function extractWanIpv6GatewayTarget(cfg: unknown, wanIf?: string): Sid64NextHop | undefined {
   if (!cfg || typeof cfg !== 'object') return undefined;
   const c = cfg as Record<string, unknown>;
   const wanIfNorm = String(wanIf ?? '').trim();
@@ -78,10 +148,20 @@ export function extractWanIpv6Gateway(cfg: unknown, wanIf?: string): string | un
       | { wan?: Array<{ ifName?: string; ipv6Via?: string; ipv6Dest?: string }> }
       | undefined;
     const invHit = inv?.wan?.find((w) => String(w.ifName ?? '').trim() === wanIfNorm);
-    const invVia = trimIpv6Host(invHit?.ipv6Via);
-    if (invVia) return invVia;
+    const invVia = trimIpv6GatewayHost(invHit?.ipv6Via);
+    if (invVia) return buildGatewayTarget(c, invVia, wanIfNorm);
 
     const routes = c.ipv6_route;
+    if (Array.isArray(routes)) {
+      for (const item of routes) {
+        if (!item || typeof item !== 'object') continue;
+        const row = item as Record<string, unknown>;
+        if (String(row.dev ?? '').trim() !== wanIfNorm) continue;
+        const via = pickPublicIpv6RouteVia(row);
+        if (via) return buildGatewayTarget(c, via, wanIfNorm);
+      }
+    }
+
     const invDest = String(invHit?.ipv6Dest ?? '').trim();
     if (invDest && Array.isArray(routes)) {
       for (const item of routes) {
@@ -89,7 +169,7 @@ export function extractWanIpv6Gateway(cfg: unknown, wanIf?: string): string | un
         const row = item as Record<string, unknown>;
         if (String(row.destination ?? '').trim() !== invDest) continue;
         const via = pickPublicIpv6RouteVia(row);
-        if (via) return via;
+        if (via) return buildGatewayTarget(c, via, String(row.dev ?? '').trim() || wanIfNorm);
       }
     }
 
@@ -97,17 +177,12 @@ export function extractWanIpv6Gateway(cfg: unknown, wanIf?: string): string | un
     const publicRoutes = listPublicIpv6Routes(c);
     if (ordinal >= 0 && publicRoutes[ordinal]) {
       const via = pickPublicIpv6RouteVia(publicRoutes[ordinal]);
-      if (via) return via;
-    }
-
-    // 兼容旧平台库中残留的 ipv6_route.dev（下发前已剥离）
-    if (Array.isArray(routes)) {
-      for (const item of routes) {
-        if (!item || typeof item !== 'object') continue;
-        const row = item as Record<string, unknown>;
-        if (String(row.dev ?? '').trim() !== wanIfNorm) continue;
-        const via = pickPublicIpv6RouteVia(row);
-        if (via) return via;
+      if (via) {
+        return buildGatewayTarget(
+          c,
+          via,
+          String(publicRoutes[ordinal].dev ?? '').trim() || wanIfNorm,
+        );
       }
     }
   }
@@ -119,16 +194,34 @@ export function extractWanIpv6Gateway(cfg: unknown, wanIf?: string): string | un
   ];
   for (const row of ordered) {
     const via = pickPublicIpv6RouteVia(row);
-    if (via) return via;
+    if (via) return buildGatewayTarget(c, via, String(row.dev ?? '').trim() || wanIfNorm || undefined);
   }
   return undefined;
 }
 
+/**
+ * 本端基线中公网 IPv6 静态路由的 via（IPv6 网关）。
+ * 仅认无 vrf 且 via 为有效 IPv6（非 nexthop-vrf）。
+ */
+export function extractWanIpv6Gateway(cfg: unknown, wanIf?: string): string | undefined {
+  return extractWanIpv6GatewayTarget(cfg, wanIf)?.via;
+}
+
+/** SID/64 路由下一跳目标：本端已配 IPv6 网关则用网关（fe80:: 时带 dev），否则对端 PE 公网 IPv6（直连） */
+export function resolveSid64NextHop(
+  selfCfg: unknown,
+  peerCfg: unknown,
+  wanIf?: string,
+): Sid64NextHop | undefined {
+  const gateway = extractWanIpv6GatewayTarget(selfCfg, wanIf);
+  if (gateway) return gateway;
+  const peerIp = extractPePublicIpv6(peerCfg);
+  return peerIp ? { via: peerIp } : undefined;
+}
+
 /** SID/64 路由 via：本端已配 IPv6 网关则用网关，否则对端 PE 公网 IPv6（直连） */
 export function resolveSid64Via(selfCfg: unknown, peerCfg: unknown, wanIf?: string): string | undefined {
-  const gateway = extractWanIpv6Gateway(selfCfg, wanIf);
-  if (gateway) return gateway;
-  return extractPePublicIpv6(peerCfg);
+  return resolveSid64NextHop(selfCfg, peerCfg, wanIf)?.via;
 }
 
 /** 展开为 8 个 hextet 数值，便于按前缀位比较 */

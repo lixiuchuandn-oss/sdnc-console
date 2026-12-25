@@ -17,7 +17,8 @@ import {
   decideSid64Route,
   formatPairedEndpointNotes,
   formatSid64CrossSubnetBlockMessage,
-  resolveSid64Via,
+  isLinkLocalIpv6Address,
+  resolveSid64NextHop,
 } from './srv6Ipv6';
 import {
   buildSrv6RdRtMetaFromPeEndpoints,
@@ -745,10 +746,10 @@ const SRv6CreatePage: React.FC = () => {
 
   /**
    * 向顶层写入两条 IPv6 静态路由：
-   * 1. 对端 PE SID 网段/64 路由（不带 vrf），via 为对端 PE 公网 IPv6
+   * 1. 对端 PE SID 网段/64 路由（不带 vrf），via 为本端网关或对端 PE 公网 IPv6（fe80:: 时附带 dev）
    * 2. VRF 默认路由 ::/0（带 vrf），via 固定为 "nexthop-vrf 0"，使 VRF 内流量可经由公网表转发
    *
-   * 去重策略：对相同 via 且不带 vrf 的 IPv6 路由只保留本次注入的一条；
+   * 去重策略：对相同 destination 且不带 vrf 的 IPv6 路由只保留本次注入的一条（不误删同 via 的 ::/0 等其它目的路由）；
    * 对相同 vrf 且 destination 为 ::/0 的条目也只保留一条。
    */
   const injectIpv6RouteTop = (
@@ -756,7 +757,7 @@ const SRv6CreatePage: React.FC = () => {
     destination?: string,
     via?: string,
     vrf?: number | string,
-    opts?: { omitSid?: boolean },
+    opts?: { omitSid?: boolean; dev?: string },
   ): any => {
     const omitSid = !!opts?.omitSid;
     if (!omitSid && (!destination || !via)) return cfg;
@@ -770,11 +771,12 @@ const SRv6CreatePage: React.FC = () => {
         filtered = arr.filter((r: any) => {
           const dest = String(r?.destination || '');
           if (!dest.includes(':')) return true;
-          if (String(r?.via || '') !== String(via)) return true;
+          if (dest !== String(destination)) return true;
           if (vrfKey(r?.vrf) !== '') return true;
           return false;
         });
-        filtered.push({ destination, via });
+        const sidDev = opts?.dev && isLinkLocalIpv6Address(via) ? String(opts.dev).trim() : undefined;
+        filtered.push({ destination, via, ...(sidDev ? { dev: sidDev } : {}) });
       }
       // 条目 2：VRF 默认路由，带 vrf，via 固定为 nexthop-vrf 0
       if (vrf !== undefined) {
@@ -1864,7 +1866,8 @@ const SRv6CreatePage: React.FC = () => {
     const peerPrefix = peerCfg ? extractSrv6Prefix(peerCfg) : undefined;
     const srv6PeerDest = buildSrv6PeerRouteDestination(peerPrefix);
     const sid64WanIf = topo === 'H' && hubSlot && selfKey === hubSlot ? hubWanIf : undefined;
-    const via = peerCfg ? resolveSid64Via(selfCfg, peerCfg, sid64WanIf) : undefined;
+    const nextHop = peerCfg ? resolveSid64NextHop(selfCfg, peerCfg, sid64WanIf) : undefined;
+    const via = nextHop?.via;
     const localWanIp = sid64WanIf
       ? extractInterfaceIpv6ByName(selfCfg, sid64WanIf) ?? extractPortIpv6(selfCfg, 0)
       : extractPortIpv6(selfCfg, 0);
@@ -1879,7 +1882,7 @@ const SRv6CreatePage: React.FC = () => {
         sid64Skip = decided.message;
         c = injectIpv6RouteTop(c, srv6PeerDest, via, vrf, { omitSid: true });
       } else {
-        c = injectIpv6RouteTop(c, srv6PeerDest, via, vrf);
+        c = injectIpv6RouteTop(c, srv6PeerDest, via, vrf, { dev: nextHop?.dev });
       }
     }
 

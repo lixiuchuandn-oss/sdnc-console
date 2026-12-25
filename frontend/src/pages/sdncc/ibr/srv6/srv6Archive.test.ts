@@ -297,6 +297,45 @@ describe('srv6Archive buildTunnelArchive', () => {
     expect(hubSidRoute?.via).not.toBe('203::22');
   });
 
+  it('carries dev on SID/64 route when PE WAN IPv6 gateway is fe80 link-local', () => {
+    const peA = {
+      bgp: [{ vrf: 0, asn: 65000 }, { vrf: 10, asn: 65001 }],
+      ipv6_route: [
+        {
+          destination: '::/0',
+          via: 'fe80::f816:3eff:fe1a:a71e',
+          dev: 'GigabitEthernet 0/3/0',
+        },
+      ],
+      interfaces_GigabitEthernet: [
+        { name: 'GigabitEthernet 0/3/0', ipv6_static: '203::22/64' },
+        { name: 'GigabitEthernet 0/4/0', ipv4_static: '10.0.0.1/24', vrf: 10 },
+      ],
+      segment_routing_srv6: { prefix: '240f:2022::1' },
+    };
+    const peB = {
+      bgp: [{ vrf: 0, asn: 65003 }],
+      interfaces_GigabitEthernet: [{ name: 'GigabitEthernet 0/0/0', ipv6_static: `${peerIp}/64` }],
+      segment_routing_srv6: { prefix: '240f:2033::1235' },
+    };
+    const archive = buildTunnelArchive({
+      peA: 'pe-a',
+      peB: 'pe-b',
+      peAInnerIf: 'GigabitEthernet 0/4/0',
+      peBInnerIf: 'GigabitEthernet 0/0/0',
+      peConfigs: { peA, peB },
+      ceConfigs: { ceA: rawCeA, ceB: rawCeA },
+      rdRtMeta: { rtCommon: '200:100', rdMap: { peA: '200:101', peB: '200:102' } },
+      tunnelTopology: 'S',
+    });
+    const sidRoute = archive.injectedDelta?.peA?.ipv6Routes?.find((r) => r.destination.includes('/64'));
+    expect(sidRoute).toEqual({
+      destination: '240f:2033::/64',
+      via: 'fe80::f816:3eff:fe1a:a71e',
+      dev: 'GigabitEthernet 0/3/0',
+    });
+  });
+
   it('writes HA CE fingerprint even without CE device config', () => {
     const archive = buildTunnelArchive({
       peA: 'pe-a',

@@ -79,11 +79,17 @@ describe('srv6.hubInventory', () => {
     expect(stripped[TOWER_HUB_INVENTORY_KEY]).toBeUndefined();
   });
 
-  it('stripTowerExtensionsFromDeviceBaseline strips ipv6_route dev', () => {
+  it('stripTowerExtensionsFromDeviceBaseline strips ipv6_route dev for global via but keeps dev for fe80 link-local', () => {
     const stripped = stripTowerExtensionsFromDeviceBaseline({
-      ipv6_route: [{ destination: '::/0', via: '203::33', dev: 'ge0' }],
+      ipv6_route: [
+        { destination: '::/0', via: '203::33', dev: 'ge0' },
+        { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' },
+      ],
     });
-    expect(stripped.ipv6_route).toEqual([{ destination: '::/0', via: '203::33' }]);
+    expect(stripped.ipv6_route).toEqual([
+      { destination: '::/0', via: '203::33' },
+      { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' },
+    ]);
   });
 
   it('buildHubInventoryUi marks WAN reusable when port registry references ifName', () => {

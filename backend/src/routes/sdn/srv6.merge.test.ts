@@ -365,5 +365,70 @@ describe('srv6.merge', () => {
       expect((out.bgp as Record<string, unknown>[])[0].neighbor).toHaveLength(1);
       expect(out.interfaces_GigabitEthernet).toEqual(pe22Baseline.interfaces_GigabitEthernet);
     });
+
+    it('preserves dev on link-local fe80:: SID/64 route and strips dev on global via', () => {
+      const wanFee = {
+        destination: '::/0',
+        via: 'fe80::f816:3eff:fe1a:a71e',
+        dev: 'GigabitEthernet 0/3/0',
+      };
+      const baseline = { ...pe22Baseline, ipv6_route: [wanFee] };
+      const contrib: Srv6EndpointInjectedDelta = {
+        ipv6Routes: [
+          {
+            destination: '240f:2033::/64',
+            via: 'fe80::f816:3eff:fe1a:a71e',
+            dev: 'GigabitEthernet 0/3/0',
+          },
+          {
+            destination: '240f:2044::/64',
+            via: '203::44',
+            dev: 'GigabitEthernet 0/3/0',
+          },
+          { destination: '::/0', vrf: 9999, via: 'nexthop-vrf 0' },
+        ],
+      };
+      const out = mergeBaselineWithContributions(baseline, [contrib]);
+      expect(out.ipv6_route).toEqual([
+        wanFee,
+        {
+          destination: '240f:2033::/64',
+          via: 'fe80::f816:3eff:fe1a:a71e',
+          dev: 'GigabitEthernet 0/3/0',
+        },
+        { destination: '240f:2044::/64', via: '203::44' },
+        { destination: '::/0', vrf: 9999, via: 'nexthop-vrf 0' },
+      ]);
+    });
+
+    it('dedupes global ipv6_route even if delta carries stray dev, and keeps distinct fe80 devs', () => {
+      const baseline = {
+        ...pe22Baseline,
+        ipv6_route: [
+          { destination: '240f:2044::/64', via: '203::44' },
+          { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' },
+        ],
+      };
+      const contrib: Srv6EndpointInjectedDelta = {
+        ipv6Routes: [
+          {
+            destination: '240f:2044::/64',
+            via: '203::44',
+            dev: 'GigabitEthernet 0/3/0',
+          },
+          {
+            destination: '::/0',
+            via: 'fe80::1',
+            dev: 'GigabitEthernet 0/4/0',
+          },
+        ],
+      };
+      const out = mergeBaselineWithContributions(baseline, [contrib]);
+      expect(out.ipv6_route).toEqual([
+        { destination: '240f:2044::/64', via: '203::44' },
+        { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' },
+        { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/4/0' },
+      ]);
+    });
   });
 });

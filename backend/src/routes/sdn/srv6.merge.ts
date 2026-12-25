@@ -10,6 +10,7 @@ import {
   stripTowerExtensionsFromDeviceBaseline,
 } from './srv6.hubInventory';
 import { stripForeignDomains } from '../../utils/vrConfigDomains';
+import { isLinkLocalIpv6Host } from '../../utils/ipv6LinkLocal';
 
 export type ConfigJson = Record<string, unknown>;
 
@@ -38,8 +39,13 @@ const normVrf = (v: unknown) => String(v ?? '');
 export const routeKey = (r: {
   destination?: unknown;
   via?: unknown;
+  dev?: unknown;
   vrf?: unknown;
-}): string => `${String(r.destination || '')}|${String(r.via || '')}|${normVrf(r.vrf)}`;
+}): string => {
+  const base = `${String(r.destination || '')}|${String(r.via || '')}|${normVrf(r.vrf)}`;
+  const dev = isLinkLocalIpv6Host(r.via) ? String(r.dev ?? '').trim() : '';
+  return dev ? `${base}|${dev}` : base;
+};
 
 const neighborMatches = (n: Record<string, unknown>, remoteIp: string) =>
   normIp(n.remote_ip) === normIp(remoteIp);
@@ -202,6 +208,10 @@ const mergeIpv6Routes = (
         destination: item.destination,
         via: item.via,
       };
+      const dev = String(item.dev ?? '').trim();
+      if (dev && isLinkLocalIpv6Host(item.via)) {
+        row.dev = dev;
+      }
       if (item.vrf !== undefined && item.vrf !== null && String(item.vrf) !== '') {
         row.vrf = item.vrf;
       }

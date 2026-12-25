@@ -2,6 +2,46 @@ import { parseIpv6ToHextets } from '../srv6/srv6SidPrefix';
 
 /** Hub / PE 向导 · 每 WAN 口静态路由生成（P2） */
 
+export type Ipv6StaticRouteRow = {
+  destination: string;
+  via?: string;
+  dev?: string;
+};
+
+/**
+ * 判断 via 是否为纯链路本地 IPv6 主机地址（fe80::/10，RFC 4291）。
+ * 拒绝空值、带 /mask、nexthop-vrf 等非纯主机地址。
+ */
+export function isLinkLocalIpv6Host(raw: unknown): boolean {
+  const t = String(raw ?? '').trim();
+  if (!t || t.includes('/') || /^nexthop-vrf/i.test(t)) return false;
+  const hextets = parseIpv6ToHextets(t);
+  if (!hextets) return false;
+  return (hextets[0]! & 0xffc0) === 0xfe80;
+}
+
+/**
+ * 构造单条 WAN IPv6 静态路由：
+ * - via 为链路本地地址（fe80::/10）且 ifName 非空时携带出接口 dev；
+ * - 其它场景（全局单播 IPv6、无 via）不带 dev，与历史下发行为一致。
+ */
+export function buildIpv6StaticRouteForWan(
+  destination: string,
+  via?: string,
+  ifName?: string,
+): Ipv6StaticRouteRow {
+  const route: Ipv6StaticRouteRow = { destination };
+  const viaTrimmed = String(via ?? '').trim();
+  const ifTrimmed = String(ifName ?? '').trim();
+  if (viaTrimmed) {
+    route.via = viaTrimmed;
+    if (isLinkLocalIpv6Host(viaTrimmed) && ifTrimmed) {
+      route.dev = ifTrimmed;
+    }
+  }
+  return route;
+}
+
 export type WanRouteFormRow = {
   ifName?: string;
   ipv4?: string;
@@ -283,10 +323,10 @@ export function pickIpv4RouteForWan(
 
 export function buildWanStaticRoutesFromRows(rows: WanRouteFormRow[]): {
   ipv4_route: Array<{ destination: string; dev: string; priority: number }>;
-  ipv6_route: Array<{ destination: string; via?: string }>;
+  ipv6_route: Ipv6StaticRouteRow[];
 } {
   const ipv4_route: Array<{ destination: string; dev: string; priority: number }> = [];
-  const ipv6_route: Array<{ destination: string; via?: string }> = [];
+  const ipv6_route: Ipv6StaticRouteRow[] = [];
 
   for (const row of rows) {
     const ifName = String(row?.ifName ?? '').trim();
@@ -305,12 +345,15 @@ export function buildWanStaticRoutesFromRows(rows: WanRouteFormRow[]): {
 
     const dest6 = normalizePeWizardIpv6Cidr(row.ipv6Dest);
     if (dest6) {
-      const via = String(row.ipv6Via ?? '').trim();
-      // 多 WAN 行可能填了同一条 IPv6 路由（IPv6 路由无 dev），去重避免 VR2 重复条目
-      const dup = ipv6_route.some((r) => r.destination === dest6 && (r.via || '') === via);
+      const route = buildIpv6StaticRouteForWan(dest6, row.ipv6Via, ifName);
+      // 多 WAN 行：全局网关无 dev 时按 dest+via 去重；链路本地网关按 dest+via+dev 去重避免跨口误合并
+      const dup = ipv6_route.some(
+        (r) =>
+          r.destination === route.destination &&
+          (r.via || '') === (route.via || '') &&
+          (r.dev || '') === (route.dev || ''),
+      );
       if (!dup) {
-        const route: { destination: string; via?: string } = { destination: dest6 };
-        if (via) route.via = via;
         ipv6_route.push(route);
       }
     }
@@ -339,7 +382,7 @@ export function assertUniqueHubInventoryIfNames(
   return null;
 }
 
-/** 设备下发契约：ipv6_route 仅 destination + via（剥离 Tower 侧 dev 等扩展字段） */
+/** 设备下发契约：链路本地 fe80:: 保留 dev；全局/其它场景仅保留 destination + via */
 export function sanitizeIpv6RoutesForDevice<T extends Record<string, unknown>>(cfg: T): T {
   const routes = cfg.ipv6_route;
   if (!Array.isArray(routes) || !routes.length) return cfg;
@@ -348,7 +391,12 @@ export function sanitizeIpv6RoutesForDevice<T extends Record<string, unknown>>(c
     ipv6_route: routes.map((item) => {
       if (!item || typeof item !== 'object') return item;
       const row = { ...(item as Record<string, unknown>) };
-      delete row.dev;
+      const trimmedDev = String(row.dev ?? '').trim();
+      if (isLinkLocalIpv6Host(row.via) && trimmedDev) {
+        row.dev = trimmedDev;
+      } else {
+        delete row.dev;
+      }
       return row;
     }),
   } as T;
@@ -421,7 +469,10 @@ export function enrichHubWanRowsFromDeviceRoutes<T extends WanRouteFormRow>(
       v6Idx = 0;
     }
     if (v6Idx < 0 && rows.length > 1) {
-      v6Idx = ipv6List.findIndex((_, i) => !usedV6.has(i));
+      v6Idx = ipv6List.findIndex((r, i) => {
+        if (usedV6.has(i) || !r || typeof r !== 'object') return false;
+        return !String((r as Record<string, unknown>).dev ?? '').trim();
+      });
     }
     if (v6Idx >= 0) {
       usedV6.add(v6Idx);

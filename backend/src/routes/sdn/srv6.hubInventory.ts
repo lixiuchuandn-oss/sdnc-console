@@ -4,6 +4,7 @@ import { VRConfig } from '../../entities/vRouter/VRConfig';
 import type { Srv6HubSlotBinding, Srv6HubVrfMode } from '../../entities/vRouter/srv6Tunnel.types';
 import { parseSrv6Baseline } from './srv6.baseline';
 import type { Srv6HubPortRegistryEntry } from './srv6.hub';
+import { sanitizeIpv6RouteItemForDevice } from '../../utils/ipv6LinkLocal';
 
 /** Tower 扩展字段：存于 srv6BaselineJson，merge / 设备下发前须剥离 */
 export const TOWER_HUB_INVENTORY_KEY = '_towerHubInventory';
@@ -110,7 +111,7 @@ export const parseHubInventoryFromBaseline = (
   };
 };
 
-/** 供 merge / 设备下发：移除 Tower 扩展，仅保留设备配置 */
+/** 供 merge / 设备下发：移除 Tower 扩展，仅保留设备配置（链路本地 fe80:: 路由保留 dev，其余剥离 dev） */
 export const sanitizeIpv6RoutesForDeviceBaseline = (
   baseline: Record<string, unknown>,
 ): Record<string, unknown> => {
@@ -118,12 +119,7 @@ export const sanitizeIpv6RoutesForDeviceBaseline = (
   if (!Array.isArray(routes) || !routes.length) return baseline;
   return {
     ...baseline,
-    ipv6_route: routes.map((item) => {
-      if (!item || typeof item !== 'object') return item;
-      const row = { ...(item as Record<string, unknown>) };
-      delete row.dev;
-      return row;
-    }),
+    ipv6_route: routes.map((item) => sanitizeIpv6RouteItemForDevice(item)),
   };
 };
 

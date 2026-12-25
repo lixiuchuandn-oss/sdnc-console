@@ -492,4 +492,32 @@ describe('mergeRoleWizardIntentIntoBaseline', () => {
     expect(pub.asn).toBe(65002);
     expect(pub.neighbor).toBeUndefined();
   });
+
+  it('keeps distinct multi-WAN link-local fe80:: routes by dev in mergeRoleRoutes', () => {
+    const base = {
+      ...baseline(),
+      pe: { publicConfig: { wanName: 'ge0', ipv6Dest: '::/0' }, lanConfig: [] },
+      _towerHubInventory: {
+        wan: [
+          { id: 'w1', ifName: 'ge0', ipv6: '2001::1/64', ipv6Dest: '::/0', ipv6Via: 'fe80::1', source: 'role_wizard', createdAt: '' },
+          { id: 'w2', ifName: 'ge1', ipv6: '2002::1/64', ipv6Dest: '::/0', ipv6Via: 'fe80::1', source: 'role_wizard', createdAt: '' },
+        ],
+        lan: [],
+      },
+      ipv6_route: [{ destination: '::/0', via: 'fe80::1', dev: 'ge0' }],
+    };
+    const incoming = {
+      pe: { publicConfig: { wanName: 'ge0', ipv6Dest: '::/0' }, lanConfig: [] },
+      _towerHubInventory: base._towerHubInventory,
+      ipv6_route: [
+        { destination: '::/0', via: 'fe80::1', dev: 'ge0' },
+        { destination: '::/0', via: 'fe80::1', dev: 'ge1' },
+      ],
+    };
+    const out = mergeRoleWizardIntentIntoBaseline(base, incoming);
+    expect(out.ipv6_route).toEqual([
+      { destination: '::/0', via: 'fe80::1', dev: 'ge0' },
+      { destination: '::/0', via: 'fe80::1', dev: 'ge1' },
+    ]);
+  });
 });

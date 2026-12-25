@@ -61,7 +61,9 @@ const itemFingerprint = (item: unknown): string | null => {
     return `ip:${normStr(item.remote_ip)}`;
   }
   if (item.destination != null && String(item.destination).trim() !== '') {
-    return `rt:${String(item.destination)}|${String(item.via ?? '')}|${String(item.vrf ?? '')}`;
+    const dev = String(item.dev ?? '').trim();
+    const base = `rt:${String(item.destination)}|${String(item.via ?? '')}|${String(item.vrf ?? '')}`;
+    return dev ? `${base}|${dev}` : base;
   }
   if (item.name != null && String(item.name).trim() !== '') {
     return `name:${String(item.name).trim()}`;

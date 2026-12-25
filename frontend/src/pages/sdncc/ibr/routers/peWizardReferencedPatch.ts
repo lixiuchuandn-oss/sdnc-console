@@ -116,17 +116,26 @@ const normalizeIpv4RouteList = (routes: unknown): Array<{ destination: string; d
     .sort((a, b) => `${a.dev}|${a.destination}|${a.priority}`.localeCompare(`${b.dev}|${b.destination}|${b.priority}`));
 };
 
-const normalizeIpv6RouteList = (routes: unknown): Array<{ destination: string; via?: string }> => {
+const normalizeIpv6RouteList = (routes: unknown): Array<{ destination: string; via?: string; dev?: string }> => {
   if (!Array.isArray(routes)) return [];
   return routes
     .filter((r): r is Record<string, unknown> => !!r && typeof r === 'object')
     .map((r) => {
       const destination = text(r.destination);
       const via = text(r.via) || undefined;
-      return via ? { destination, via } : { destination };
+      const dev = text(r.dev) || undefined;
+      return {
+        destination,
+        ...(via ? { via } : {}),
+        ...(dev ? { dev } : {}),
+      };
     })
     .filter((r) => r.destination)
-    .sort((a, b) => `${a.destination}|${a.via || ''}`.localeCompare(`${b.destination}|${b.via || ''}`));
+    .sort((a, b) =>
+      `${a.destination}|${a.via || ''}|${a.dev || ''}`.localeCompare(
+        `${b.destination}|${b.via || ''}|${b.dev || ''}`,
+      ),
+    );
 };
 
 const collectWanRows = (values: PeWizardReferencedValues, isHubPe: boolean): WanRouteFormRow[] => {
@@ -229,13 +238,13 @@ const syncPublicRouteMeta = (
   return changed;
 };
 
-/** 按 destination + via + vrf 去重（保留首次出现；也清理现网已存在的重复条目） */
+/** 按 destination + via + dev + vrf 去重（保留首次出现；也清理现网已存在的重复条目） */
 export const dedupeIpv6Routes = (list: unknown[]): unknown[] => {
   const seen = new Set<string>();
   return list.filter((item) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return true;
     const r = item as Record<string, unknown>;
-    const key = `${text(r.destination)}|${text(r.via)}|${text(r.vrf)}`;
+    const key = `${text(r.destination)}|${text(r.via)}|${text(r.dev)}|${text(r.vrf)}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -244,7 +253,7 @@ export const dedupeIpv6Routes = (list: unknown[]): unknown[] => {
 
 const patchPublicIpv6Routes = (
   cfg: Record<string, unknown>,
-  formRoutes: Array<{ destination: string; via?: string }>,
+  formRoutes: Array<{ destination: string; via?: string; dev?: string }>,
   roleDests: string[],
 ): boolean => {
   const existing = Array.isArray(cfg.ipv6_route) ? (cfg.ipv6_route as unknown[]) : [];
@@ -1058,7 +1067,7 @@ export const pruneUnboundHubWanResidues = (
       .map((w) => text(w.ipv6Dest))
       .filter(Boolean),
   );
-  if (droppedDests.size && Array.isArray(cfg.ipv6_route)) {
+  if (Array.isArray(cfg.ipv6_route)) {
     const inv = cfg[TOWER_HUB_INVENTORY_KEY];
     const keptDests = new Set<string>();
     if (inv && typeof inv === 'object' && Array.isArray((inv as { wan?: unknown }).wan)) {
@@ -1071,6 +1080,9 @@ export const pruneUnboundHubWanResidues = (
     const cur6 = cfg.ipv6_route as Record<string, unknown>[];
     const next6 = cur6.filter((r) => {
       if (!r || typeof r !== 'object' || isPreservedTunnelIpv6Route(r)) return true;
+      const routeDev = text(r.dev);
+      if (routeDev) return !ifNameInSet(routeDev, droppedNames);
+      if (!droppedDests.size) return true;
       const dest = text(r.destination);
       if (!dest || !droppedDests.has(dest)) return true;
       return keptDests.has(dest);

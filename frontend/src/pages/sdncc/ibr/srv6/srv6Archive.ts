@@ -1,7 +1,7 @@
 /**
  * SRv6 隧道「关系档案」：与后端 srv6Tunnel.types / POST|PUT 载荷对齐。
  */
-import { decideSid64Route, buildSrv6PeerRouteDestination, resolveSid64Via } from './srv6Ipv6';
+import { decideSid64Route, buildSrv6PeerRouteDestination, resolveSid64NextHop } from './srv6Ipv6';
 import type { Srv6CeHaBinding } from './srv6CeHaGroupLib';
 import {
   buildRrNeighborTargetsFromDomain,
@@ -661,7 +661,8 @@ const buildPeInjectedDelta = (
         ? resolveWanFromHubInventory(hubCtx.hubInventory, hubCtx.hubBindings).ifName ??
           hubCtx.hubBindings?.wanIf
         : undefined;
-    const via = resolveSid64Via(selfCfg, peerCfg, sid64WanIf);
+    const nextHop = resolveSid64NextHop(selfCfg, peerCfg, sid64WanIf);
+    const via = nextHop?.via;
     const localWanIp = sid64WanIf
       ? extractInterfaceIpv6(selfCfg, sid64WanIf) ?? extractPortIpv6(selfCfg, 0)
       : extractPortIpv6(selfCfg, 0);
@@ -671,7 +672,9 @@ const buildPeInjectedDelta = (
         throw new Error(decided.message);
       }
       const sidRows =
-        decided.decision === 'inject' ? [{ destination: dest, via }] : [];
+        decided.decision === 'inject'
+          ? [{ destination: dest, via, ...(nextHop?.dev ? { dev: nextHop.dev } : {}) }]
+          : [];
       delta.ipv6Routes = [
         ...(delta.ipv6Routes || []),
         ...sidRows,

@@ -21,6 +21,7 @@ import {
   preserveDeviceForeignIfaceFieldsOnSrv6Overlay,
 } from '../../utils/vrConfigDomains';
 import { vrConfigWriteLockKey, withSqliteWriteLock } from '../../utils/sqliteWriteLock';
+import { sanitizeIpv6RouteItemForDevice } from '../../utils/ipv6LinkLocal';
 import { vrController } from './vrController';
 
 const deployLog = logger.child('VR-Config-Deploy');
@@ -117,11 +118,7 @@ export const sanitizeConfig = (config: VrConfigJson): VrConfigJson => {
   }
 
   if (Array.isArray(config.ipv6_route) && config.ipv6_route.length) {
-    config.ipv6_route = config.ipv6_route.map((r: unknown) => {
-      if (!r || typeof r !== 'object') return r;
-      const { dev: _dev, ...rest } = r as { dev?: unknown; [key: string]: unknown };
-      return rest;
-    });
+    config.ipv6_route = config.ipv6_route.map((r: unknown) => sanitizeIpv6RouteItemForDevice(r));
   }
 
   return config;
@@ -301,6 +298,9 @@ const normalizeSliceForCompare = (
   }
   if (domain === 'srv6' && isIfaceArrayKey(key)) {
     return omitNonSrv6IfaceFields(value);
+  }
+  if (domain === 'srv6' && key === 'ipv6_route' && Array.isArray(value)) {
+    return value.map((r) => sanitizeIpv6RouteItemForDevice(r));
   }
   return value;
 };

@@ -75,8 +75,8 @@ local ipv6_routes = {}
 function ipv6_routes.compare_ipv6_route(route_table1, route_table2)
     return route_table1.vrf == route_table2.vrf 
     and route_table1.destination == route_table2.destination 
-    and route_table1.via == route_table2.via 
-    and route_table1.dev == route_table2.dev 
+    and (route_table1.via or "") == (route_table2.via or "") 
+    and (route_table1.dev or "") == (route_table2.dev or "") 
     and route_table1.priority == route_table2.priority
 end
 
@@ -93,10 +93,10 @@ function ipv6_routes.add_ipv6_route(route_table)
     if destination then
         cmd = string.format("%s %s", cmd, destination)
     end
-    if via then
+    if via and via ~= "" then
         cmd = string.format("%s via %s", cmd, via)
     end
-    if dev then
+    if dev and dev ~= "" then
         cmd = string.format("%s dev %s", cmd, dev)
     end
     cmd = string.format("%s -c '%s'", CLISH_CMD, cmd)
@@ -118,10 +118,10 @@ function ipv6_routes.del_ipv6_route(route_table)
     if destination then
         cmd = string.format("%s %s", cmd, destination)
     end
-    if via then
+    if via and via ~= "" then
         cmd = string.format("%s via %s", cmd, via)
     end
-    if dev then
+    if dev and dev ~= "" then
         cmd = string.format("%s dev %s", cmd, dev)
     end
     cmd = string.format("%s -c '%s'", CLISH_CMD, cmd)

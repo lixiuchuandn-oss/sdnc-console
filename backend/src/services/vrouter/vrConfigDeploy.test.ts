@@ -3,6 +3,7 @@ import {
   getBlockingDriftConflicts,
   mergeDeviceWithPlatformSlice,
   normalizeIpsecSliceForDevice,
+  sanitizeConfig,
   stripMeta,
 } from './vrConfigDeploy';
 
@@ -549,5 +550,66 @@ describe('vrConfigDeploy', () => {
     expect(
       getBlockingDriftConflicts(detectDeployDrift(device, natClearPlatform, 'nat')),
     ).toHaveLength(1);
+  });
+
+  it('sanitizeConfig preserves ipv6_route dev for fe80 link-local via and strips dev for global via', () => {
+    const sanitized = sanitizeConfig({
+      ipv6_route: [
+        { destination: '::/0', via: 'fe80::f816:3eff:fe1a:a71e', dev: 'GigabitEthernet 0/3/0' },
+        { destination: '::/0', via: '203::33', dev: 'GigabitEthernet 0/7/0' },
+      ],
+    });
+    expect(sanitized.ipv6_route).toEqual([
+      { destination: '::/0', via: 'fe80::f816:3eff:fe1a:a71e', dev: 'GigabitEthernet 0/3/0' },
+      { destination: '::/0', via: '203::33' },
+    ]);
+  });
+
+  it('detectDeployDrift distinguishes fe80 ipv6_route items by dev', () => {
+    const device = {
+      ipv6_route: [{ destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' }],
+    };
+    const samePlatform = {
+      ipv6_route: [{ destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' }],
+    };
+    const diffDevPlatform = {
+      ipv6_route: [{ destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/4/0' }],
+    };
+    expect(detectDeployDrift(device, samePlatform, 'srv6')).toEqual([]);
+    expect(detectDeployDrift(device, diffDevPlatform, 'srv6').some((c) => c.key === 'ipv6_route')).toBe(true);
+  });
+
+  it('detectDeployDrift sanitizes global stray/empty dev and trims fe80 dev before comparing', () => {
+    const device = {
+      ipv6_route: [
+        { destination: '240f:2044::/64', via: '203::44' },
+        { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' },
+      ],
+    };
+    const platformStrayDev = {
+      ipv6_route: [
+        { destination: '240f:2044::/64', via: '203::44', dev: 'GigabitEthernet 0/7/0' },
+        { destination: '::/0', via: 'fe80::1', dev: ' GigabitEthernet 0/3/0 ' },
+      ],
+    };
+    const platformEmptyDev = {
+      ipv6_route: [
+        { destination: '240f:2044::/64', via: '203::44', dev: '' },
+        { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' },
+      ],
+    };
+    const platformDiffFe80Dev = {
+      ipv6_route: [
+        { destination: '240f:2044::/64', via: '203::44' },
+        { destination: '::/0', via: 'fe80::1', dev: 'GigabitEthernet 0/4/0' },
+      ],
+    };
+    expect(detectDeployDrift(device, platformStrayDev, 'srv6')).toEqual([]);
+    expect(detectDeployDrift(device, platformEmptyDev, 'srv6')).toEqual([]);
+    expect(
+      getBlockingDriftConflicts(detectDeployDrift(device, platformDiffFe80Dev, 'srv6')).some(
+        (c) => c.key === 'ipv6_route',
+      ),
+    ).toBe(true);
   });
 });

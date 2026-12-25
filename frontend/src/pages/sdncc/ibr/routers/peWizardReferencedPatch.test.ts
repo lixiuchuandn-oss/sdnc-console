@@ -173,4 +173,50 @@ describe('applyPeWizardReferencedChanges', () => {
     const v6 = cfg.ipv6_route as Array<Record<string, unknown>>;
     expect(v6.some((r) => r.destination === '240f:2033::/64')).toBe(true);
   });
+
+  it('switches between global ipv6 gateway (no dev) and fe80 link-local gateway (with dev) cleanly', () => {
+    const toFe80 = applyPeWizardReferencedChanges(
+      baseCfg,
+      {
+        sidPrefix: '2100::100/64',
+        wanNdProxy: true,
+        wanDev: 'GigabitEthernet 0/7/0',
+        wanRouteDest: '20.1.1.100/32',
+        wanRoutePriority: 100,
+        ipv6Dest: '::/0',
+        ipv6Via: 'fe80::f816:3eff:fe1a:a71e',
+      },
+      { isHubPe: false },
+    );
+    expect(toFe80.changedLabels).toContain('IPv6 静态路由');
+    expect(toFe80.cfg.ipv6_route).toEqual(
+      expect.arrayContaining([
+        {
+          destination: '::/0',
+          via: 'fe80::f816:3eff:fe1a:a71e',
+          dev: 'GigabitEthernet 0/7/0',
+        },
+      ]),
+    );
+
+    const backToGlobal = applyPeWizardReferencedChanges(
+      toFe80.cfg,
+      {
+        sidPrefix: '2100::100/64',
+        wanNdProxy: true,
+        wanDev: 'GigabitEthernet 0/7/0',
+        wanRouteDest: '20.1.1.100/32',
+        wanRoutePriority: 100,
+        ipv6Dest: '::/0',
+        ipv6Via: '2100::1',
+      },
+      { isHubPe: false },
+    );
+    expect(backToGlobal.changedLabels).toContain('IPv6 静态路由');
+    const patchedDefault = (backToGlobal.cfg.ipv6_route as Array<Record<string, unknown>>).find(
+      (r) => r.destination === '::/0' && r.vrf == null,
+    );
+    expect(patchedDefault).toEqual({ destination: '::/0', via: '2100::1' });
+    expect(patchedDefault?.dev).toBeUndefined();
+  });
 });

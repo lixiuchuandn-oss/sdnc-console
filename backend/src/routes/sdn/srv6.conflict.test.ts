@@ -316,4 +316,30 @@ describe('srv6.conflict', () => {
     expect(both.some((c) => c.message.includes('路由标识（RD）200:2'))).toBe(true);
     expect(both.some((c) => c.message.includes('路由目标（RT）200:200'))).toBe(true);
   });
+
+  it('C-V1 detects global IPv6 overlap even with stray dev, and ignores different fe80 devs', () => {
+    const existingGlobal = ref('T1', {
+      ipv6Routes: [{ destination: '240f:2033::/64', via: '203::33' }],
+    });
+    const dupGlobalWithStrayDev: Srv6EndpointInjectedDelta = {
+      ipv6Routes: [{ destination: '240f:2033::/64', via: '203::33', dev: 'GigabitEthernet 0/3/0' }],
+    };
+    expect(
+      detectContributionConflicts(dupGlobalWithStrayDev, [existingGlobal], baseline).some(
+        (c) => c.code === 'C-V1',
+      ),
+    ).toBe(true);
+
+    const existingFe80 = ref('T2', {
+      ipv6Routes: [{ destination: '240f:2033::/64', via: 'fe80::1', dev: 'GigabitEthernet 0/3/0' }],
+    });
+    const diffDevFe80: Srv6EndpointInjectedDelta = {
+      ipv6Routes: [{ destination: '240f:2033::/64', via: 'fe80::1', dev: 'GigabitEthernet 0/4/0' }],
+    };
+    expect(
+      detectContributionConflicts(diffDevFe80, [existingFe80], baseline).some(
+        (c) => c.code === 'C-V1',
+      ),
+    ).toBe(false);
+  });
 });
