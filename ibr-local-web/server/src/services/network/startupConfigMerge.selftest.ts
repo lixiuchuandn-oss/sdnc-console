@@ -103,4 +103,119 @@ const mergedVpp = mergeVppAddressTargets(
 );
 assert(mergedVpp[0]?.ipv4.includes('11.1.1.1/24') === true, 'P0: running 空段必须并入 VPP WAN IP');
 
+// 回归 1：真实故障回放 —— 接口内缩进 ` vrf 10001` 不得截断 0/9/0 段导致 0/a/0 吞并其子命令
+const realIncidentExisting = [
+	'!',
+	'vrf 10001',
+	'!',
+	'interface GigabitEthernet 0/3/0',
+	'!',
+	'interface GigabitEthernet 0/9/0',
+	' vrf 10001',
+	' vrf enable',
+	' ip address 10.16.163.189/29',
+	' no shutdown',
+	'!',
+	'ip route 0.0.0.0/0 dev GigabitEthernet 0/3/0 priority 100',
+	'!',
+	'segment-routing srv6',
+	' locator pe1',
+	'  prefix 240e:940:e100:9000::101',
+	'!',
+	'router bgp 65001',
+	' bgp router-id 101.1.1.1',
+	'!',
+	'router bgp 65001 vrf 10001',
+	' bgp router-id 10.16.163.189',
+	'!',
+].join('\n');
+
+const incidentMerged = mergeStartupInterfaceStanzas({
+	existingContent: realIncidentExisting,
+	stanzasByPci: [{ pci: '0000:00:0a.0', stanza: buildCleanInterfaceStanza('0000:00:0a.0', 'static') }],
+	removeSubinterfaces: false,
+});
+const block090 = /interface GigabitEthernet 0\/9\/0\n([\s\S]*?)\n!/.exec(incidentMerged.content)?.[1] ?? '';
+const block0a0 = /interface GigabitEthernet 0\/a\/0\n([\s\S]*?)\n!/.exec(incidentMerged.content)?.[1] ?? '';
+assert(block090.includes(' vrf 10001'), 'P0: 0/9/0 块必须完整保留 vrf 10001');
+assert(block090.includes(' vrf enable'), 'P0: 0/9/0 块必须完整保留 vrf enable');
+assert(block090.includes(' ip address 10.16.163.189/29'), 'P0: 0/9/0 块必须完整保留 IPv4');
+assert(block0a0.includes(' no shutdown'), 'P0: 0/a/0 块应包含 no shutdown');
+assert(!block0a0.includes('vrf 10001'), 'P0: 0/a/0 块严禁串入 vrf 10001');
+assert(!block0a0.includes('10.16.163.189/29'), 'P0: 0/a/0 块严禁串入 0/9/0 的 IP');
+assert(
+	incidentMerged.content.indexOf('interface GigabitEthernet 0/a/0') <
+		incidentMerged.content.indexOf('ip route 0.0.0.0/0'),
+	'P0: 0/a/0 应插在接口区末尾且在全局路由之前',
+);
+
+// 回归 2：其它缩进子命令（acl / nat）在扩容另一口时保留，删除本口时连带清除不留孤儿行
+const subCmdExisting = [
+	'!',
+	'interface GigabitEthernet 0/8/0',
+	' acl 100 in',
+	' nat outside',
+	' no shutdown',
+	'!',
+	'router bgp 65001',
+	'!',
+].join('\n');
+const subCmdMerged = mergeStartupInterfaceStanzas({
+	existingContent: subCmdExisting,
+	stanzasByPci: [{ pci: '0000:00:0a.0', stanza: buildCleanInterfaceStanza('0000:00:0a.0', 'static') }],
+	removeSubinterfaces: false,
+});
+const block080 = /interface GigabitEthernet 0\/8\/0\n([\s\S]*?)\n!/.exec(subCmdMerged.content)?.[1] ?? '';
+assert(block080.includes(' acl 100 in') && block080.includes(' nat outside'), '缩进 acl/nat 必须留在 0/8/0 段内');
+const subCmdRemoved = removeStartupInterfaceStanzas({
+	existingContent: subCmdExisting,
+	pcis: ['0000:00:08.0'],
+});
+assert(!subCmdRemoved.content.includes('acl 100 in'), '删除 0/8/0 必须连带移除缩进 acl 行');
+assert(!subCmdRemoved.content.includes('nat outside'), '删除 0/8/0 必须连带移除缩进 nat 行');
+assert(subCmdRemoved.content.includes('router bgp 65001'), '删除 0/8/0 不得吞掉全局 router bgp');
+
+// 回归 3：交错全局段顺序保持不变（vrf 20002 在 0/3/0 与 0/9/0 之间）
+const interleavedExisting = [
+	'!',
+	'interface GigabitEthernet 0/3/0',
+	' no shutdown',
+	'!',
+	'vrf 20002',
+	'!',
+	'interface GigabitEthernet 0/9/0',
+	' vrf 20002',
+	' vrf enable',
+	' no shutdown',
+	'!',
+	'router bgp 65001',
+	'!',
+].join('\n');
+const interleavedMerged = mergeStartupInterfaceStanzas({
+	existingContent: interleavedExisting,
+	stanzasByPci: [{ pci: '0000:00:0a.0', stanza: buildCleanInterfaceStanza('0000:00:0a.0', 'static') }],
+	removeSubinterfaces: false,
+});
+assert(
+	interleavedMerged.content.indexOf('vrf 20002') <
+		interleavedMerged.content.indexOf('interface GigabitEthernet 0/9/0'),
+	'P0: 交错全局 vrf 20002 必须保持在 0/9/0 之前',
+);
+
+// 回归 4：非接口块内缩进 `  interface dummy` 不得被误识别为顶层接口块
+const indentedFakeIface = [
+	'!',
+	'interface GigabitEthernet 0/3/0',
+	' no shutdown',
+	'!',
+	'some-section',
+	'  interface dummy',
+	'!',
+].join('\n');
+const fakeRemoved = removeStartupInterfaceStanzas({
+	existingContent: indentedFakeIface,
+	pcis: ['0000:00:03.0'],
+});
+assert(fakeRemoved.content.includes('  interface dummy'), '缩进 interface dummy 不得被误当顶层接口块');
+
 console.log('startupConfigMerge.selftest: ok');

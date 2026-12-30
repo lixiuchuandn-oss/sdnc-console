@@ -1,5 +1,6 @@
 import {
   assertUniqueHubInventoryIfNames,
+  assertUniquePeWizardIfNames,
   buildIpv6StaticRouteForWan,
   buildWanStaticRoutesFromRows,
   enrichHubWanRowsFromDeviceRoutes,
@@ -181,7 +182,7 @@ describe('peWizardWanRoutes P2', () => {
     expect(merged[1].ifName).toBe('GigabitEthernet 2/3/0');
   });
 
-  it('assertUniqueHubInventoryIfNames rejects duplicate wan or lan ifName', () => {
+  it('assertUniqueHubInventoryIfNames rejects duplicate wan or lan ifName and WAN∩LAN overlap', () => {
     expect(
       assertUniqueHubInventoryIfNames(
         [{ ifName: 'ge0' }, { ifName: 'ge0' }],
@@ -190,10 +191,57 @@ describe('peWizardWanRoutes P2', () => {
     ).toContain('WAN');
     expect(
       assertUniqueHubInventoryIfNames(
+        [{ ifName: 'GigabitEthernet 0/a/0' }, { ifName: 'gigabitethernet0/a/0' }],
+        [{ ifName: 'GigabitEthernet 0/9/0' }],
+      ),
+    ).toContain('WAN');
+    expect(
+      assertUniqueHubInventoryIfNames(
         [{ ifName: 'ge0' }],
         [{ ifName: 'ge2' }, { ifName: 'ge2' }],
       ),
     ).toContain('LAN');
+    expect(
+      assertUniqueHubInventoryIfNames(
+        [{ ifName: 'GigabitEthernet 0/9/0' }],
+        [{ ifName: 'GigabitEthernet0/9/0' }],
+      ),
+    ).toContain('不能共用同一接口');
     expect(assertUniqueHubInventoryIfNames([{ ifName: 'ge0' }], [{ ifName: 'ge1' }])).toBeNull();
+  });
+
+  it('assertUniquePeWizardIfNames guards Spoke PE WAN∩LAN overlap and supports step-0 scope', () => {
+    expect(
+      assertUniquePeWizardIfNames({
+        isHubPe: false,
+        wanDev: 'GigabitEthernet 0/9/0',
+        lanConfigs: [{ ifName: 'GigabitEthernet0/9/0' }],
+        scope: 'wan',
+      }),
+    ).toBeNull();
+    expect(
+      assertUniquePeWizardIfNames({
+        isHubPe: false,
+        wanDev: 'GigabitEthernet 0/9/0',
+        lanConfigs: [{ ifName: 'GigabitEthernet0/9/0' }],
+        scope: 'all',
+      }),
+    ).toContain('不能共用同一接口');
+    expect(
+      assertUniquePeWizardIfNames({
+        isHubPe: false,
+        wanDev: 'GigabitEthernet 0/a/0',
+        lanConfigs: [{ ifName: 'GigabitEthernet 0/9/0' }, { ifName: 'gigabitethernet0/9/0' }],
+        scope: 'all',
+      }),
+    ).toContain('LAN');
+    expect(
+      assertUniquePeWizardIfNames({
+        isHubPe: false,
+        wanDev: 'GigabitEthernet 0/a/0',
+        lanConfigs: [{ ifName: 'GigabitEthernet 0/9/0' }],
+        scope: 'all',
+      }),
+    ).toBeNull();
   });
 });

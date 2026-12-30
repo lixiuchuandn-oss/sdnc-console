@@ -1,7 +1,7 @@
 #!/usr/bin/env lua
 local json = require("cjson")
 -- 显式带上 /rhos/lib，与 vrctl-agent.service 一致，避免非 agent 环境找不到 libclish
-CLISH_CMD="env LD_LIBRARY_PATH=/rhos/lib /rhos/bin/clish --lock --log -x /rhos/etc/cli/enable-view -w configure-view"
+CLISH_CMD="env PATH=/rhos/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LD_LIBRARY_PATH=/rhos/lib /rhos/bin/clish --lock --log -x /rhos/etc/cli/enable-view -w configure-view"
 
 function execute_command(cmd)
     local handle = io.popen(cmd)
@@ -275,10 +275,7 @@ function interfaces.add_interface_part(interface_table)
     if interface_table.vlan then
         interfaces.add_interface_vlan(interface_table.name, interface_table.vlan)
     end
-    if interface_table.vrf then
-        interfaces.add_interface_vrf(interface_table.name, interface_table.vrf)
-        interfaces.set_interface_vrf_status(interface_table.name, "enable")
-    end
+    interfaces.sync_interface_vrf(interface_table.name, interface_table.vrf, nil)
     interfaces.ensure_up_before_addr(interface_table.name, interface_table.status)
     -- 无论 VR2 是否带地址字段，都按意图同步，避免本地初始化残留 IPv4/IPv6
     local keep = interfaces.collect_vrrp_keep_addrs(interface_table.vrrp)
@@ -335,7 +332,8 @@ function interfaces.del_interface_part(interface_table)
         if interface_table.ipv6_static then
             interfaces.del_interface_v6addr(interface_table.name, interface_table.ipv6_static)
         end
-        if interface_table.vrf then
+        local live_vrf, live_enabled, cmd_ok = interfaces.get_live_interface_vrf(interface_table.name)
+        if interface_table.vrf or (cmd_ok and (live_vrf ~= nil or live_enabled)) then
             interfaces.del_interface_vrf(interface_table.name)
         end
         if interface_table.acl then
@@ -364,10 +362,9 @@ function interfaces.compare_interface_part(cur_table, new_table)
         interfaces.del_interface_vlan(cur_table.name, cur_table.vlan)
         interfaces.add_interface_vlan(cur_table.name, new_table.vlan)
     end
-    if cur_table.vrf ~= new_table.vrf then
-        --命令行删除vrf时会将一些配置一起删除
-        interfaces.del_interface_vrf(cur_table.name)
-        interfaces.add_interface_vrf(cur_table.name, new_table.vrf)
+    local vrf_changed = interfaces.sync_interface_vrf(cur_table.name, new_table.vrf, cur_table.vrf)
+    if vrf_changed then
+        -- 实态 VRF 变更（含清残留/补丢失）后重刷接口地址、ND proxy、VRRP、ACL 与状态
         interfaces.ensure_up_before_addr(cur_table.name, new_table.status)
         local keep = interfaces.merge_keep_addrs(
             interfaces.collect_vrrp_keep_addrs(cur_table.vrrp),
@@ -376,9 +373,14 @@ function interfaces.compare_interface_part(cur_table, new_table)
         interfaces.sync_interface_v4addr(cur_table.name, new_table.ipv4_static, keep)
         interfaces.sync_interface_v6addr(cur_table.name, new_table.ipv6_static, keep)
         interfaces.sync_interface_nd_proxy(cur_table.name, nil, new_table.ipv6_nd_proxy)
-        if new_table.vrrp then  
+        if new_table.vrrp then
             for _, v in pairs(new_table.vrrp) do
                 interfaces.add_interface_vrrp_part(cur_table.name, v)
+            end
+        end
+        if new_table.acl then
+            for _, v in pairs(new_table.acl) do
+                interfaces.add_interface_acl(cur_table.name, v)
             end
         end
         if new_table.status ~= "up" then
@@ -469,12 +471,161 @@ function interfaces.del_interface_vlan(interface_name, vlan_id)
     return result
 end
 
+function interfaces.normalize_vrf(vrf)
+    if vrf == nil then
+        return nil
+    end
+    if type(vrf) == "number" then
+        if vrf == 0 then
+            return nil
+        end
+        return math.floor(vrf)
+    end
+    if type(vrf) == "string" then
+        local trimmed = vrf:match("^%s*(.-)%s*$")
+        if trimmed == nil or trimmed == "" then
+            return nil
+        end
+        local lower = string.lower(trimmed)
+        if lower == "0" or lower == "default" then
+            return nil
+        end
+        local num = tonumber(trimmed)
+        if num ~= nil and string.match(trimmed, "^%d+$") then
+            if num == 0 then
+                return nil
+            end
+            return math.floor(num)
+        end
+        return trimmed
+    end
+    return vrf
+end
+
+function interfaces.normalize_if_key(interface_name)
+    if interface_name == nil then
+        return nil
+    end
+    local cli_name = interfaces.cli_if_name(interface_name)
+    return string.lower(string.gsub(cli_name, "%s+", ""))
+end
+
+function interfaces.parse_running_interface_vrf(running_text, interface_name)
+    if type(running_text) ~= "string" or interface_name == nil then
+        return nil, false, false
+    end
+    local target_key = interfaces.normalize_if_key(interface_name)
+    if not target_key then
+        return nil, false, false
+    end
+    local in_target = false
+    local found_iface = false
+    local live_vrf = nil
+    local live_enabled = false
+    for line in string.gmatch(running_text, "[^\r\n]+") do
+        local is_indented = string.match(line, "^%s") ~= nil
+        local trimmed = line:match("^%s*(.-)%s*$")
+        local lower = string.lower(trimmed)
+        if trimmed == "!" then
+            if in_target then
+                break
+            end
+        elseif not is_indented then
+            if in_target then
+                break
+            end
+            if string.sub(lower, 1, 10) == "interface " or string.sub(lower, 1, 10) == "interface\t" then
+                local hdr_name = string.sub(trimmed, 11)
+                if interfaces.normalize_if_key(hdr_name) == target_key then
+                    in_target = true
+                    found_iface = true
+                end
+            end
+        elseif in_target then
+            if string.match(lower, "^vrf%s+enable$") then
+                live_enabled = true
+            else
+                local vrf_val = string.match(trimmed, "^[Vv][Rr][Ff]%s+(%S+)$")
+                if vrf_val then
+                    live_vrf = interfaces.normalize_vrf(vrf_val)
+                end
+            end
+        end
+    end
+    return live_vrf, live_enabled, found_iface
+end
+
+function interfaces.get_live_interface_vrf(interface_name)
+    if interface_name == nil then
+        return nil, false, false
+    end
+    local cmd = string.format("%s -c 'do show running-config' 2>/dev/null", CLISH_CMD)
+    local out = execute_command(cmd)
+    if not out or out == "" then
+        return nil, false, false
+    end
+    local lower_out = string.lower(out)
+    if not string.find(out, "!", 1, true) and not string.find(lower_out, "interface ", 1, true) then
+        return nil, false, false
+    end
+    local live_vrf, live_enabled = interfaces.parse_running_interface_vrf(out, interface_name)
+    return live_vrf, live_enabled, true
+end
+
+function interfaces.sync_interface_vrf(interface_name, desired_vrf, expected_cur_vrf)
+    if interface_name == nil or interfaces.is_legacy_loopback(interface_name) then
+        return false
+    end
+    local desired = interfaces.normalize_vrf(desired_vrf)
+    local expected = interfaces.normalize_vrf(expected_cur_vrf)
+    local live_vrf, live_enabled, cmd_ok = interfaces.get_live_interface_vrf(interface_name)
+    if cmd_ok then
+        if desired == nil then
+            if live_vrf ~= nil or live_enabled then
+                interfaces.del_interface_vrf(interface_name)
+                return true
+            end
+            return false
+        end
+        if live_vrf == desired then
+            if not live_enabled then
+                interfaces.set_interface_vrf_status(interface_name, "enable")
+                return true
+            end
+            return false
+        end
+        if live_vrf ~= nil then
+            interfaces.del_interface_vrf(interface_name)
+        else
+            -- 实态缺失 VRF 时先清 default VRF 下残留地址，避免切入目标 VRF 后带脏地址
+            interfaces.sync_interface_v4addr(interface_name, nil, {})
+            interfaces.sync_interface_v6addr(interface_name, nil, {})
+        end
+        interfaces.add_interface_vrf(interface_name, desired)
+        interfaces.set_interface_vrf_status(interface_name, "enable")
+        return true
+    end
+    -- 读取实态失败时回退到 expected vs desired 比较，避免误删或漏配
+    if expected ~= desired then
+        if expected ~= nil then
+            interfaces.del_interface_vrf(interface_name)
+        end
+        if desired ~= nil then
+            interfaces.add_interface_vrf(interface_name, desired)
+            interfaces.set_interface_vrf_status(interface_name, "enable")
+        end
+        return true
+    end
+    return false
+end
+
 function interfaces.add_interface_vrf(interface_name, vrf_name)
-    if interface_name == nil or vrf_name == nil then
+    local vrf_val = interfaces.normalize_vrf(vrf_name)
+    if interface_name == nil or vrf_val == nil then
         return
     end
     local cli_name = interfaces.cli_if_name(interface_name)
-    local cmd = string.format("%s -c 'interface %s' -c 'vrf %i'", CLISH_CMD, cli_name, vrf_name)
+    local cmd = string.format("%s -c 'interface %s' -c 'vrf %s'", CLISH_CMD, cli_name, tostring(vrf_val))
     print(cmd)
     local result = execute_command(cmd)
     return result

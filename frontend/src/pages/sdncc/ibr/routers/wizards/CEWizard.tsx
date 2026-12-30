@@ -14,7 +14,7 @@ import { collectIfaceNamesForSelect, looksLikeIfaceName, pickDeviceBlobForLookup
 import { renderIfaceWizardSelectLabel } from '../vrWizardIfaceSelect';
 import { pickIfaceIpv4FromDevice, pickPrimaryIpv4Cidr } from '../vrIpv4Utils';
 import { pickIfaceIpv6FromDevice } from '../vrIpv6Utils';
-import { peWizardCidrRule, peWizardHostIpRule } from '../peWizardWanRoutes';
+import { peWizardCidrRule, peWizardHostIpRule, wanIfNamesMatch } from '../peWizardWanRoutes';
 import {
   formatDispatchSuccessToast,
   handleWizardStepsChange,
@@ -600,8 +600,23 @@ const CEWizard: React.FC = () => {
 
   const ceFieldsForStep = (step: number) => (step === 0 ? CE_STEP0_FIELDS : step === 1 ? CE_STEP1_FIELDS : []);
 
-  const validateCeStepsThrough = (from: number, to: number) =>
-    validateWizardStepsThrough(form, from, to, ceFieldsForStep);
+  const ensureUniqueCeIfNames = (): boolean => {
+    const values = form.getFieldsValue(true);
+    const wanName = String(values?.wanName ?? '').trim();
+    const lanName = String(values?.lanName ?? '').trim();
+    if (wanName && lanName && wanIfNamesMatch(wanName, lanName)) {
+      message.error(`WAN 与 LAN 不能共用同一接口：${lanName}`);
+      return false;
+    }
+    return true;
+  };
+
+  const validateCeStepsThrough = async (from: number, to: number) => {
+    const ok = await validateWizardStepsThrough(form, from, to, ceFieldsForStep);
+    if (!ok) return false;
+    if (to >= 2 && !ensureUniqueCeIfNames()) return false;
+    return true;
+  };
 
   const next = async () => {
     try {
@@ -651,6 +666,7 @@ const CEWizard: React.FC = () => {
       return;
     }
     let pushedCfg: Record<string, unknown> | undefined;
+    if (!ensureUniqueCeIfNames()) return;
     try {
       const values = form.getFieldsValue(true);
       const selectedWan = String(values?.wanName || '').trim();

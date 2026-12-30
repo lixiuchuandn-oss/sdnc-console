@@ -362,24 +362,55 @@ export function buildWanStaticRoutesFromRows(rows: WanRouteFormRow[]): {
   return { ipv4_route, ipv6_route };
 }
 
-/** Hub 向导提交前：WAN/LAN ifName 不可重复 */
+/** PE 向导（Hub 与 Spoke）：校验 WAN 重复、LAN 重复及 WAN∩LAN 互斥（忽略空白与大小写差异） */
+export function assertUniquePeWizardIfNames(params: {
+  isHubPe: boolean;
+  wanDev?: string;
+  hubWanInventory?: Array<{ ifName?: string }>;
+  lanConfigs?: Array<{ ifName?: string }>;
+  scope?: 'wan' | 'all';
+}): string | null {
+  const scope = params.scope ?? 'all';
+  const wanNames = params.isHubPe
+    ? (params.hubWanInventory ?? []).map((r) => String(r?.ifName ?? '').trim()).filter(Boolean)
+    : [String(params.wanDev ?? '').trim()].filter(Boolean);
+
+  for (let i = 0; i < wanNames.length; i += 1) {
+    const name = wanNames[i]!;
+    if (wanNames.slice(0, i).some((prev) => wanIfNamesMatch(prev, name))) {
+      return params.isHubPe ? `Hub WAN 接口名重复：${name}` : `WAN 接口名重复：${name}`;
+    }
+  }
+
+  if (scope === 'wan') return null;
+
+  const lanNames = (params.lanConfigs ?? [])
+    .map((r) => String(r?.ifName ?? '').trim())
+    .filter(Boolean);
+  for (let i = 0; i < lanNames.length; i += 1) {
+    const name = lanNames[i]!;
+    if (lanNames.slice(0, i).some((prev) => wanIfNamesMatch(prev, name))) {
+      return params.isHubPe ? `Hub LAN 接口名重复：${name}` : `LAN 接口名重复：${name}`;
+    }
+    if (wanNames.some((w) => wanIfNamesMatch(w, name))) {
+      return `WAN 与 LAN 不能共用同一接口：${name}`;
+    }
+  }
+
+  return null;
+}
+
+/** Hub 向导提交前：WAN/LAN ifName 不可重复且不得交叠 */
 export function assertUniqueHubInventoryIfNames(
   hubWanInventory: Array<{ ifName?: string }> | undefined,
   lanConfigs: Array<{ ifName?: string }> | undefined,
 ): string | null {
-  const wanNames = (hubWanInventory ?? [])
-    .map((r) => String(r?.ifName ?? '').trim())
-    .filter(Boolean);
-  const dupWan = wanNames.find((n, i) => wanNames.indexOf(n) !== i);
-  if (dupWan) return `Hub WAN 接口名重复：${dupWan}`;
-
-  const lanNames = (lanConfigs ?? [])
-    .map((r) => String(r?.ifName ?? '').trim())
-    .filter(Boolean);
-  const dupLan = lanNames.find((n, i) => lanNames.indexOf(n) !== i);
-  if (dupLan) return `Hub LAN 接口名重复：${dupLan}`;
-
-  return null;
+  return assertUniquePeWizardIfNames({
+    isHubPe: true,
+    hubWanInventory,
+    lanConfigs,
+    scope: 'all',
+  });
 }
 
 /** 设备下发契约：链路本地 fe80:: 保留 dev；全局/其它场景仅保留 destination + via */

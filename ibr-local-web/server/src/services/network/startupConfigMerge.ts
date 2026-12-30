@@ -83,7 +83,7 @@ export function buildCleanInterfaceStanza(pci: string, mode: StartupIfaceMode): 
 	return lines.join('\n');
 }
 
-type Block = { start: number; end: number; name: string; lines: string[] };
+type Segment = { kind: 'raw'; lines: string[] } | { kind: 'interface'; name: string; lines: string[] };
 
 /** 顶层（非接口内）命令：不得并入上一个 interface 块。 */
 function isGlobalConfigStart(trimmed: string): boolean {
@@ -95,39 +95,64 @@ function isGlobalConfigStart(trimmed: string): boolean {
 	);
 }
 
-function parseConfigBlocks(content: string): { preamble: string[]; blocks: Block[]; trailer: string[] } {
-	const rawLines = content.replace(/\r\n/g, '\n').split('\n');
-	const blocks: Block[] = [];
-	const preamble: string[] = [];
-	const trailer: string[] = [];
-	let i = 0;
-	let seenIface = false;
+/** 仅无前导空白缩进的行才可能是顶层全局命令；接口内缩进子命令（如 ` vrf 10001`）绝不得截断接口块。 */
+function isTopLevelGlobalStart(rawLine: string): boolean {
+	if (/^\s/.test(rawLine)) return false;
+	return isGlobalConfigStart(rawLine.trim());
+}
 
+function isTopLevelInterfaceStart(rawLine: string): boolean {
+	if (/^\s/.test(rawLine)) return false;
+	return /^interface\s+/i.test(rawLine);
+}
+
+function parseConfigSegments(content: string): Segment[] {
+	const rawLines = content.replace(/\r\n/g, '\n').split('\n');
+	const segments: Segment[] = [];
+	let rawBuf: string[] = [];
+	const flushRaw = () => {
+		if (rawBuf.length > 0) {
+			segments.push({ kind: 'raw', lines: rawBuf });
+			rawBuf = [];
+		}
+	};
+
+	let i = 0;
 	while (i < rawLines.length) {
 		const line = rawLines[i]!;
-		const t = line.trim();
-		if (/^interface\s+/i.test(t)) {
-			seenIface = true;
-			const name = t.replace(/^interface\s+/i, '').trim();
-			const start = i;
+		if (isTopLevelInterfaceStart(line)) {
+			flushRaw();
+			const name = line.trim().replace(/^interface\s+/i, '').trim();
 			const lines = [line];
 			i += 1;
 			while (i < rawLines.length) {
 				const l2 = rawLines[i]!;
 				const t2 = l2.trim();
-				if (/^interface\s+/i.test(t2) || isGlobalConfigStart(t2)) break;
+				if (isTopLevelInterfaceStart(l2) || isTopLevelGlobalStart(l2)) break;
 				lines.push(l2);
 				i += 1;
 				if (t2 === '!') break;
 			}
-			blocks.push({ start, end: i, name, lines });
+			segments.push({ kind: 'interface', name, lines });
 			continue;
 		}
-		if (!seenIface) preamble.push(line);
-		else trailer.push(line);
+		rawBuf.push(line);
 		i += 1;
 	}
-	return { preamble, blocks, trailer };
+	flushRaw();
+	return segments;
+}
+
+function appendSegmentLines(outLines: string[], segLines: string[]): void {
+	if (segLines.length === 0) return;
+	if (outLines.length > 0) {
+		const prev = outLines[outLines.length - 1]!.trim();
+		const next = segLines[0]!.trim();
+		if (prev !== '!' && prev !== '' && next !== '!' && next !== '') {
+			outLines.push('!');
+		}
+	}
+	for (const l of segLines) outLines.push(l);
 }
 
 function normalizeContent(lines: string[]): string {
@@ -143,34 +168,49 @@ export function mergeStartupInterfaceStanzas(params: {
 	removeSubinterfaces: boolean;
 }): { content: string; replacedNames: string[]; preview: string } {
 	const { existingContent, stanzasByPci, removeSubinterfaces } = params;
-	const { preamble, blocks, trailer } = parseConfigBlocks(existingContent || '');
+	const segments = parseConfigSegments(existingContent || '');
 	const pciList = stanzasByPci.map((x) => x.pci);
 	const replacedNames: string[] = [];
 
-	const kept = blocks.filter((b) => {
-		const hit = pciList.some((pci) => interfaceLineMatchesPci(b.name, pci));
-		if (!hit) return true;
-		const isSub = /\.\d+$/.test(b.name.replace(/\s+/g, '')) || /\.\d+$/.test(b.name);
-		if (isSub && !removeSubinterfaces) return true;
-		replacedNames.push(b.name);
-		return false;
-	});
+	const kept: Segment[] = [];
+	let insertIdx = -1;
+	for (const seg of segments) {
+		if (seg.kind !== 'interface') {
+			kept.push(seg);
+			continue;
+		}
+		const hit = pciList.some((pci) => interfaceLineMatchesPci(seg.name, pci));
+		if (!hit) {
+			kept.push(seg);
+			insertIdx = kept.length;
+			continue;
+		}
+		const isSub = /\.\d+$/.test(seg.name.replace(/\s+/g, '')) || /\.\d+$/.test(seg.name);
+		if (isSub && !removeSubinterfaces) {
+			kept.push(seg);
+			insertIdx = kept.length;
+			continue;
+		}
+		replacedNames.push(seg.name);
+		insertIdx = kept.length;
+	}
 
 	const newStanzaLines: string[] = [];
 	for (const { stanza } of stanzasByPci) {
 		for (const l of stanza.replace(/\r\n/g, '\n').split('\n')) newStanzaLines.push(l);
 	}
 
-	const outLines: string[] = [...preamble];
-	if (outLines.length && outLines[outLines.length - 1]!.trim() !== '') outLines.push('');
-	for (const b of kept) outLines.push(...b.lines);
-	if (newStanzaLines.length) {
-		if (outLines.length && outLines[outLines.length - 1]!.trim() !== '!' && outLines[outLines.length - 1]!.trim() !== '') {
-			outLines.push('!');
+	const outLines: string[] = [];
+	const targetIdx = insertIdx >= 0 ? insertIdx : kept.length;
+	for (let idx = 0; idx < kept.length; idx += 1) {
+		if (idx === targetIdx && newStanzaLines.length) {
+			appendSegmentLines(outLines, newStanzaLines);
 		}
-		outLines.push(...newStanzaLines);
+		appendSegmentLines(outLines, kept[idx]!.lines);
 	}
-	for (const l of trailer) outLines.push(l);
+	if (targetIdx === kept.length && newStanzaLines.length) {
+		appendSegmentLines(outLines, newStanzaLines);
+	}
 
 	const content = normalizeContent(outLines);
 	const preview = normalizeContent(newStanzaLines);
@@ -183,20 +223,27 @@ export function removeStartupInterfaceStanzas(params: {
 	pcis: string[];
 }): { content: string; removedNames: string[]; preview: string } {
 	const { existingContent, pcis } = params;
-	const { preamble, blocks, trailer } = parseConfigBlocks(existingContent || '');
+	const segments = parseConfigSegments(existingContent || '');
 	const removedNames: string[] = [];
 	const removedPreview: string[] = [];
-	const kept = blocks.filter((b) => {
-		const hit = pcis.some((pci) => interfaceLineMatchesPci(b.name, pci));
-		if (!hit) return true;
-		removedNames.push(b.name);
-		removedPreview.push(...b.lines, '!');
-		return false;
-	});
-	const outLines: string[] = [...preamble];
-	if (outLines.length && outLines[outLines.length - 1]!.trim() !== '') outLines.push('');
-	for (const b of kept) outLines.push(...b.lines);
-	for (const l of trailer) outLines.push(l);
+	const kept: Segment[] = [];
+	for (const seg of segments) {
+		if (seg.kind !== 'interface') {
+			kept.push(seg);
+			continue;
+		}
+		const hit = pcis.some((pci) => interfaceLineMatchesPci(seg.name, pci));
+		if (!hit) {
+			kept.push(seg);
+			continue;
+		}
+		removedNames.push(seg.name);
+		removedPreview.push(...seg.lines, '!');
+	}
+	const outLines: string[] = [];
+	for (const seg of kept) {
+		appendSegmentLines(outLines, seg.lines);
+	}
 	return {
 		content: normalizeContent(outLines),
 		removedNames,

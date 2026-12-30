@@ -584,13 +584,7 @@ export async function runNicExpandApply(params: {
 
 	let vbrasRestarted = false;
 	if (needRestart) {
-		await suppressUnappliedInterfaceIps({
-			paths: params.paths,
-			lastApply: nextState.last_apply,
-			pcis: attachPci,
-			logs,
-			phase: 'before-restart',
-		});
+		// 动态扩容重启前不得清全量 vsw，避免误清 SDNC 已下发的在池业务口 IP。
 		const restarted = await restartVbrasLogged(params.paths, logs);
 		if (!restarted.ok) {
 			return {
@@ -604,12 +598,14 @@ export async function runNicExpandApply(params: {
 			};
 		}
 		vbrasRestarted = true;
+		// 重启后仅抑制新增口（add），严禁触碰已有在池业务口。
 		await suppressUnappliedInterfaceIps({
 			paths: params.paths,
 			lastApply: nextState.last_apply,
-			pcis: attachPci,
+			pcis: add,
 			logs,
 			phase: 'after-restart',
+			allVsw: false,
 		});
 	} else {
 		logs.push('已跳过 VBRAS 重启（P1：新增口已在 VPP 数据面且不在 OS）');
@@ -872,14 +868,7 @@ export async function runNicRemoveApply(params: {
 	let rebindFailed: string[] = [];
 
 	if (returnToOs) {
-		const lastApply = nextState.last_apply;
-		await suppressUnappliedInterfaceIps({
-			paths: params.paths,
-			lastApply,
-			pcis: attachPci,
-			logs,
-			phase: 'before-restart',
-		});
+		// 待删口 remove 已在停 VBRAS 前由 clearClishInterfacesForPcis 清理；严禁误清剩余在池业务口 IP。
 		logs.push('正在停止 VBRAS 以便 vfio unbind...');
 		const stopRes = stopVbras();
 		logs.push(stopRes.ok ? 'VBRAS 服务已停止' : `停止服务失败: ${stopRes.message}`);
@@ -916,15 +905,6 @@ export async function runNicRemoveApply(params: {
 
 		const restarted = await restartVbrasLogged(params.paths, logs);
 		vbrasRestarted = restarted.ok;
-		if (restarted.ok) {
-			await suppressUnappliedInterfaceIps({
-				paths: params.paths,
-				lastApply: nextState.last_apply,
-				pcis: attachPci,
-				logs,
-				phase: 'after-restart',
-			});
-		}
 		if (!restarted.ok) {
 			return {
 				ok: false,

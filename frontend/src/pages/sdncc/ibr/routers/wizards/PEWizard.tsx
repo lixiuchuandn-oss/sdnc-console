@@ -46,7 +46,7 @@ import {
 } from '../vrWizardFormUtils';
 import { sortVrConfigJsonKeys } from '../vrConfigJsonSort';
 import {
-  assertUniqueHubInventoryIfNames,
+  assertUniquePeWizardIfNames,
   buildIpv6StaticRouteForWan,
   buildHubWanMirrorRowsFromDevice,
   buildWanStaticRoutesFromRows,
@@ -1612,10 +1612,15 @@ const PEWizard: React.FC = () => {
     [watchedValues, isHubPe, existingHubInventory],
   );
 
-  const ensureUniqueHubIfNames = (): boolean => {
-    if (!isHubPe) return true;
+  const ensureUniquePeIfNames = (scope: 'wan' | 'all' = 'all'): boolean => {
     const values = form.getFieldsValue(true);
-    const err = assertUniqueHubInventoryIfNames(values.hubWanInventory, values.lanConfigs);
+    const err = assertUniquePeWizardIfNames({
+      isHubPe,
+      wanDev: values.wanDev,
+      hubWanInventory: values.hubWanInventory,
+      lanConfigs: values.lanConfigs,
+      scope,
+    });
     if (err) {
       message.error(err);
       return false;
@@ -1671,7 +1676,10 @@ const PEWizard: React.FC = () => {
       if (fields.length > 0) {
         await form.validateFields(fields);
       }
-      if (s === 0 && !ensureUniqueHubIfNames()) {
+      if (s === 0 && !ensureUniquePeIfNames('wan')) {
+        return false;
+      }
+      if (s === 1 && !ensureUniquePeIfNames('all')) {
         return false;
       }
       if (s === 0 && !ensureNdProxyIntent()) {
@@ -1733,7 +1741,7 @@ const PEWizard: React.FC = () => {
       focusPeWizardValidationError(err);
       return;
     }
-    if (!ensureUniqueHubIfNames()) return;
+    if (!ensureUniquePeIfNames('all')) return;
     if (!ensureNdProxyIntent()) return;
     try {
       setLoading(true);

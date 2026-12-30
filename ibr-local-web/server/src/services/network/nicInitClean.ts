@@ -473,21 +473,34 @@ export async function suppressUnappliedInterfaceIps(params: {
 	pcis: string[];
 	logs: string[];
 	phase: 'before-restart' | 'after-restart';
+	/** true（默认，初始化场景）= 清全部 vsw；false（动态扩容场景）= 仅清 params.pcis 指定的新增口 */
+	allVsw?: boolean;
 }): Promise<void> {
 	if (shouldReapplyLastApplyIps(params.lastApply)) return;
+	const allVsw = params.allVsw !== false;
 	if (params.phase === 'before-restart') {
-		params.logs.push('未设定 WAN/LAN IP：重启前清 FRR/内核 tap，避免灌回初始化已清的地址');
-		await clearFrrTapIpsForPcis(params.paths, params.pcis, params.logs, { allVsw: true });
+		params.logs.push(
+			allVsw
+				? '未设定 WAN/LAN IP：重启前清 FRR/内核 tap，避免灌回初始化已清的地址'
+				: '未设定 WAN/LAN IP：重启前仅清指定口的 FRR/内核 tap 地址',
+		);
+		await clearFrrTapIpsForPcis(params.paths, params.pcis, params.logs, { allVsw });
 		return;
 	}
-	params.logs.push('未设定 WAN/LAN IP：重启后再次清 VPP/FRR 口地址');
+	params.logs.push(
+		allVsw
+			? '未设定 WAN/LAN IP：重启后再次清 VPP/FRR 口地址'
+			: `未设定 WAN/LAN IP：重启后仅清指定新增口 VPP/FRR 地址（${params.pcis.join(', ') || '无'}）`,
+	);
 	if (params.pcis.length === 0) {
-		await clearFrrTapIpsForPcis(params.paths, [], params.logs, { allVsw: true });
+		if (allVsw) {
+			await clearFrrTapIpsForPcis(params.paths, [], params.logs, { allVsw: true });
+		}
 		return;
 	}
 	await clearClishInterfacesForPcis(params.paths, params.pcis, params.logs, {
 		removeSubinterfaces: false,
-		clearAllFrrVsw: true,
+		clearAllFrrVsw: allVsw,
 		ipsOnly: true,
 	});
 }
