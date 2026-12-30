@@ -54,6 +54,7 @@ export type Paths = {
 	mgmtRoutesConf?: string;
 	vbrasCliSock: string;
 	vbrasCliStartupConf: string;
+	vbrasStartupConf?: string;
 };
 
 function exists(p: string): boolean {
@@ -189,7 +190,21 @@ export function getPaths(): Paths {
 				? getDefaultPosixPaths().vbrasCliStartupConf
 				: getDefaultPosixPaths().vbrasCliStartupConf);
 
-	return { base, stateFile, nicRolesConf, registerVrConf, vrcontrolConf, mgmtRoutesConf, vbrasCliSock, vbrasCliStartupConf };
+	const vbrasStartupConf =
+		process.env.VRWIZARD_VBRAS_STARTUP_CONF?.trim() ||
+		(base ? resolveInBase('etc/vbras/startup.conf') : '/etc/vbras/startup.conf');
+
+	return {
+		base,
+		stateFile,
+		nicRolesConf,
+		registerVrConf,
+		vrcontrolConf,
+		mgmtRoutesConf,
+		vbrasCliSock,
+		vbrasCliStartupConf,
+		vbrasStartupConf,
+	};
 }
 
 export function loadState(paths: Paths): JsonObject {

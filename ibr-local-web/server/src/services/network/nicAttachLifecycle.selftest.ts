@@ -81,7 +81,9 @@ try {
 		vrcontrolConf: path.join(root, 'vrcontrol.conf'),
 		vbrasCliSock: path.join(root, 'cli.sock'),
 		vbrasCliStartupConf: path.join(root, 'startup-config'),
+		vbrasStartupConf: path.join(root, 'vbras-startup.conf'),
 	};
+	fs.writeFileSync(paths.vbrasStartupConf!, 'dpdk {\n\t# dev 0000:02:00.0\ndev 0000:00:07.0\ndev 0000:00:08.0\n}\n', 'utf8');
 	fs.writeFileSync(paths.registerVrConf, '{"uuid":"u-old"}\n', 'utf8');
 	fs.writeFileSync(paths.vrcontrolConf, JSON.stringify({ sdnc_console_base: 'http://10.202.8.25:5001' }), 'utf8');
 	fs.writeFileSync(paths.vbrasCliStartupConf, '!\ninterface GigabitEthernet 0/7/0\n no shutdown\n!\n', 'utf8');
@@ -166,6 +168,7 @@ try {
 	const reboundPcis: string[][] = [];
 	const suppressedCalls: Array<{ pcis: string[]; allVsw?: boolean }> = [];
 	let poked = 0;
+	let afterRestartMounted = false;
 
 	const blockedOcc = await runNicPoolApply({
 		paths,
@@ -207,14 +210,17 @@ try {
 			listPciNics: () => baseNics,
 			readPciDriver: (pci) => (pci === '0000:00:07.0' || pci === '0000:00:08.0' ? 'vfio-pci' : 'virtio-pci'),
 			probeVppBoundFn: async (_p, pcis) => ({
-				probes: pcis.map((pci) => ({
-					pci,
-					bound: pci === '0000:00:07.0' || pci === '0000:00:08.0',
-					in_dataplane: pci === '0000:00:07.0' || pci === '0000:00:08.0',
-					os_resident: pci !== '0000:00:07.0' && pci !== '0000:00:08.0',
-					driver: pci === '0000:00:07.0' || pci === '0000:00:08.0' ? 'vfio-pci' : 'virtio-pci',
-					reason: pci === '0000:00:07.0' || pci === '0000:00:08.0' ? ('hardware' as const) : ('unbound' as const),
-				})),
+				probes: pcis.map((pci) => {
+					const inDp = pci === '0000:00:07.0' || pci === '0000:00:08.0' || (afterRestartMounted && pci === '0000:00:0a.0');
+					return {
+						pci,
+						bound: inDp,
+						in_dataplane: inDp,
+						os_resident: !inDp,
+						driver: inDp ? 'vfio-pci' : 'virtio-pci',
+						reason: inDp ? ('hardware' as const) : ('unbound' as const),
+					};
+				}),
 			}),
 			probeOccupationFn: async (_p, removePcis) =>
 				removePcis.map((pci) => ({
@@ -235,7 +241,10 @@ try {
 				return { ok: pcis, failed: [] };
 			},
 			ipLinkSetFn: () => {},
-			restartVbrasFn: async () => ({ ok: true, frr_ok: true }),
+			restartVbrasFn: async () => {
+				afterRestartMounted = true;
+				return { ok: true, frr_ok: true };
+			},
 			suppressIpsFn: async (p) => {
 				suppressedCalls.push({ pcis: p.pcis, allVsw: p.allVsw });
 			},
@@ -271,6 +280,13 @@ try {
 			saved.os_nic_attach_pci.includes('0000:00:0a.0'),
 		'state.os_nic_attach_pci 应更新为目标池',
 	);
+	const dpdkAfter3 = fs.readFileSync(paths.vbrasStartupConf!, 'utf8');
+	assert(
+		dpdkAfter3.includes('dev 0000:00:07.0') &&
+			dpdkAfter3.includes('dev 0000:00:0a.0') &&
+			!dpdkAfter3.includes('dev 0000:00:08.0'),
+		`/etc/vbras/startup.conf 应精确同步为 07.0+0a.0，实际:\n${dpdkAfter3}`,
+	);
 
 	// 4. 允许释放至空池 []
 	const emptyPool = await runNicPoolApply({
@@ -302,6 +318,46 @@ try {
 		},
 	});
 	assert(emptyPool.ok && emptyPool.attach_pci.length === 0, '业务口池允许释放至空池 []');
+	assert(fs.readFileSync(paths.vbrasStartupConf!, 'utf8').includes('no-pci'), '空池应写入 no-pci');
+
+	// 4b. 重启后仍未进 VPP 必须判定失败并自动回滚登记状态与 /etc/vbras/startup.conf
+	const rollbackRes = await runNicPoolApply({
+		paths,
+		targetPcis: ['0000:00:0a.0'],
+		forceCleanInUse: true,
+		mgmtProbeDeps: makeRouteDeps(),
+		deps: {
+			listPciNics: () => baseNics,
+			readPciDriver: () => 'virtio-pci',
+			probeVppBoundFn: async (_p, pcis) => ({
+				probes: pcis.map((pci) => ({
+					pci,
+					bound: false,
+					in_dataplane: false,
+					os_resident: true,
+					driver: 'virtio-pci',
+					reason: 'unbound' as const,
+				})),
+			}),
+			probeOccupationFn: async () => [],
+			prepareOsLinksFn: () => {},
+			restartVbrasFn: async () => ({ ok: true, frr_ok: true }),
+			suppressIpsFn: async () => {},
+			applyCleanClishFn: async () => ({ ok: true, output: '' }),
+			buildSnapshotFn: async ({ attachPci }) => ({ roles: [], ts: 0, attachPci }) as any,
+			pokeMonitoringFn: () => true,
+		},
+	});
+	assert(!rollbackRes.ok, '重启后未进 VPP 必须返回 ok=false，严禁假成功');
+	const afterRbState = JSON.parse(fs.readFileSync(paths.stateFile, 'utf8'));
+	assert(
+		Array.isArray(afterRbState.os_nic_attach_pci) && afterRbState.os_nic_attach_pci.length === 0,
+		'回滚后 state.os_nic_attach_pci 不应保留失败口',
+	);
+	assert(
+		fs.readFileSync(paths.vbrasStartupConf!, 'utf8').includes('no-pci'),
+		'回滚后 /etc/vbras/startup.conf 应恢复 no-pci',
+	);
 
 	// 5. 出厂恢复保护双管理口并清空业务口池与管理口绑定
 	const frRes = await runFactoryReset({

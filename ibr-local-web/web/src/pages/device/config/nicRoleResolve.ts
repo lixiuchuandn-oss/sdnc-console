@@ -182,3 +182,136 @@ export function formatNicSnapshotLine(params: {
 	if (speed) bits.push(speed);
 	return bits.join(' · ');
 }
+
+export type ProtectedMgmtStatusLike = {
+	pci_nics?: PciNicBrief[] | null;
+	mgmt_pci?: string | null;
+	mgmt_pci_locked?: boolean;
+	control_plane_pci?: string | null;
+	mgmt_route_pcis?: string[] | null;
+	session_mgmt_pcis?: string[] | null;
+	session_local_ip?: string | null;
+	protected_mgmt_pcis?: string[] | null;
+	reported_management_ip?: string | null;
+	os_nic_state?: Record<string, { ipv4?: string; state?: string }>;
+	nic_roles?: { roles?: NicRoleRowLike[] } | null;
+};
+
+export type ProtectedMgmtEntry = {
+	pci: string;
+	osIfname: string;
+	label: string;
+	mac: string;
+	tagText: string;
+	tagColor?: string;
+	ip: string;
+	ipPlain: string;
+	note: string | null;
+	isCurrentAccessOnly: boolean;
+	isMgmt: boolean;
+	isControlPlane: boolean;
+	isRouteOnly: boolean;
+};
+
+/** 去除 IP 地址后的 /CIDR 掩码，仅保留纯 IP（用于访问地址提示）。 */
+export function stripCidrMask(raw: string | null | undefined): string {
+	const s = String(raw ?? '').trim();
+	if (!s || s === '-') return '';
+	return s.split('/')[0]?.trim() ?? '';
+}
+
+/** 汇总所有受保护管理网卡条目（兼容单口、双口分离、当前访问口及静态路由绑定口）。 */
+export function buildProtectedMgmtEntries(
+	status: ProtectedMgmtStatusLike | null | undefined,
+): ProtectedMgmtEntry[] {
+	if (!status) return [];
+	const mgmtPci = String(status.mgmt_pci ?? '').trim() || null;
+	const controlPlanePci = String(status.control_plane_pci ?? '').trim() || null;
+	const roles = status.nic_roles?.roles ?? [];
+	const pciNics = status.pci_nics ?? [];
+	const protectedPcis = resolveProtectedMgmtPcis({
+		mgmtPci,
+		controlPlanePci,
+		protectedMgmtPcis: status.protected_mgmt_pcis,
+	});
+	const isSeparatedMgmt = Boolean(mgmtPci && controlPlanePci && controlPlanePci !== mgmtPci);
+	const sessionSet = new Set(
+		(Array.isArray(status.session_mgmt_pcis) ? status.session_mgmt_pcis : [])
+			.map((p) => String(p ?? '').trim())
+			.filter(Boolean),
+	);
+	const routeSet = new Set(
+		(Array.isArray(status.mgmt_route_pcis) ? status.mgmt_route_pcis : [])
+			.map((p) => String(p ?? '').trim())
+			.filter(Boolean),
+	);
+
+	const mgmtNic = mgmtPci ? pciNics.find((x) => String(x?.pci ?? '').trim() === mgmtPci) : undefined;
+	const mgmtRole = mgmtPci ? findNicRoleByPci(roles, mgmtPci) : undefined;
+	const mgmtOsIfname = firstNonEmptyToken([...(mgmtNic?.ifnames ?? []), mgmtRole?.os?.name]);
+	const mgmtRawIp =
+		(mgmtOsIfname ? String(status.os_nic_state?.[mgmtOsIfname]?.ipv4 ?? '').trim() : '') ||
+		String(status.reported_management_ip ?? '').trim();
+	const mgmtDisplayIpPlain = stripCidrMask(mgmtRawIp);
+
+	return protectedPcis.map((pci) => {
+		const nic = pciNics.find((x) => String(x?.pci ?? '').trim() === pci);
+		const role = findNicRoleByPci(roles, pci);
+		const osIfname = firstNonEmptyToken([...(nic?.ifnames ?? []), role?.os?.name]);
+		const mac = firstNonEmptyToken([...(nic?.macs ?? []), role?.mac]) || '-';
+		const isMgmt = pci === mgmtPci;
+		const isControlPlane = Boolean(controlPlanePci && pci === controlPlanePci && pci !== mgmtPci);
+		const isSession = sessionSet.has(pci) && !isMgmt && !isControlPlane;
+		const isRouteOnly = routeSet.has(pci) && !isMgmt && !isControlPlane && !isSession;
+
+		let ip = osIfname ? String(status.os_nic_state?.[osIfname]?.ipv4 ?? '').trim() : '';
+		if (!ip && (isMgmt || isControlPlane)) {
+			ip = String(status.reported_management_ip ?? '').trim();
+		}
+		if (!ip && (isSession || (!isMgmt && !isControlPlane && !isRouteOnly))) {
+			ip = String(status.session_local_ip ?? '').trim();
+		}
+		const ipPlain = stripCidrMask(ip);
+
+		let tagText = '当前访问口 / 系统保护';
+		let tagColor: string | undefined = 'cyan';
+		let note: string | null = null;
+		let isCurrentAccessOnly = false;
+
+		if (isMgmt) {
+			tagText = isSeparatedMgmt ? '访问管理口' : '管理口';
+			tagColor = undefined;
+		} else if (isControlPlane) {
+			tagText = '控制器通信口';
+			tagColor = 'blue';
+		} else if (isSession) {
+			tagText = '当前访问口';
+			tagColor = 'cyan';
+			isCurrentAccessOnly = true;
+			note = `当前页面正通过此网口${ipPlain ? `（${ipPlain}）` : ''}访问，已自动保护以防操作后失联；如需将其接管为业务网卡，请改用管理口地址${mgmtDisplayIpPlain ? `（${mgmtDisplayIpPlain}）` : ''}访问本页。`;
+		} else if (isRouteOnly) {
+			tagText = '管理路由口';
+			tagColor = 'purple';
+			note = '已配置管理静态路由，如需释放请在下方「管理口静态路由」删除对应路由。';
+		} else {
+			isCurrentAccessOnly = true;
+			note = `当前页面正通过此网口${ipPlain ? `（${ipPlain}）` : ''}访问，已自动保护以防操作后失联；如需将其接管为业务网卡，请改用管理口地址${mgmtDisplayIpPlain ? `（${mgmtDisplayIpPlain}）` : ''}访问本页。`;
+		}
+
+		return {
+			pci,
+			osIfname: osIfname || '-',
+			label: formatPciNicSelectLabel(nic ?? { pci }, role),
+			mac,
+			tagText,
+			tagColor,
+			ip,
+			ipPlain,
+			note,
+			isCurrentAccessOnly,
+			isMgmt,
+			isControlPlane,
+			isRouteOnly,
+		};
+	});
+}

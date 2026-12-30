@@ -42,7 +42,7 @@ type StatusResp = {
 	system_info?: { hostname: string; platform: string; arch: string; kernel: string; node: string };
 	os_name?: string;
 	stats?: { cpu: number; cpu_count?: number; mem: number; disk: number; uptime: string; load_1: number; load_5: number; load_15: number };
-	net_overview?: { mgmt?: NetEntry; control_plane?: NetEntry | null; dataplane?: NetEntry[] };
+	net_overview?: { mgmt?: NetEntry; control_plane?: NetEntry | null; session_access?: NetEntry[]; dataplane?: NetEntry[] };
 	net_init_ok?: boolean;
 	mgmt_pci?: string | null;
 	mgmt_pci_locked?: boolean;
@@ -329,47 +329,47 @@ export function HomePage() {
 
 	const mgmtNetItems = useMemo(() => {
 		const ov = status?.net_overview ?? {};
-		const unlockedPreview = status?.mgmt_pci_locked === false && !ov.mgmt?.identity_missing;
 		const hasSeparatedCp = Boolean(ov.control_plane?.pci && ov.control_plane.pci !== ov.mgmt?.pci);
-		if (hasSeparatedCp) {
-			return [
-				{
-					key: 'mgmt',
-					title: 'PaaS 访问管理口',
-					hint: ov.mgmt?.identity_missing
-						? '请使用管理地址打开本页自动标定'
-						: unlockedPreview
-							? '当前会话预览（首次应用后锁定）· 已受保护不进数据面'
-							: '当前浏览器访问口 · 已受保护不进数据面',
-					v: ov.mgmt,
-				},
-				{
-					key: 'control_plane',
-					title: '控制器互通管理口',
-					hint: `路由至控制器出口${status?.reported_management_ip ? ` · 上报 IP ${status.reported_management_ip}` : ''} · 已受保护`,
-					v: ov.control_plane ?? undefined,
-				},
-			];
-		}
-		return [
-			{
-				key: 'mgmt',
-				title: '管理口',
-				hint: ov.mgmt?.identity_missing
-					? '请使用管理地址打开本页自动标定'
-					: unlockedPreview
-						? '当前会话预览（首次应用后锁定）· 如需更换请改用目标管理 IP 打开'
-						: null,
-				v: ov.mgmt,
-			},
-		];
-	}, [status?.net_overview, status?.reported_management_ip, status?.mgmt_pci_locked]);
+		const items: Array<{ key: string; title: string; hint: string | null; v?: NetEntry }> = hasSeparatedCp
+			? [
+					{
+						key: 'mgmt',
+						title: 'PaaS 访问管理口',
+						hint: ov.mgmt?.identity_missing ? null : '当前浏览器访问口 · 已受保护',
+						v: ov.mgmt,
+					},
+					{
+						key: 'control_plane',
+						title: '控制器互通管理口',
+						hint: `路由至控制器出口${status?.reported_management_ip ? ` · 上报 IP ${status.reported_management_ip}` : ''} · 已受保护`,
+						v: ov.control_plane ?? undefined,
+					},
+				]
+			: [
+					{
+						key: 'mgmt',
+						title: '管理口',
+						hint: null,
+						v: ov.mgmt,
+					},
+				];
+		const sessionAccess = Array.isArray(ov.session_access) ? ov.session_access : [];
+		sessionAccess.forEach((entry, idx) => {
+			items.push({
+				key: entry.pci || `session-access-${idx}`,
+				title: sessionAccess.length > 1 ? `PaaS 访问口 ${idx + 1}` : 'PaaS 访问口',
+				hint: '当前浏览器访问口 · 已自动保护',
+				v: entry,
+			});
+		});
+		return items;
+	}, [status?.net_overview, status?.reported_management_ip]);
 
 	const dataplaneNetItems = useMemo(() => {
 		const list = Array.isArray(status?.net_overview?.dataplane) ? status!.net_overview!.dataplane! : [];
 		return list.map((v, idx) => ({
 			key: v.pci || `${v.name}-${idx}`,
-			title: v.name && v.name !== '-' ? v.name : `业务口 #${idx + 1}`,
+			title: `业务口 ${idx + 1}`,
 			hint: null as string | null,
 			v,
 		}));
@@ -401,7 +401,7 @@ export function HomePage() {
 					<span className="app-ui-strong">{it.title}</span>
 					<Space size={6} wrap>
 						<Tag color={isVpp ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
-							{isVpp ? 'vBras' : 'OS'}
+							{isVpp ? '业务转发' : '系统管理'}
 						</Tag>
 						<Tag color={linkGradeTagColor(gradeShow)} style={{ marginInlineEnd: 0 }}>
 							{gradeShow === 'unknown' ? '未知' : gradeShow}
@@ -429,8 +429,24 @@ export function HomePage() {
 		);
 	};
 
-	const mgmtCols = mgmtNetItems.length > 1 ? (screens.sm ? 2 : 1) : 1;
-	const dpCols = dataplaneNetItems.length > 3 ? (screens.xl ? 4 : screens.sm ? 2 : 1) : nicCols;
+	const nicRows = useMemo(() => {
+		const cards: Array<
+			| { kind: 'nic'; key: string; title: string; hint: string | null; v?: NetEntry }
+			| { kind: 'empty'; key: string }
+		> = [
+			...mgmtNetItems.map((it) => ({ kind: 'nic' as const, ...it })),
+			...dataplaneNetItems.map((it) => ({ kind: 'nic' as const, ...it })),
+		];
+		if (dataplaneNetItems.length === 0) {
+			cards.push({ kind: 'empty', key: 'dataplane-empty' });
+		}
+		const chunkSize = Math.max(1, nicCols);
+		const rows: Array<typeof cards> = [];
+		for (let i = 0; i < cards.length; i += chunkSize) {
+			rows.push(cards.slice(i, i + chunkSize));
+		}
+		return rows;
+	}, [mgmtNetItems, dataplaneNetItems, nicCols]);
 
 	const healthItems = useMemo(() => {
 		const r = status?.service_reachability;
@@ -645,43 +661,46 @@ export function HomePage() {
 									</div>
 								}
 							>
-							<Space direction="vertical" size={16} style={{ width: '100%' }}>
-								<div>
-									<Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
-										管理面网卡（OS 受保护）
-									</Typography.Text>
+							<div>
+								{nicRows.map((row, rowIdx) => (
 									<div
+										key={`nic-row-${rowIdx}`}
 										className="app-dash-nic-grid"
-										style={{ gridTemplateColumns: `repeat(${mgmtCols}, minmax(0, 1fr))` }}
+										style={{
+											gridTemplateColumns: `repeat(${nicCols}, minmax(0, 1fr))`,
+											...(rowIdx > 0
+												? {
+														borderTop: '1px solid var(--app-border)',
+														marginTop: 12,
+														paddingTop: 12,
+													}
+												: {}),
+										}}
 									>
-										{mgmtNetItems.map(renderNicCard)}
+										{row.map((item) =>
+											item.kind === 'nic' ? (
+												renderNicCard(item)
+											) : (
+												<div key={item.key} className="app-dash-nic-item">
+													<div className="app-dash-nic-head">
+														<span className="app-ui-strong">业务网卡</span>
+														<Tag style={{ marginInlineEnd: 0 }}>未接管</Tag>
+													</div>
+													<span className="app-ui-muted">暂未接管业务网卡</span>
+													<Button
+														type="link"
+														size="small"
+														style={{ padding: 0, width: 'fit-content' }}
+														onClick={() => navigate('/device/nics')}
+													>
+														前往业务网卡
+													</Button>
+												</div>
+											),
+										)}
 									</div>
-								</div>
-								<div>
-									<Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
-										数据面业务口（vBras · 共 {dataplaneNetItems.length} 块）
-									</Typography.Text>
-									{dataplaneNetItems.length === 0 ? (
-										<Alert
-											type="info"
-											showIcon
-											message="当前无已接管业务口"
-											action={
-												<Button size="small" type="primary" onClick={() => navigate('/device/nics')}>
-													前往业务网卡管理
-												</Button>
-											}
-										/>
-									) : (
-										<div
-											className="app-dash-nic-grid"
-											style={{ gridTemplateColumns: `repeat(${dpCols}, minmax(0, 1fr))` }}
-										>
-											{dataplaneNetItems.map(renderNicCard)}
-										</div>
-									)}
-								</div>
-							</Space>
+								))}
+							</div>
 							</Card>
 						</ContentBlock>
 

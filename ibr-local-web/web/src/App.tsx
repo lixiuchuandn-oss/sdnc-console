@@ -8,6 +8,7 @@ import { useAppNavSections } from './layout/useAppMenus';
 import { HomePage } from './pages/device/overview/overview';
 import { SetIpPage } from './pages/device/config/SetIpPage';
 import { FactoryResetPage } from './pages/device/config/FactoryResetPage';
+import { MgmtNicsPage } from './pages/device/config/MgmtNicsPage';
 import { NicPoolPage } from './pages/device/config/NicPoolPage';
 import { DeviceServicePage } from './pages/device/config/DeviceServicePage';
 import { HealthPage } from './pages/device/ops/HealthPage';
@@ -91,6 +92,7 @@ function AppRoutes() {
 	return (
 		<Routes>
 			<Route path="/" element={<HomePage />} />
+			<Route path="/device/mgmt-nics" element={<MgmtNicsPage />} />
 			<Route path="/device/nics" element={<NicPoolPage />} />
 			<Route path="/device/factory-reset" element={<FactoryResetPage />} />
 			<Route

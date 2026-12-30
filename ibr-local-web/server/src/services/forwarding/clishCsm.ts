@@ -204,7 +204,12 @@ async function runClishArgvExec(argv: string[], opts?: { timeoutMs?: number }): 
 			env: rhosEnv(),
 			windowsHide: true,
 		});
-		const out = stripAnsi(typeof stdout === 'string' ? stdout : String(stdout));
+		const out = stripAnsi(
+			[stdout, stderr]
+				.map((x) => (typeof x === 'string' ? x : String(x ?? '')))
+				.filter(Boolean)
+				.join('\n'),
+		);
 		return finalizeClishResult({ ok: true, output: out });
 	} catch (e) {
 		const err = e as Error & { stdout?: string; stderr?: string; code?: number };

@@ -376,6 +376,7 @@ export function registerStatusRoute(r: Router): void {
 						identity_missing: true,
 					},
 			control_plane: null,
+			session_access: [] as ReturnType<typeof buildNetEntry>[],
 			dataplane,
 		};
 		const accessSet = new Set([displayMgmtPci, ...mgmtCtx.effectiveAccessPcis].filter((x): x is string => Boolean(x)));
@@ -392,6 +393,12 @@ export function registerStatusRoute(r: Router): void {
 			}
 			net_overview.control_plane = cpEntry;
 		}
+		const sessionAccessEntries: ReturnType<typeof buildNetEntry>[] = [];
+		for (const spci of mgmtCtx.requestLocalOsPcis) {
+			if (!spci || spci === displayMgmtPci || spci === mgmtCtx.controlPlanePci) continue;
+			sessionAccessEntries.push(buildNetEntry(spci, 'mgmt', vbrasIfTele));
+		}
+		net_overview.session_access = sessionAccessEntries;
 		const net_init_ok = dataplane.length > 0 && dataplane.every((e) => e.source === 'vpp');
 		const controller_bak_files = detectControllerBakFiles(paths);
 		const controller_managed_bak = controller_bak_files.length > 0;
@@ -419,6 +426,8 @@ export function registerStatusRoute(r: Router): void {
 			mgmt_pci_locked: mgmtCtx.mgmtPciLocked,
 			control_plane_pci: mgmtCtx.controlPlanePci,
 			mgmt_route_pcis: mgmtCtx.mgmtRoutePcis,
+			session_mgmt_pcis: mgmtCtx.requestLocalOsPcis,
+			session_local_ip: mgmtCtx.requestLocal.ip || null,
 			protected_mgmt_pcis: mgmtCtx.protectedMgmtPcis,
 			mgmt_separated: mgmtCtx.isSeparated,
 			reported_management_ip: reportedMgmt.ip || null,

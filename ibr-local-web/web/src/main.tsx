@@ -29,6 +29,10 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
 						footerMarginTop: 0,
 						bodyPadding: '10px 0 0 0',
 					} as unknown as NonNullable<AppThemeConfig['components']>['Modal'],
+					Table: {
+						rowSelectedBg: '#f3f4f6',
+						rowSelectedHoverBg: '#e5e7eb',
+					},
 				},
 			}}
 		>

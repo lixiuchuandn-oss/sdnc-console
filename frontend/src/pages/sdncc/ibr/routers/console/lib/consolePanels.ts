@@ -68,7 +68,7 @@ export const VR_CONSOLE_PANELS: VrConsolePanelDef[] = [
 		label: '设定网卡',
 		group: 'ops',
 		ready: true,
-		description: '统一配置已接管业务口的 IPv4 / IPv6、静态或 DHCP 模式及默认路由',
+		description: '统一配置已接管业务网卡的 IPv4 / IPv6、静态或 DHCP 模式',
 		sourceLabel: '设备 · 代理',
 	},
 	{
@@ -76,7 +76,7 @@ export const VR_CONSOLE_PANELS: VrConsolePanelDef[] = [
 		label: '业务网卡管理',
 		group: 'ops',
 		ready: true,
-		description: '管理 OS ↔ VPP 业务网卡池（不区分 WAN/LAN，不设 6 口限制）',
+		description: '接管物理业务网卡或将不再使用的业务网卡退回操作系统（不限数量，无需提前区分 WAN/LAN）',
 		sourceLabel: '设备 · 代理',
 	},
 	{

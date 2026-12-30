@@ -138,7 +138,7 @@ export function analyzeRunningConfigOccupation(
 function walkJsonForIfRefs(
 	node: unknown,
 	targetKey: string,
-	filename: string,
+	_filename: string,
 	subinterfaces: string[],
 	reasons: string[],
 ): void {
@@ -147,14 +147,14 @@ function walkJsonForIfRefs(
 		const hit = matchesIfOrSub(node, targetKey);
 		if (hit === 'sub') {
 			addUnique(subinterfaces, node.trim().replace(/\s+/g, ' '));
-			addUnique(reasons, `控制器配置(${filename})引用子接口 ${node.trim()}`);
+			addUnique(reasons, `控制器已下发配置引用了子接口 ${node.trim()}`);
 		} else if (hit === 'exact') {
-			addUnique(reasons, `控制器配置(${filename})引用接口 ${node.trim()}`);
+			addUnique(reasons, '控制器已下发配置引用了该接口');
 		}
 		return;
 	}
 	if (Array.isArray(node)) {
-		for (const item of node) walkJsonForIfRefs(item, targetKey, filename, subinterfaces, reasons);
+		for (const item of node) walkJsonForIfRefs(item, targetKey, _filename, subinterfaces, reasons);
 		return;
 	}
 	if (typeof node === 'object') {
@@ -191,7 +191,7 @@ function walkJsonForIfRefs(
 				k === 'lan' ||
 				k === 'content'
 			) {
-				walkJsonForIfRefs(v, targetKey, filename, subinterfaces, reasons);
+				walkJsonForIfRefs(v, targetKey, _filename, subinterfaces, reasons);
 			}
 		}
 	}
@@ -298,7 +298,7 @@ export async function probeRemovePcisOccupation(
 		if (vppHit?.ips?.length) {
 			for (const ip of vppHit.ips) {
 				if (/^fe80:/i.test(ip)) continue;
-				addUnique(reasons, `VPP 数据面地址 ${ip}`);
+				addUnique(reasons, `接口当前已生效地址 ${ip}`);
 			}
 		}
 

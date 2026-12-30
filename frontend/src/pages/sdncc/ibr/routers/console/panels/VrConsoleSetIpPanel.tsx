@@ -32,7 +32,6 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 	const [applyLogs, setApplyLogs] = useState<string[]>([]);
 	const [resp, setResp] = useState<IbrDeviceInterfacesIpResp | null>(null);
 	const [draftByPci, setDraftByPci] = useState<Record<string, DraftRow>>({});
-	const [defaultGateway, setDefaultGateway] = useState('');
 	const [unlocked, setUnlocked] = useState(false);
 
 	const hydrate = useCallback((data: IbrDeviceInterfacesIpResp) => {
@@ -46,7 +45,6 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 			};
 		}
 		setDraftByPci(nextDraft);
-		setDefaultGateway(data.default_gateway ?? '');
 		if (!data.controller_managed_bak) {
 			setUnlocked(true);
 		}
@@ -80,7 +78,7 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 		Modal.confirm({
 			title: '解锁本地编辑？',
 			content:
-				'当前设备检测到控制器下发配置（.bak）。本地修改业务口 IP/DHCP 或默认路由会造成账本漂移，并可能在下次同步时被控制器覆盖。确认继续解锁编辑？',
+				'当前设备已由控制器下发业务配置。本地修改网口 IP 或 DHCP 模式可能导致与控制器配置不一致，并在下次同步时被控制器覆盖。确认解锁本地编辑？',
 			okText: '确认解锁',
 			cancelText: '保持只读',
 			okButtonProps: { danger: true },
@@ -104,7 +102,6 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 						ipv6: draft.ipv6.trim(),
 					};
 				}),
-				default_gateway: defaultGateway.trim() || null,
 			};
 			const out = await applyIbrDeviceInterfacesIp(vrUuid, payload);
 			if (!out?.ok) throw new Error(out?.error || '应用失败');
@@ -154,8 +151,12 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 					showIcon
 					icon={bakLocked ? <LockOutlined /> : <UnlockOutlined />}
 					style={{ marginBottom: 12 }}
-					message={bakLocked ? '当前设备存在控制器下发配置（默认只读锁屏）' : '已解锁本地编辑（注意控制器账本漂移风险）'}
-					description={`检测到：${(resp.controller_bak_files ?? []).join(', ') || '*.bak'}。`}
+					message={
+						bakLocked
+							? '当前设备已由控制器统一下发配置（默认只读保护）'
+							: '已临时解锁本地编辑（可能与控制器配置不一致）'
+					}
+					description="建议在控制器侧统一修改业务网口地址；如确需应急本地修改，请先解锁，修改内容在下次控制器同步时可能被覆盖。"
 					action={
 						canWrite ? (
 							bakLocked ? (
@@ -174,7 +175,7 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 
 			<div className="ibr-console-ops-section">
 				<div className="ibr-console-ops-section-head">
-					<Typography.Text className="ibr-console-ops-section-title">已接管业务口列表</Typography.Text>
+					<Typography.Text className="ibr-console-ops-section-title">已接管业务网卡</Typography.Text>
 					<Space size={8}>
 						<Button
 							type="text"
@@ -201,7 +202,7 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 				<div className="ibr-console-ops-card">
 					{!resp.nics_initialized || (resp.interfaces ?? []).length === 0 ? (
 						<Typography.Paragraph type="warning" className="ibr-console-ops-hint">
-							当前尚未接管任何业务口，请先在「业务网卡管理」中纳管网卡。
+							暂未接管业务网卡，请先在「业务网卡」中接管至少一块业务网卡。
 						</Typography.Paragraph>
 					) : (
 						<div className="ibr-console-set-ip-rows">
@@ -265,22 +266,6 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 							})}
 						</div>
 					)}
-				</div>
-			</div>
-
-			<div className="ibr-console-ops-section">
-				<div className="ibr-console-ops-section-head">
-					<Typography.Text className="ibr-console-ops-section-title">默认路由 / 网关</Typography.Text>
-				</div>
-				<div className="ibr-console-ops-card">
-					<Input
-						className="ibr-console-ops-input"
-						style={{ maxWidth: 280 }}
-						placeholder="IPv4 默认网关（如 10.0.0.1），留空清除"
-						disabled={readOnly || saving}
-						value={defaultGateway}
-						onChange={(e) => setDefaultGateway(e.target.value)}
-					/>
 					{applyError || applyLogs.length > 0 ? (
 						<div className="ibr-console-set-ip-result">
 							{applyError ? (

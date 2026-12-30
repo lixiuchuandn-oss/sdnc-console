@@ -5,6 +5,8 @@
  * - 不设 6 块硬上限（>= 8 块仅在预览给出大页/核数提醒）。
  * - 动态增/删口重启 VBRAS 绝不按 last_apply 清扫已有在池业务口 IP。
  */
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import {
 	buildNicRolesSnapshot,
 	computeNicsInitialized,
@@ -63,6 +65,7 @@ import {
 } from './vppBound.js';
 import { applyCleanPhysicalInterfaceViaClish } from './interfaceClishApply.js';
 import { probeRemovePcisOccupation, type RemoveNicOccupation } from './nicPoolOccupation.js';
+import { syncVbrasStartupDpdkWhitelist } from './vbrasStartupConf.js';
 
 export const VPP_HOT_ATTACH_SUPPORTED = false;
 export const FACTORY_RESET_CONFIRM = 'FACTORY_RESET';
@@ -209,7 +212,88 @@ export async function restartVbrasLogged(
 			error: frrCheck.error || 'VBRAS 已启动，但 FRR 服务未就绪（vtysh 不可用）',
 		};
 	}
+	const konfdCheck = await waitForKonfdReady(logs);
+	if (!konfdCheck.ok) {
+		return {
+			ok: false,
+			frr_ok: true,
+			error: konfdCheck.error || 'VBRAS 已启动，但 konfd 配置重放超时未就绪',
+		};
+	}
 	return { ok: true, frr_ok: true };
+}
+
+function isKonfdLoaded(): boolean {
+	try {
+		const out = execFileSync('systemctl', ['show', '-p', 'LoadState', '--value', 'konfd.service'], {
+			encoding: 'utf8',
+			timeout: 3000,
+			stdio: ['ignore', 'pipe', 'ignore'],
+		}).trim();
+		return out === 'loaded';
+	} catch {
+		return false;
+	}
+}
+
+function isKonfdActive(): boolean {
+	try {
+		const out = execFileSync('systemctl', ['is-active', 'konfd.service'], {
+			encoding: 'utf8',
+			timeout: 3000,
+			stdio: ['ignore', 'pipe', 'ignore'],
+		}).trim();
+		return out === 'active';
+	} catch {
+		return false;
+	}
+}
+
+function isClishRestoreRunning(): boolean {
+	try {
+		execFileSync('pgrep', ['-f', 'clish_restore_cfg.bash'], {
+			timeout: 3000,
+			stdio: 'ignore',
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * 等待 konfd.service 完成 startup-config 异步重放并进入 active，
+ * 避免紧接其后的 clish `do save` 撞上重放中段而截断 startup-config。
+ */
+export async function waitForKonfdReady(
+	logs: string[],
+	timeoutMs = 45_000,
+): Promise<{ ok: boolean; error?: string }> {
+	if (process.platform === 'win32') return { ok: true };
+	if (!isKonfdLoaded()) {
+		logs.push('未检测到已安装的 konfd.service，跳过配置重放等待');
+		return { ok: true };
+	}
+	logs.push('等待 konfd 配置重放完成...');
+	await new Promise((r) => setTimeout(r, 2000));
+	const deadline = Date.now() + timeoutMs;
+	let consecutiveOk = 0;
+	while (Date.now() < deadline) {
+		const ready =
+			isKonfdActive() && !isClishRestoreRunning() && fs.existsSync('/tmp/konfd.socket');
+		if (ready) {
+			consecutiveOk += 1;
+			if (consecutiveOk >= 2) {
+				logs.push('konfd 配置重放已完成（active）');
+				return { ok: true };
+			}
+		} else {
+			consecutiveOk = 0;
+		}
+		await new Promise((r) => setTimeout(r, 500));
+	}
+	logs.push(`警告: konfd 配置重放等待超时（${Math.round(timeoutMs / 1000)}s）`);
+	return { ok: false, error: 'VBRAS 已启动，但 konfd 配置重放超时未就绪' };
 }
 
 /** 供 API/测试：探测目标口是否需重启才能进 VPP。 */
@@ -264,7 +348,19 @@ export type PoolDeps = {
 	suppressIpsFn?: typeof suppressUnappliedInterfaceIps;
 	buildSnapshotFn?: typeof buildNicRolesSnapshot;
 	pokeMonitoringFn?: () => boolean;
+	syncDpdkWhitelistFn?: typeof syncVbrasStartupDpdkWhitelist;
 };
+
+function findUnmountedKeepPcis(keepPcis: string[], probes: VppBoundProbe[]): string[] {
+	const out: string[] = [];
+	for (const pci of keepPcis) {
+		const pr = probes.find((p) => p.pci === pci);
+		if (pr && !pr.in_dataplane && pr.driver.toLowerCase() !== 'vfio-pci') {
+			out.push(pci);
+		}
+	}
+	return out;
+}
 
 function computePoolDiff(params: {
 	pciNics: PciNic[];
@@ -286,7 +382,7 @@ function computePoolDiff(params: {
 	if (blocked.length > 0) {
 		return {
 			valid: false,
-			error: `所选网卡包含受保护管理口（${Array.from(new Set(blocked)).join(', ')}），禁止交给数据面`,
+			error: `所选网卡包含系统保护的管理网卡（${Array.from(new Set(blocked)).join(', ')}），不可接管为业务网卡`,
 			addPcis: [],
 			keepPcis: [],
 			removePcis: [],
@@ -335,7 +431,7 @@ function buildPoolPreviewText(params: {
 			stanzasByPci: stanzas,
 			removeSubinterfaces: false,
 		});
-		parts.push(`# 新增入池接口段（仅写入干净 no shutdown，不写任何 L3/DHCP）: ${params.addPcis.join(', ')}\n${merged.preview.trimEnd()}`);
+		parts.push(`# 新增接管接口配置（不写入 IP/DHCP）: ${params.addPcis.join(', ')}\n${merged.preview.trimEnd()}`);
 	}
 	if (params.removePcis.length > 0) {
 		const stripped = removeStartupInterfaceStanzas({ existingContent: existing, pcis: params.removePcis });
@@ -344,13 +440,13 @@ function buildPoolPreviewText(params: {
 			.map((o) => `#   [占用] ${o.ifname} (${o.pci}): ${o.reasons.join('；')}`);
 		parts.push(
 			[
-				`# 移出并退回 OS（清除口级及子接口配置，并从 startup-config 移除）: ${params.removePcis.join(', ')}`,
+				`# 退回操作系统并清理以下接口配置（含子接口）: ${params.removePcis.join(', ')}`,
 				...occLines,
-				stripped.preview.trimEnd() || '# (startup 中无匹配接口段)',
+				stripped.preview.trimEnd() || '# (无匹配接口配置)',
 			].join('\n'),
 		);
 	}
-	if (parts.length === 0) return '# 当前业务网卡池与目标集合完全一致，无配置变更。\n';
+	if (parts.length === 0) return '# 当前业务网卡无配置变更。\n';
 	return parts.join('\n\n') + '\n';
 }
 
@@ -358,16 +454,16 @@ function buildPoolWarnings(targetCount: number, hasInUseRemovals: boolean): stri
 	const warnings: string[] = [];
 	if (targetCount >= POOL_SOFT_WARN_THRESHOLD) {
 		warnings.push(
-			`当前目标业务口数量已达 ${targetCount} 块（≥ ${POOL_SOFT_WARN_THRESHOLD} 块），请核对 DPDK 大页内存与 VPP worker 核数配置是否充足。`,
+			`当前接管业务网卡数量已达 ${targetCount} 块（≥ ${POOL_SOFT_WARN_THRESHOLD} 块），请确认宿主机内存与转发处理资源充足。`,
 		);
 	}
 	if (targetCount === 0) {
 		warnings.push(
-			'目标业务口池为空：将释放全部业务口并退回 OS 内核，数据面当前无业务口。此操作不同于「恢复出厂设置」，会保留 registervr.conf 设备身份与管理面配置。',
+			'当前未保留任何业务网卡：提交后将释放全部业务网卡并退回操作系统；不同于「恢复出厂设置」，设备注册身份与管理口配置将保留。',
 		);
 	}
 	if (hasInUseRemovals) {
-		warnings.push('待移除接口命中活跃业务配置或控制器 .bak 引用；如需强行移除，必须显式勾选风险确认。');
+		warnings.push('待退回的业务网卡存在活跃业务配置或控制器引用，如需强制退回，请先勾选风险确认。');
 	}
 	return warnings;
 }
@@ -437,11 +533,15 @@ export async function previewNicPoolApply(params: {
 	});
 	if (!diff.valid) return emptyFail(diff.error || '目标业务口非法');
 
-	const probePcis = Array.from(new Set([...diff.addPcis, ...diff.removePcis, ...mgmtCtx.protectedMgmtPcis]));
+	const probePcis = Array.from(
+		new Set([...diff.addPcis, ...diff.keepPcis, ...diff.removePcis, ...mgmtCtx.protectedMgmtPcis]),
+	);
 	const probeFn = params.deps?.probeVppBoundFn ?? probeVppBound;
 	const boundProbe = probePcis.length > 0 ? await probeFn(params.paths, probePcis, pciNics) : { probes: [] };
-	const addProbes = boundProbe.probes.filter((p) => diff.addPcis.includes(p.pci));
-	const addNeedsRestart = diff.addPcis.length > 0 ? requiresRestartToEnterVpp(addProbes) : false;
+	const unmountedKeepPcis = findUnmountedKeepPcis(diff.keepPcis, boundProbe.probes);
+	const effectiveAddPcis = Array.from(new Set([...diff.addPcis, ...unmountedKeepPcis]));
+	const addProbes = boundProbe.probes.filter((p) => effectiveAddPcis.includes(p.pci));
+	const addNeedsRestart = effectiveAddPcis.length > 0 ? requiresRestartToEnterVpp(addProbes) : false;
 	const removeNeedsRestart = removeNeedsVbrasRestart(
 		diff.removePcis,
 		boundProbe.probes,
@@ -454,16 +554,16 @@ export async function previewNicPoolApply(params: {
 	const hasInUse = occupations.some((o) => o.in_use);
 	const configContent = buildPoolPreviewText({
 		paths: params.paths,
-		addPcis: diff.addPcis,
+		addPcis: effectiveAddPcis,
 		removePcis: diff.removePcis,
 		occupations,
 	});
 	const warnings = buildPoolWarnings(targetPcis.length, hasInUse);
 	const noteParts: string[] = [];
-	if (diff.addPcis.length) noteParts.push(`新增 ${diff.addPcis.length} 块`);
-	if (diff.removePcis.length) noteParts.push(`移出并退回 OS ${diff.removePcis.length} 块`);
-	if (diff.addPcis.length === 0 && diff.removePcis.length === 0) noteParts.push('无变更');
-	noteParts.push(needsRestart ? '需短中断重启 VBRAS' : '免重启热更新');
+	if (effectiveAddPcis.length) noteParts.push(`新增接管 ${effectiveAddPcis.length} 块`);
+	if (diff.removePcis.length) noteParts.push(`退回操作系统 ${diff.removePcis.length} 块`);
+	if (effectiveAddPcis.length === 0 && diff.removePcis.length === 0) noteParts.push('无变更');
+	noteParts.push(needsRestart ? '需短暂重启数据转发服务' : '无需重启服务');
 
 	return {
 		ok: true,
@@ -576,14 +676,14 @@ export async function runNicPoolApply(params: {
 			remove_pcis: removePcis,
 			in_use_blocked: true,
 			occupations,
-			error: `待移除业务口存在活跃配置或控制器引用（${summary}），请勾选风险确认后再强制清理移除`,
+			error: `待退回的业务网卡存在活跃配置或控制器引用（${summary}），请勾选风险确认后再强制清理并退回`,
 		};
 	}
 	if (hasInUse && params.forceCleanInUse === true) {
 		logs.push('用户已确认风险：将强制清理待移除接口及其子接口的活跃配置并退回 OS。');
 	}
 
-	const probePcis = Array.from(new Set([...addPcis, ...removePcis, ...mgmtCtx.protectedMgmtPcis]));
+	const probePcis = Array.from(new Set([...addPcis, ...keepPcis, ...removePcis, ...mgmtCtx.protectedMgmtPcis]));
 	const probeFn = params.deps?.probeVppBoundFn ?? probeVppBound;
 	const boundProbe = probePcis.length > 0 ? await probeFn(params.paths, probePcis, pciNics) : { probes: [] };
 	for (const p of boundProbe.probes) {
@@ -595,10 +695,14 @@ export async function runNicPoolApply(params: {
 		const mgmtWarn = mgmtVppBoundWarning(mp, boundProbe.probes);
 		if (mgmtWarn) logs.push(mgmtWarn);
 	}
-	const addProbes = boundProbe.probes.filter((p) => addPcis.includes(p.pci));
-	const addNeedsRestart = addPcis.length > 0 ? requiresRestartToEnterVpp(addProbes) : false;
+	const unmountedKeepPcis = findUnmountedKeepPcis(keepPcis, boundProbe.probes);
+	if (unmountedKeepPcis.length > 0) {
+		logs.push(`检测到已登记但未进入数据转发面的网卡，将一并重新接管：${unmountedKeepPcis.join(', ')}`);
+	}
+	const effectiveAddPcis = Array.from(new Set([...addPcis, ...unmountedKeepPcis]));
+	const addProbes = boundProbe.probes.filter((p) => effectiveAddPcis.includes(p.pci));
+	let addNeedsRestart = effectiveAddPcis.length > 0 ? requiresRestartToEnterVpp(addProbes) : false;
 	const removeNeedsRestart = removeNeedsVbrasRestart(removePcis, boundProbe.probes, readDrv);
-	const needRestart = addNeedsRestart || removeNeedsRestart;
 
 	const clearClishFn = params.deps?.clearClishFn ?? clearClishInterfacesForPcis;
 	const prepareLinksFn = params.deps?.prepareOsLinksFn ?? prepareOsLinkStates;
@@ -611,6 +715,7 @@ export async function runNicPoolApply(params: {
 	const suppressIpsFn = params.deps?.suppressIpsFn ?? suppressUnappliedInterfaceIps;
 	const buildSnapshotFn = params.deps?.buildSnapshotFn ?? buildNicRolesSnapshot;
 	const pokeMonFn = params.deps?.pokeMonitoringFn ?? pokeMonitoringAgent;
+	const syncDpdkFn = params.deps?.syncDpdkWhitelistFn ?? syncVbrasStartupDpdkWhitelist;
 
 	// 1. 清理待移除口（含子接口），绝不触碰 keepPcis
 	if (removePcis.length > 0) {
@@ -624,9 +729,9 @@ export async function runNicPoolApply(params: {
 		logs.push(`已从 startup-config 移除接口段（含子接口）: ${stripped.removedNames.join(', ') || '无匹配'}`);
 	}
 
-	// 2. 仅 flush/down 新增入池的 OS 口，绝不触碰 keepPcis 或管理口
-	if (addPcis.length > 0) {
-		prepareLinksFn({ pciNics, addPcis, logs });
+	// 2. 仅 flush/down 新增或待自愈的 OS 口，绝不触碰已正常在 VPP 的 keepPcis 或管理口
+	if (effectiveAddPcis.length > 0) {
+		prepareLinksFn({ pciNics, addPcis: effectiveAddPcis, logs });
 	}
 
 	// 3. 落盘精简 state.json 并删除废弃字段
@@ -644,15 +749,22 @@ export async function runNicPoolApply(params: {
 	}
 	saveState(params.paths, nextState);
 
-	// 4. 合并写入新增口的干净 startup-config 段（static: 仅 no shutdown）
-	if (addPcis.length > 0) {
+	// 4. 合并写入新增/自愈口的干净 startup-config 段（static: 仅 no shutdown）
+	if (effectiveAddPcis.length > 0) {
 		const merged = mergeCleanStartupForPcis({
 			paths: params.paths,
-			pcis: addPcis,
+			pcis: effectiveAddPcis,
 			removeSubinterfaces: false,
 		});
 		logs.push(`已合并新增接口段到 startup-config（替换/新增: ${merged.replacedNames.join(', ') || '新增'}）`);
 	}
+
+	// 4b. 同步 /etc/vbras/startup.conf 的 dpdk 白名单（确保 VPP 重启时按 targetPcis 精确接管或写入 no-pci）
+	const dpdkSync = syncDpdkFn(params.paths, targetPcis, logs);
+	if (dpdkSync.changed && effectiveAddPcis.length > 0) {
+		addNeedsRestart = true;
+	}
+	const needRestart = addNeedsRestart || removeNeedsRestart;
 
 	const identityAfter = readNicIdentity(nextState);
 	let snapshot = await buildSnapshotFn({
@@ -711,7 +823,7 @@ export async function runNicPoolApply(params: {
 				ok: false,
 				logs,
 				attach_pci: targetPcis,
-				add_pcis: addPcis,
+				add_pcis: effectiveAddPcis,
 				remove_pcis: removePcis,
 				error: restarted.error || 'VBRAS 启动失败 (Socket超时)',
 				requires_vbras_restart: true,
@@ -720,11 +832,11 @@ export async function runNicPoolApply(params: {
 				vpp_bound: boundProbe.probes,
 			};
 		}
-		if (addPcis.length > 0) {
+		if (effectiveAddPcis.length > 0) {
 			await suppressIpsFn({
 				paths: params.paths,
 				lastApply: nextState.last_apply,
-				pcis: addPcis,
+				pcis: effectiveAddPcis,
 				logs,
 				phase: 'after-restart',
 				allVsw: false,
@@ -738,7 +850,7 @@ export async function runNicPoolApply(params: {
 				ok: false,
 				logs,
 				attach_pci: targetPcis,
-				add_pcis: addPcis,
+				add_pcis: effectiveAddPcis,
 				remove_pcis: removePcis,
 				error: restarted.error || 'VBRAS 启动失败 (Socket超时)',
 				requires_vbras_restart: true,
@@ -746,16 +858,16 @@ export async function runNicPoolApply(params: {
 				vpp_bound: boundProbe.probes,
 			};
 		}
-		// 仅抑制新增口（addPcis），严禁按 last_apply 清扫 keepPcis 上 SDNC 下发的地址
+		// 仅抑制新增/自愈口（effectiveAddPcis），严禁按 last_apply 清扫已正常在 VPP 的 keepPcis 上 SDNC 下发的地址
 		await suppressIpsFn({
 			paths: params.paths,
 			lastApply: nextState.last_apply,
-			pcis: addPcis,
+			pcis: effectiveAddPcis,
 			logs,
 			phase: 'after-restart',
 			allVsw: false,
 		});
-	} else if (addPcis.length > 0) {
+	} else if (effectiveAddPcis.length > 0) {
 		logs.push('已跳过 VBRAS 重启（P1：新增口已在 VPP 数据面且不在 OS）');
 		const frrCheck = await ensureFrrFn(logs);
 		if (!frrCheck.ok) {
@@ -763,7 +875,7 @@ export async function runNicPoolApply(params: {
 				ok: false,
 				logs,
 				attach_pci: targetPcis,
-				add_pcis: addPcis,
+				add_pcis: effectiveAddPcis,
 				remove_pcis: removePcis,
 				error: frrCheck.error || 'FRR 服务未就绪（vtysh 不可用）',
 				requires_vbras_restart: false,
@@ -773,8 +885,58 @@ export async function runNicPoolApply(params: {
 		}
 	}
 
-	// 6. 为新增入池口通过 clish 对齐干净 running-config（免重启场景必需；重启后对齐 admin up）
-	for (const pci of addPcis) {
+	// 5b. 校验新增/自愈口是否真正进入了 VPP 数据面，未进入则自动回滚登记状态，杜绝假成功
+	if (effectiveAddPcis.length > 0) {
+		const pciNicsAfterStart = listFn({ rolesConf: readNicRolesConf(params.paths) });
+		const postProbe = await probeFn(params.paths, effectiveAddPcis, pciNicsAfterStart);
+		const failedAddPcis = effectiveAddPcis.filter((pci) => {
+			const hit = postProbe.probes.find((p) => p.pci === pci);
+			return !hit || (!hit.in_dataplane && hit.driver.toLowerCase() !== 'vfio-pci');
+		});
+		if (failedAddPcis.length > 0) {
+			logs.push(`接管校验失败：以下网卡仍未进入数据转发面，开始自动回滚：${failedAddPcis.join(', ')}`);
+			const failedSet = new Set(failedAddPcis);
+			const rolledBackTargets = targetPcis.filter((p) => !failedSet.has(p));
+			const rbState = loadState(params.paths) as Record<string, unknown>;
+			rbState.os_nic_attach_pci = rolledBackTargets;
+			rbState.os_nic_attach = pciNicsAfterStart
+				.filter((d) => rolledBackTargets.includes(d.pci))
+				.flatMap((d) => d.ifnames);
+			saveState(params.paths, rbState);
+			syncDpdkFn(params.paths, rolledBackTargets, logs);
+			const existingStartup = readStartupConfigFile(params.paths.vbrasCliStartupConf);
+			const strippedRb = removeStartupInterfaceStanzas({ existingContent: existingStartup, pcis: failedAddPcis });
+			writeStartupConfigFile(params.paths.vbrasCliStartupConf, strippedRb.content);
+			try {
+				const rbSnapshot = await buildSnapshotFn({
+					pcis: pciNicsAfterStart.map((x) => x.pci),
+					attachPci: rolledBackTargets,
+					identity: readNicIdentity(rbState),
+					existing: readNicRolesConf(params.paths),
+					pciDetails: pciNicsAfterStart,
+					paths: params.paths,
+				});
+				writeNicRolesConf(params.paths, rbSnapshot as any);
+			} catch {
+				/* ignore */
+			}
+			return {
+				ok: false,
+				logs,
+				attach_pci: rolledBackTargets,
+				add_pcis: effectiveAddPcis.filter((p) => !failedSet.has(p)),
+				remove_pcis: removePcis,
+				error: `以下业务网卡未能成功接管到数据转发面（${failedAddPcis.join(', ')}），已自动回滚登记状态，请检查网卡驱动与转发服务日志`,
+				requires_vbras_restart: needRestart,
+				vbras_restarted: vbrasRestarted,
+				rebind_failed: rebindFailed,
+				vpp_bound: postProbe.probes,
+			};
+		}
+	}
+
+	// 6. 为新增/自愈口通过 clish 对齐干净 running-config（免重启场景必需；重启后对齐 admin up）
+	for (const pci of effectiveAddPcis) {
 		let ifname = '';
 		try {
 			ifname = pciToVppCliIfname(pci);
@@ -786,7 +948,7 @@ export async function runNicPoolApply(params: {
 					ok: false,
 					logs,
 					attach_pci: targetPcis,
-					add_pcis: addPcis,
+					add_pcis: effectiveAddPcis,
 					remove_pcis: removePcis,
 					error: `startup 已更新，但无法解析 ${pci} 的 VPP 接口名，未能热加到 running：${msg}`,
 					requires_vbras_restart: needRestart,
@@ -807,7 +969,7 @@ export async function runNicPoolApply(params: {
 				ok: false,
 				logs,
 				attach_pci: targetPcis,
-				add_pcis: addPcis,
+				add_pcis: effectiveAddPcis,
 				remove_pcis: removePcis,
 				error: `startup 已更新，但 clish 热加 running 失败（${ifname}）：${msg}`,
 				requires_vbras_restart: needRestart,
@@ -925,6 +1087,8 @@ export type FactoryResetDeps = {
 	ipLinkSet?: typeof ipLinkSet;
 	buildNicRolesSnapshot?: typeof buildNicRolesSnapshot;
 	applyAgentCacheClear?: typeof applyAgentCacheClear;
+	syncDpdkWhitelistFn?: typeof syncVbrasStartupDpdkWhitelist;
+	waitForKonfdReady?: typeof waitForKonfdReady;
 	sleepMs?: (ms: number) => Promise<void>;
 };
 
@@ -969,6 +1133,7 @@ export async function runFactoryReset(params: {
 	const ipLinkSetFn = params.deps?.ipLinkSet ?? ipLinkSet;
 	const buildSnapshotFn = params.deps?.buildNicRolesSnapshot ?? buildNicRolesSnapshot;
 	const cacheClearFn = params.deps?.applyAgentCacheClear ?? applyAgentCacheClear;
+	const syncDpdkFn = params.deps?.syncDpdkWhitelistFn ?? syncVbrasStartupDpdkWhitelist;
 	const sleepFn = params.deps?.sleepMs ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
 	logs.push('【恢复出厂设置】危险操作：清业务口池与 clish startup，重启 VBRAS，并重置 FRR（frr.conf）。');
@@ -1040,6 +1205,7 @@ export async function runFactoryReset(params: {
 		logs.push('已清空 last_apply');
 	}
 	saveState(params.paths, nextState);
+	syncDpdkFn(params.paths, [], logs);
 	logs.push('已清空业务口池、NAT 出接口与管理口绑定（mgmt_pci / control_plane_pci 已清空，下次打开页面将重新标定；nics_initialized=false）');
 
 	const nonMgmtPcis = pcis.filter((p) => p && !protectedMgmtSet.has(p));
@@ -1141,6 +1307,11 @@ export async function runFactoryReset(params: {
 				return_to_os: returnToOs,
 				rebind_failed: rebindFailed,
 			};
+		}
+		const konfdWaitFn =
+			params.deps?.waitForKonfdReady ?? (params.deps?.ensureFrrActive ? undefined : waitForKonfdReady);
+		if (konfdWaitFn) {
+			await konfdWaitFn(logs);
 		}
 	}
 

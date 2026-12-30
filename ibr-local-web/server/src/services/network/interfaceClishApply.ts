@@ -199,9 +199,13 @@ export async function applyCleanPhysicalInterfaceViaClish(
 	paths: Paths,
 	params: { ifname: string; mode: 'static' | 'dhcp' },
 ): Promise<ClishResult> {
-	const cmds = buildCleanInterfaceClishCmds(params);
-	const res = await runClishChain(paths, cmds, 20000);
+	const applyCmds: string[] = [clishInterfaceContext(params.ifname)];
+	if (params.mode === 'dhcp') applyCmds.push('ip address dhcp');
+	applyCmds.push('no shutdown');
+	const res = await runClishChain(paths, applyCmds, 20000);
 	throwIfClishFailed(`接口 ${params.ifname} 热加`, res);
+	const saveRes = await runClishChain(paths, ['do save'], 20000);
+	throwIfClishFailed(`接口 ${params.ifname} 保存`, saveRes);
 	return res;
 }
 

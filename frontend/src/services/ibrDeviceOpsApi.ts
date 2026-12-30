@@ -72,14 +72,18 @@ export type IbrDeviceStatusResp = {
 	mgmt_pci_locked?: boolean;
 	control_plane_pci?: string | null;
 	mgmt_route_pcis?: string[] | null;
+	session_mgmt_pcis?: string[] | null;
+	session_local_ip?: string | null;
 	protected_mgmt_pcis?: string[] | null;
 	mgmt_separated?: boolean;
 	reported_management_ip?: string | null;
 	nics_initialized?: boolean;
 	os_nic_attach_pci?: string[] | null;
+	os_nic_state?: Record<string, { ipv4?: string; state?: string }>;
 	net_overview?: {
 		mgmt?: IbrDeviceNetEntry;
 		control_plane?: IbrDeviceNetEntry | null;
+		session_access?: IbrDeviceNetEntry[];
 		dataplane?: IbrDeviceNetEntry[];
 	};
 	net_init_ok?: boolean;

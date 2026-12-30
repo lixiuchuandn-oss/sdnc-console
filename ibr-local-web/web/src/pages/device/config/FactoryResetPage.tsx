@@ -51,7 +51,7 @@ export function FactoryResetPage() {
 							type="error"
 							showIcon
 							message="设备将恢复到初始状态，本地配置全部清空"
-							description="业务网卡接管、口地址、路由策略与管理口绑定（mgmt_pci）都会清掉（非管理口退回操作系统）；绑定释放后需改用目标管理 IP 打开 :3000 并完成网卡初始化才会重新锁定新管理口。设备身份（含 UUID）会清空并重新生成，再次注册时控制器会将其视为新设备。"
+							description="已接管的业务网卡、网口地址与路由策略都会清空（非管理网卡退回操作系统）。设备身份（含 UUID）会清空并重新生成，再次注册时控制器会将其视为新设备。若仅需释放单块业务网卡，无需恢复出厂，请前往「业务网卡」对该网卡执行「退回操作系统」。"
 						/>
 					</Card>
 				</ContentBlock>
@@ -116,7 +116,7 @@ export function FactoryResetPage() {
 													navigate('/device/nics');
 													return;
 												}
-												message.success('已恢复出厂设置，管理口绑定已释放；如需切换管理口，请改用目标管理 IP 打开页面后再接管业务网卡');
+												message.success('已恢复出厂设置');
 												navigate('/device/nics');
 											} catch (e) {
 												setError(e instanceof Error ? e.message : '出厂恢复失败');

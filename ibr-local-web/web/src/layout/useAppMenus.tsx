@@ -113,9 +113,10 @@ export function useAppNavSections(domain: AppDomain): NavSection[] {
 			},
 			{
 				key: 'sub-nics',
-				title: '业务网卡',
+				title: '网卡配置',
 				items: [
-					{ key: '/device/nics', label: '业务网卡管理', icon: <ApiOutlined /> },
+					{ key: '/device/mgmt-nics', label: '管理网卡', icon: <SafetyOutlined /> },
+					{ key: '/device/nics', label: '业务网卡', icon: <ApiOutlined /> },
 					...(import.meta.env.VITE_HIDE_SET_IP === 'true'
 						? []
 						: [{ key: '/device/ip', label: '设置网口IP', icon: <LaptopOutlined /> }]),
@@ -123,6 +124,7 @@ export function useAppNavSections(domain: AppDomain): NavSection[] {
 			},
 			{
 				key: 'sub-factory',
+				title: '系统初始化',
 				items: [{ key: '/device/factory-reset', label: '恢复出厂设置', icon: <ControlOutlined /> }],
 			},
 			{

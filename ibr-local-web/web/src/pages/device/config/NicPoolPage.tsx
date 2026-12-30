@@ -1,4 +1,17 @@
-import { Alert, App as AntApp, Button, Checkbox, Modal, Space, Spin, Table, Tag, Typography } from 'antd';
+import { ReloadOutlined } from '@ant-design/icons';
+import {
+	Alert,
+	App as AntApp,
+	Button,
+	Checkbox,
+	Collapse,
+	Modal,
+	Space,
+	Spin,
+	Table,
+	Tag,
+	Typography,
+} from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../../../api/client';
@@ -8,13 +21,21 @@ import { ContentBlock } from '../../../components/ContentBlock';
 import { PageHeader } from '../../../components/PageHeader';
 import { PageStack } from '../../../components/PageStack';
 import {
+	buildProtectedMgmtEntries,
 	findNicRoleByPci,
-	formatPciNicSelectLabel,
 	pciToVbrasIfname,
 	resolveProtectedMgmtPcis,
 	type NicRoleRowLike,
 	type PciNicBrief,
 } from './nicRoleResolve';
+
+type DataplaneOverviewEntry = {
+	pci?: string;
+	name?: string;
+	ip?: string;
+	rate?: string;
+	link?: { speed_grade?: string };
+};
 
 type StatusResp = {
 	pci_nics: PciNicBrief[];
@@ -22,10 +43,16 @@ type StatusResp = {
 	mgmt_pci_locked?: boolean;
 	control_plane_pci?: string | null;
 	mgmt_route_pcis?: string[] | null;
+	session_mgmt_pcis?: string[] | null;
+	session_local_ip?: string | null;
 	protected_mgmt_pcis?: string[] | null;
 	mgmt_separated?: boolean;
 	reported_management_ip?: string | null;
 	os_nic_attach_pci?: string[] | null;
+	os_nic_state?: Record<string, { ipv4?: string; state?: string }>;
+	net_overview?: {
+		dataplane?: DataplaneOverviewEntry[];
+	};
 	nics_initialized?: boolean;
 	nic_roles?: { roles?: NicRoleRowLike[] } | null;
 };
@@ -60,40 +87,62 @@ type PoolPreviewResp = {
 
 type NicTableRow = {
 	pci: string;
-	displayIfname: string;
 	osIfname: string;
-	vppIfname: string;
+	ifname: string;
 	mac: string;
-	driver: string;
-	currentlyAttached: boolean;
-	currentlyVfio: boolean;
+	osIp: string;
+	currentIp: string;
+	rate: string;
+	needsCleanup: boolean;
 };
 
+type ModalAction =
+	| { kind: 'add'; addRows: NicTableRow[] }
+	| { kind: 'remove'; targetRow: NicTableRow }
+	| { kind: 'cleanup'; targetRow: NicTableRow };
+
 const POOL_SOFT_WARN_THRESHOLD = 8;
+
+function firstNonEmpty(xs: Array<string | undefined | null>): string {
+	for (const x of xs) {
+		const s = String(x ?? '').trim();
+		if (s && s !== '-') return s;
+	}
+	return '';
+}
 
 export function NicPoolPage() {
 	const { message } = AntApp.useApp();
 	const [loading, setLoading] = useState(true);
+	const [refreshing, setRefreshing] = useState(false);
 	const [previewing, setPreviewing] = useState(false);
+	const [previewTriggerPci, setPreviewTriggerPci] = useState<string | null>(null);
+	const [previewMode, setPreviewMode] = useState<'add' | 'remove' | 'cleanup' | null>(null);
 	const [applying, setApplying] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [status, setStatus] = useState<StatusResp | null>(null);
-	const [selectedPcis, setSelectedPcis] = useState<string[]>([]);
+	const [selectedAddPcis, setSelectedAddPcis] = useState<string[]>([]);
 	const [previewOpen, setPreviewOpen] = useState(false);
 	const [preview, setPreview] = useState<PoolPreviewResp | null>(null);
+	const [modalAction, setModalAction] = useState<ModalAction | null>(null);
 	const [forceConfirm, setForceConfirm] = useState(false);
 
 	const applyStatus = useCallback((data: StatusResp) => {
 		setStatus(data);
-		const attach = Array.isArray(data.os_nic_attach_pci)
-			? data.os_nic_attach_pci.map((x) => String(x).trim()).filter(Boolean)
-			: [];
-		setSelectedPcis(attach);
+		setSelectedAddPcis([]);
 	}, []);
 
 	const reload = useCallback(async () => {
-		const { data } = await api.get<StatusResp>('/status');
-		applyStatus(data);
+		setRefreshing(true);
+		setError(null);
+		try {
+			const { data } = await api.get<StatusResp>('/status');
+			applyStatus(data);
+		} catch (e) {
+			setError(e instanceof Error ? e.message : '加载失败');
+		} finally {
+			setRefreshing(false);
+		}
 	}, [applyStatus]);
 
 	useEffect(() => {
@@ -117,6 +166,8 @@ export function NicPoolPage() {
 
 	const mgmtPci = status?.mgmt_pci ?? null;
 	const controlPlanePci = status?.control_plane_pci ?? null;
+	const roles = status?.nic_roles?.roles ?? [];
+
 	const protectedMgmtPcis = useMemo(
 		() =>
 			resolveProtectedMgmtPcis({
@@ -127,87 +178,135 @@ export function NicPoolPage() {
 		[mgmtPci, controlPlanePci, status?.protected_mgmt_pcis],
 	);
 	const protectedSet = useMemo(() => new Set(protectedMgmtPcis), [protectedMgmtPcis]);
-	const routeProtectedExtraPcis = useMemo(
-		() =>
-			(Array.isArray(status?.mgmt_route_pcis) ? status.mgmt_route_pcis : []).filter(
-				(p) => Boolean(p) && p !== mgmtPci && p !== controlPlanePci,
-			),
-		[status?.mgmt_route_pcis, mgmtPci, controlPlanePci],
-	);
-	const roles = status?.nic_roles?.roles ?? [];
+	const protectedEntries = useMemo(() => buildProtectedMgmtEntries(status), [status]);
 
-	const labelForPci = useCallback(
-		(pci: string | null | undefined) => {
-			const p = String(pci ?? '').trim();
-			if (!p) return '-';
-			const nic = (status?.pci_nics ?? []).find((x) => String(x.pci ?? '').trim() === p);
-			return formatPciNicSelectLabel(nic ?? { pci: p }, findNicRoleByPci(roles, p));
-		},
-		[status, roles],
-	);
-
-	const currentAttachSet = useMemo(
-		() =>
-			new Set(
-				(status?.os_nic_attach_pci ?? []).map((x) => String(x).trim()).filter(Boolean),
-			),
+	const currentAttachList = useMemo(
+		() => (status?.os_nic_attach_pci ?? []).map((x) => String(x).trim()).filter(Boolean),
 		[status?.os_nic_attach_pci],
 	);
+	const currentAttachSet = useMemo(() => new Set(currentAttachList), [currentAttachList]);
 
-	const candidateRows = useMemo<NicTableRow[]>(() => {
-		const out: NicTableRow[] = [];
+	const dataplaneByPci = useMemo(() => {
+		const map = new Map<string, DataplaneOverviewEntry>();
+		for (const item of status?.net_overview?.dataplane ?? []) {
+			const pci = String(item?.pci ?? '').trim();
+			if (pci) map.set(pci, item);
+		}
+		return map;
+	}, [status?.net_overview?.dataplane]);
+
+	const currentAccessEntries = protectedEntries.filter((e) => e.isCurrentAccessOnly);
+	const mgmtEntry = protectedEntries.find((e) => e.isMgmt);
+
+	const { attachedRows, availableRows } = useMemo(() => {
+		const attached: NicTableRow[] = [];
+		const available: NicTableRow[] = [];
+		const seen = new Set<string>();
+
+		const toRow = (pci: string, nic?: PciNicBrief): NicTableRow => {
+			const role = findNicRoleByPci(roles, pci);
+			const dp = dataplaneByPci.get(pci);
+			const osIfname = Array.isArray(nic?.ifnames) ? nic.ifnames.filter(Boolean).join(', ') : '';
+			const ifname =
+				String(dp?.name ?? '').trim() ||
+				String(nic?.vpp_ifname ?? '').trim() ||
+				String(role?.vbras?.name ?? '').trim() ||
+				pciToVbrasIfname(pci) ||
+				osIfname ||
+				pci;
+			const mac = firstNonEmpty([...(nic?.macs ?? []), role?.mac]) || '-';
+			const driver = String(nic?.driver ?? '').trim().toLowerCase();
+			const firstOsIf = Array.isArray(nic?.ifnames) ? String(nic.ifnames[0] ?? '').trim() : '';
+			const osIp = firstOsIf ? String(status?.os_nic_state?.[firstOsIf]?.ipv4 ?? '').trim() : '';
+			const rawIp = String(dp?.ip ?? '').trim();
+			const currentIp = rawIp && rawIp !== '-' ? rawIp : '';
+			const rawRate =
+				(dp?.link?.speed_grade && dp.link.speed_grade !== 'unknown' ? dp.link.speed_grade : '') ||
+				(dp?.rate && dp.rate !== '-' && dp.rate !== 'unknown' ? dp.rate : '');
+			return {
+				pci,
+				osIfname: osIfname || '-',
+				ifname: ifname || '-',
+				mac,
+				osIp,
+				currentIp,
+				rate: rawRate,
+				needsCleanup: driver === 'vfio-pci',
+			};
+		};
+
 		for (const n of status?.pci_nics ?? []) {
 			const pci = String(n?.pci ?? '').trim();
-			if (!pci || protectedSet.has(pci)) continue;
-			const role = findNicRoleByPci(roles, pci);
-			const osIfname = Array.isArray(n.ifnames) ? n.ifnames.filter(Boolean).join(', ') : '';
-			const vppIfname =
-				String(n.vpp_ifname ?? '').trim() ||
-				String(role?.vbras?.name ?? '').trim() ||
-				pciToVbrasIfname(pci);
-			const mac =
-				(Array.isArray(n.macs) ? n.macs.find((m) => m && m !== '-') : '') ||
-				(role?.mac && role.mac !== '-' ? role.mac : '') ||
-				'-';
-			const driver = String(n.driver ?? '').trim() || '-';
-			const currentlyVfio = driver.toLowerCase() === 'vfio-pci';
-			out.push({
-				pci,
-				displayIfname: vppIfname || osIfname || pci,
-				osIfname: osIfname || '-',
-				vppIfname: vppIfname || '-',
-				mac,
-				driver,
-				currentlyAttached: currentAttachSet.has(pci),
-				currentlyVfio,
-			});
+			if (!pci || protectedSet.has(pci) || seen.has(pci)) continue;
+			seen.add(pci);
+			const row = toRow(pci, n);
+			if (currentAttachSet.has(pci)) attached.push(row);
+			else available.push(row);
 		}
-		return out;
-	}, [status?.pci_nics, protectedSet, roles, currentAttachSet]);
+		for (const pci of currentAttachList) {
+			if (!pci || protectedSet.has(pci) || seen.has(pci)) continue;
+			seen.add(pci);
+			attached.push(toRow(pci));
+		}
+		return { attachedRows: attached, availableRows: available };
+	}, [
+		status?.pci_nics,
+		status?.os_nic_state,
+		protectedSet,
+		currentAttachSet,
+		currentAttachList,
+		roles,
+		dataplaneByPci,
+	]);
 
-	const openPreview = async () => {
+	const openPreview = async (targetPcis: string[], action: ModalAction, triggerPci?: string) => {
 		setPreviewing(true);
+		setPreviewMode(action.kind);
+		setPreviewTriggerPci(triggerPci ?? null);
 		setError(null);
 		setForceConfirm(false);
 		try {
 			const { data } = await api.post<PoolPreviewResp>('/nics/pool/preview', {
-				target_pcis: selectedPcis,
+				target_pcis: targetPcis,
 			});
 			if (!data?.ok) throw new Error(data?.error || '预览失败');
 			setPreview(data);
+			setModalAction(action);
 			setPreviewOpen(true);
 		} catch (e) {
 			const err = e as { response?: { data?: { error?: string } }; message?: string };
-			setError(err?.response?.data?.error || err?.message || '预览失败');
+			const msg = err?.response?.data?.error || err?.message || '预览失败';
+			setError(msg);
+			message.error(msg);
 		} finally {
 			setPreviewing(false);
+			setPreviewMode(null);
+			setPreviewTriggerPci(null);
 		}
 	};
 
-	const columns: ColumnsType<NicTableRow> = [
+	const openAddPreview = () => {
+		const addRows = availableRows.filter((r) => selectedAddPcis.includes(r.pci));
+		if (addRows.length === 0) return;
+		const nextTargets = Array.from(new Set([...currentAttachList, ...addRows.map((r) => r.pci)]));
+		void openPreview(nextTargets, { kind: 'add', addRows });
+	};
+
+	const openRemovePreview = (row: NicTableRow) => {
+		const nextTargets = currentAttachList.filter((p) => p !== row.pci);
+		void openPreview(nextTargets, { kind: 'remove', targetRow: row }, row.pci);
+	};
+
+	const openCleanupPreview = (row: NicTableRow) => {
+		void openPreview(currentAttachList, { kind: 'cleanup', targetRow: row }, row.pci);
+	};
+
+	const hasAnyCleanupRow = availableRows.some((r) => r.needsCleanup);
+
+	const attachedColumns: ColumnsType<NicTableRow> = [
 		{
-			title: 'VPP 接口名',
-			dataIndex: 'vppIfname',
+			title: '接口名',
+			dataIndex: 'ifname',
 			render: (v: string) => <Typography.Text code>{v}</Typography.Text>,
 		},
 		{
@@ -216,40 +315,125 @@ export function NicPoolPage() {
 			render: (v: string) => <span className="app-ui-mono">{v}</span>,
 		},
 		{
-			title: '内核网口',
-			dataIndex: 'osIfname',
-			render: (v: string) => <span className="app-ui-mono">{v}</span>,
-		},
-		{
-			title: 'MAC',
+			title: 'MAC 地址',
 			dataIndex: 'mac',
 			render: (v: string) => <span className="app-ui-mono">{v}</span>,
 		},
 		{
-			title: '驱动',
-			dataIndex: 'driver',
-			render: (drv: string) => (
-				<Tag color={drv.toLowerCase() === 'vfio-pci' ? 'blue' : 'default'}>{drv}</Tag>
+			title: '当前地址',
+			dataIndex: 'currentIp',
+			render: (v: string) =>
+				v ? (
+					<span className="app-ui-mono">{v}</span>
+				) : (
+					<Typography.Text type="secondary">未配置</Typography.Text>
+				),
+		},
+		{
+			title: '状态',
+			key: 'state',
+			render: (_, row) => (
+				<Space size={4} wrap>
+					<Tag color="success" style={{ marginInlineEnd: 0 }}>
+						已接管
+					</Tag>
+					{row.rate ? <Tag style={{ marginInlineEnd: 0 }}>{row.rate}</Tag> : null}
+				</Space>
 			),
 		},
 		{
-			title: '当前归属',
-			key: 'poolState',
-			render: (_, row) => {
-				if (row.currentlyAttached) return <Tag color="success">在业务池</Tag>;
-				if (row.currentlyVfio) return <Tag color="warning">vfio 残留（未入池）</Tag>;
-				return <Tag>OS 未接管</Tag>;
-			},
+			title: '操作',
+			key: 'action',
+			width: 120,
+			render: (_, row) => (
+				<Button
+					type="link"
+					danger
+					size="small"
+					style={{ paddingInline: 0 }}
+					disabled={previewing || applying}
+					loading={previewing && previewTriggerPci === row.pci}
+					onClick={() => openRemovePreview(row)}
+				>
+					退回操作系统
+				</Button>
+			),
 		},
 	];
+
+	const availableColumns: ColumnsType<NicTableRow> = [
+		{
+			title: '系统网口',
+			dataIndex: 'osIfname',
+			render: (v: string) => <span className="app-ui-mono">{v}</span>,
+		},
+		{
+			title: 'PCI 地址',
+			dataIndex: 'pci',
+			render: (v: string) => <span className="app-ui-mono">{v}</span>,
+		},
+		{
+			title: '接管后接口名',
+			dataIndex: 'ifname',
+			render: (v: string) => <Typography.Text code>{v}</Typography.Text>,
+		},
+		{
+			title: 'MAC 地址',
+			dataIndex: 'mac',
+			render: (v: string) => <span className="app-ui-mono">{v}</span>,
+		},
+		{
+			title: '当前状态',
+			key: 'state',
+			render: (_, row) => (
+				<Space size={6} wrap>
+					{row.needsCleanup ? (
+						<Tag color="warning" style={{ marginInlineEnd: 0 }}>
+							待清理（未接管）
+						</Tag>
+					) : (
+						<Tag style={{ marginInlineEnd: 0 }}>系统空闲</Tag>
+					)}
+					{row.osIp ? (
+						<Typography.Text type="secondary" className="app-ui-mono" style={{ fontSize: 12 }}>
+							当前 IP: {row.osIp}
+						</Typography.Text>
+					) : null}
+				</Space>
+			),
+		},
+		...(hasAnyCleanupRow
+			? [
+					{
+						title: '操作',
+						key: 'cleanup',
+						width: 120,
+						render: (_: unknown, row: NicTableRow) =>
+							row.needsCleanup ? (
+								<Button
+									type="link"
+									danger
+									size="small"
+									style={{ paddingInline: 0 }}
+									disabled={previewing || applying}
+									loading={previewing && previewTriggerPci === row.pci}
+									onClick={() => openCleanupPreview(row)}
+								>
+									退回操作系统
+								</Button>
+							) : null,
+					},
+				]
+			: []),
+	];
+
+	const pageDescription =
+		'将空闲物理网卡接管为设备业务接口（不限数量，无需提前区分 WAN/LAN），或将不再使用的业务网卡退回操作系统。';
 
 	if (loading) {
 		return (
 			<PageStack>
-				<PageHeader
-					title="业务网卡管理"
-					description="统一管理交由 VPP/vBras 数据面池接管的物理业务网卡（不区分 WAN/LAN，不限数量）。"
-				/>
+				<PageHeader title="业务网卡" description={pageDescription} />
 				<ContentBlock>
 					<Card variant="padded">
 						<Spin />
@@ -262,10 +446,7 @@ export function NicPoolPage() {
 	if (!status) {
 		return (
 			<PageStack>
-				<PageHeader
-					title="业务网卡管理"
-					description="统一管理交由 VPP/vBras 数据面池接管的物理业务网卡（不区分 WAN/LAN，不限数量）。"
-				/>
+				<PageHeader title="业务网卡" description={pageDescription} />
 				<ContentBlock>
 					<Card variant="padded">
 						<Typography.Paragraph type="danger" style={{ marginTop: 0 }}>
@@ -278,110 +459,125 @@ export function NicPoolPage() {
 		);
 	}
 
-	const isSeparatedMgmt = Boolean(mgmtPci && controlPlanePci && controlPlanePci !== mgmtPci);
 	const inUseOccupations = (preview?.occupations ?? []).filter((o) => o.in_use);
 	const canSubmitPreview = Boolean(preview && (!preview.has_in_use_removals || forceConfirm));
+	const allAvailableSelected =
+		availableRows.length > 0 && selectedAddPcis.length === availableRows.length;
+	const projectedTotal = currentAttachList.length + selectedAddPcis.length;
+
+	const isRemoveLike = modalAction?.kind === 'remove' || modalAction?.kind === 'cleanup';
+	const modalTitle =
+		modalAction?.kind === 'add'
+			? '确认接管业务网卡'
+			: modalAction?.kind === 'remove'
+				? '确认将业务网卡退回操作系统'
+				: '确认将该网卡退回操作系统';
+	const modalOkText = isRemoveLike
+		? '确认退回操作系统'
+		: preview?.requires_vbras_restart
+			? '确认接管并重启转发服务'
+			: '确认接管';
+	const modalDanger = Boolean(
+		isRemoveLike || preview?.requires_vbras_restart || preview?.has_in_use_removals,
+	);
+
+	const accessNames = currentAccessEntries
+		.map((e) => (e.osIfname && e.osIfname !== '-' ? e.osIfname : e.pci))
+		.join('、');
+	const mgmtIpPlain = mgmtEntry?.ipPlain ?? '';
+
+	const emptyAvailableText =
+		currentAccessEntries.length > 0
+			? `暂无其他可接管的空闲物理网卡。当前访问口（${accessNames}）已在「管理网卡」中受系统保护，如需将其作为业务网卡使用，请改用管理口地址${mgmtIpPlain ? `（${mgmtIpPlain}）` : ''}访问本页面。`
+			: '暂无其他可接管的空闲物理网卡。';
+
+	const refreshButton = (
+		<Button
+			icon={<ReloadOutlined spin={refreshing} />}
+			onClick={() => void reload()}
+			disabled={refreshing || previewing || applying}
+		>
+			刷新
+		</Button>
+	);
 
 	return (
 		<>
 			<PageStack>
-				<PageHeader
-					title="业务网卡管理"
-					description="勾选需要交由 VPP 数据面池接管的非管理物理网卡；未勾选或移出池的口将统一退回 OS 内核，保持 1:1 强一致。业务 IP 与角色归属请在「设置网口IP」或上层控制器配置。"
-				/>
+				<PageHeader title="业务网卡" description={pageDescription} />
 
-				<ContentBlock>
-					<BlockHeader title="管理面网卡（OS 受保护，不可入池）" />
-					<Card variant="padded">
-						<Space direction="vertical" size={8} style={{ width: '100%' }}>
-							{isSeparatedMgmt ? (
-								<>
-									<div>
-										<Tag>PaaS 访问管理口</Tag>
-										<Typography.Text style={{ color: '#389e0d' }}>{labelForPci(mgmtPci)}</Typography.Text>
-									</div>
-									<div>
-										<Tag color="blue">控制器互通管理口</Tag>
-										<Typography.Text style={{ color: '#389e0d' }}>{labelForPci(controlPlanePci)}</Typography.Text>
-										{status.reported_management_ip ? (
-											<Typography.Text type="secondary" style={{ marginLeft: 8 }}>
-												（上报 IP：{status.reported_management_ip}）
-											</Typography.Text>
-										) : null}
-									</div>
-								</>
-							) : mgmtPci ? (
-								<div>
-									<Tag>管理口</Tag>
-									<Typography.Text style={{ color: '#389e0d' }}>{labelForPci(mgmtPci)}</Typography.Text>
-									{status.reported_management_ip ? (
-										<Typography.Text type="secondary" style={{ marginLeft: 8 }}>
-											（上报 IP：{status.reported_management_ip}）
-										</Typography.Text>
-									) : null}
-									{status.mgmt_pci_locked === false ? (
-										<Typography.Text type="secondary" style={{ marginLeft: 8 }}>
-											（会话预览识别，首次应用时锁定）
-										</Typography.Text>
-									) : null}
-								</div>
-							) : (
-								<Typography.Text type="secondary">
-									请使用设备管理地址打开本页，系统将自动识别并锁定管理口。
+				{attachedRows.length === 0 ? (
+					<Alert
+						type="info"
+						showIcon
+						message="配置引导：接管业务网卡"
+						description="1. 在下方「可接管的物理网卡」中勾选用于业务转发的网卡，点击「接管所选网卡」；2. 接管完成后，请在控制器中为接口分配角色与业务（单机场景可在「设置网口IP」配置地址）。"
+					/>
+				) : null}
+
+				{attachedRows.length > 0 ? (
+					<ContentBlock>
+						<BlockHeader
+							title={`已接管的业务网卡（共 ${attachedRows.length} 块）`}
+							action={refreshButton}
+						/>
+						<Card variant="padded">
+							<Space direction="vertical" size={12} style={{ width: '100%' }}>
+								<Typography.Text type="secondary" style={{ fontSize: 13 }}>
+									已接管的业务网卡无需重复初始化，新增其他网卡时不会影响已有接口配置；如需释放单块网卡，可点击对应行「退回操作系统」。
 								</Typography.Text>
-							)}
-							{routeProtectedExtraPcis.length > 0 ? (
-								<Typography.Text type="secondary">
-									已配置 OS 管理口静态路由的网卡（
-									{routeProtectedExtraPcis.map((p) => labelForPci(p)).join('、')}
-									）已受保护不可入池；如需释放，请先到「端点配置及IBR注册」删除其静态路由。
-								</Typography.Text>
-							) : null}
-						</Space>
-					</Card>
-				</ContentBlock>
+								<Table<NicTableRow>
+									rowKey="pci"
+									size="small"
+									pagination={false}
+									dataSource={attachedRows}
+									columns={attachedColumns}
+								/>
+							</Space>
+						</Card>
+					</ContentBlock>
+				) : null}
 
 				<ContentBlock>
 					<BlockHeader
-						title="VPP 业务网卡池"
+						title={`可接管的物理网卡（共 ${availableRows.length} 块）`}
 						action={
 							<Space wrap>
-								<Button onClick={() => setSelectedPcis(candidateRows.map((r) => r.pci))} disabled={candidateRows.length === 0}>
-									全选全部非管理业务口
-								</Button>
-								<Button onClick={() => setSelectedPcis([])} disabled={selectedPcis.length === 0}>
-									清空选择
-								</Button>
-								<Button type="primary" loading={previewing} onClick={() => void openPreview()}>
-									预览变更并应用
-								</Button>
+								{attachedRows.length === 0 ? refreshButton : null}
+								{availableRows.length > 0 ? (
+									<>
+										<Button
+											onClick={() =>
+												setSelectedAddPcis(
+													allAvailableSelected ? [] : availableRows.map((r) => r.pci),
+												)
+											}
+											disabled={previewing || applying}
+										>
+											{allAvailableSelected ? '取消全选' : '全选'}
+										</Button>
+										<Button
+											type="primary"
+											disabled={selectedAddPcis.length === 0 || applying}
+											loading={previewing && previewMode === 'add'}
+											onClick={openAddPreview}
+										>
+											接管所选网卡
+											{selectedAddPcis.length > 0 ? ` (${selectedAddPcis.length})` : ''}
+										</Button>
+									</>
+								) : null}
 							</Space>
 						}
 					/>
 					<Card variant="padded">
 						<Space direction="vertical" size={12} style={{ width: '100%' }}>
-							<Space wrap>
-								<Tag color={currentAttachSet.size > 0 ? 'success' : 'default'}>
-									当前在池 {currentAttachSet.size} 块
-								</Tag>
-								<Tag color="processing">目标选中 {selectedPcis.length} 块</Tag>
-							</Space>
-
-							{selectedPcis.length >= POOL_SOFT_WARN_THRESHOLD ? (
+							{selectedAddPcis.length > 0 && projectedTotal >= POOL_SOFT_WARN_THRESHOLD ? (
 								<Alert
 									type="info"
 									showIcon
-									message={`目标业务口数量达到 ${selectedPcis.length} 块（≥ ${POOL_SOFT_WARN_THRESHOLD} 块）`}
-									description="不限制数量；应用前请核对宿主机 DPDK 大页内存与 VPP worker 核数是否充足。"
-								/>
-							) : null}
-
-							{selectedPcis.length === 0 && candidateRows.length > 0 ? (
-								<Alert
-									type="warning"
-									showIcon
-									message="目标业务口池为空（数据面将无业务口）"
-									description="提交后仅将非管理业务口退回 OS 内核并移除其接口段；不同于「恢复出厂设置」，会保留 registervr.conf 设备身份与管理面配置。"
+									message={`接管业务网卡总数将达到 ${projectedTotal} 块`}
+									description="请确认宿主机内存与转发处理资源充足。"
 								/>
 							) : null}
 
@@ -389,13 +585,19 @@ export function NicPoolPage() {
 								rowKey="pci"
 								size="small"
 								pagination={false}
-								dataSource={candidateRows}
-								columns={columns}
-								rowSelection={{
-									selectedRowKeys: selectedPcis,
-									onChange: (keys) => setSelectedPcis(keys.map(String)),
+								dataSource={availableRows}
+								columns={availableColumns}
+								rowSelection={
+									availableRows.length > 0
+										? {
+												selectedRowKeys: selectedAddPcis,
+												onChange: (keys) => setSelectedAddPcis(keys.map(String)),
+											}
+										: undefined
+								}
+								locale={{
+									emptyText: emptyAvailableText,
 								}}
-								locale={{ emptyText: '未发现可用的非管理物理业务网卡' }}
 							/>
 
 							{error ? (
@@ -409,22 +611,23 @@ export function NicPoolPage() {
 			</PageStack>
 
 			<Modal
-				title="业务网卡池变更预览"
+				title={modalTitle}
 				open={previewOpen}
-				width={760}
-				okText={preview?.requires_vbras_restart ? '确认应用并重启 VBRAS' : '确认应用'}
+				width={680}
+				okText={modalOkText}
 				cancelText="取消"
 				okButtonProps={{
 					loading: applying,
-					danger: Boolean(preview?.requires_vbras_restart || preview?.has_in_use_removals),
+					danger: modalDanger,
 					disabled: !canSubmitPreview,
 				}}
 				onCancel={() => {
 					setPreviewOpen(false);
 					setForceConfirm(false);
+					setModalAction(null);
 				}}
 				onOk={async () => {
-					if (!preview || !canSubmitPreview) return;
+					if (!preview || !canSubmitPreview || !modalAction) return;
 					setApplying(true);
 					setError(null);
 					try {
@@ -437,23 +640,31 @@ export function NicPoolPage() {
 							target_pcis: preview.target_attach_pci,
 							force_clean_in_use: preview.has_in_use_removals ? forceConfirm : false,
 						});
-						if (!data?.ok) throw new Error(data?.error || '应用失败');
+						if (!data?.ok) throw new Error(data?.error || '操作失败');
+						const finishedAction = modalAction;
 						setPreviewOpen(false);
 						setForceConfirm(false);
-						const failed = Array.isArray(data.rebind_failed) ? data.rebind_failed.filter(Boolean) : [];
+						setModalAction(null);
+						const failed = Array.isArray(data.rebind_failed)
+							? data.rebind_failed.filter(Boolean)
+							: [];
 						if (failed.length > 0) {
-							message.warning(`业务网卡池已更新，但以下口退回 OS 未完全成功：${failed.join(', ')}`);
-						} else {
+							message.warning(
+								`操作已执行，但以下网卡退回操作系统未完全成功：${failed.join(', ')}`,
+							);
+						} else if (finishedAction.kind === 'add') {
 							message.success(
 								data.vbras_restarted
-									? '业务网卡池已对齐（已重启 VBRAS 并通知刷新 VR3）。'
-									: '业务网卡池已对齐（免重启热更新）。',
+									? '已完成业务网卡接管（已重启数据转发服务并同步接口状态）'
+									: '已完成业务网卡接管',
 							);
+						} else {
+							message.success(`已将 ${finishedAction.targetRow.ifname} 退回操作系统`);
 						}
 						await reload();
 					} catch (e) {
 						const err = e as { response?: { data?: { error?: string } }; message?: string };
-						const msg = err?.response?.data?.error || err?.message || '应用失败';
+						const msg = err?.response?.data?.error || err?.message || '操作失败';
 						setError(msg);
 						message.error(msg);
 					} finally {
@@ -461,63 +672,128 @@ export function NicPoolPage() {
 					}
 				}}
 			>
-				{preview ? (
+				{preview && modalAction ? (
 					<Space direction="vertical" size={12} style={{ width: '100%' }}>
-						<Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-							{preview.preview_note}
-						</Typography.Paragraph>
+						{modalAction.kind === 'add' ? (
+							<>
+								<div>
+									<Typography.Text strong>本次新增接管的网卡：</Typography.Text>
+									<ul style={{ margin: '6px 0 0 0', paddingLeft: 18 }}>
+										{modalAction.addRows.map((row) => (
+											<li key={row.pci}>
+												<span className="app-ui-mono">
+													{row.osIfname !== '-' ? row.osIfname : row.pci}
+												</span>
+												{' → '}
+												<Typography.Text code>{row.ifname}</Typography.Text>
+												<Typography.Text type="secondary" className="app-ui-mono">
+													{' '}
+													（{row.pci}）
+												</Typography.Text>
+											</li>
+										))}
+									</ul>
+								</div>
 
-						<Space wrap>
-							<Tag color="green">新增入池：{preview.add_pcis.length}</Tag>
-							<Tag>保留在池：{preview.keep_pcis.length}</Tag>
-							<Tag color={preview.remove_pcis.length > 0 ? 'orange' : 'default'}>
-								移出退回 OS：{preview.remove_pcis.length}
-							</Tag>
-							{preview.requires_vbras_restart ? (
-								<Tag color="red">需要短中断重启 VBRAS</Tag>
-							) : (
-								<Tag color="success">免重启</Tag>
-							)}
-						</Space>
+								{preview.requires_vbras_restart ? (
+									<Alert
+										type="warning"
+										showIcon
+										message="接管新网卡需要短暂重启数据转发服务，期间设备业务流量将短时中断，完成后自动恢复。"
+									/>
+								) : (
+									<Alert
+										type="success"
+										showIcon
+										message="本次变更支持热生效，无需重启数据转发服务。"
+									/>
+								)}
 
-						{preview.warnings.map((w, idx) => (
-							<Alert key={idx} type="warning" showIcon message={w} />
-						))}
+								{preview.remove_pcis.length > 0 ? (
+									<Alert
+										type="warning"
+										showIcon
+										message={`检测到未纳管的残留绑定网卡（${preview.remove_pcis.join(', ')}），本次操作将一并退回操作系统。`}
+									/>
+								) : null}
+							</>
+						) : (
+							<>
+								<div>
+									<Typography.Text strong>待退回网卡：</Typography.Text>
+									<Typography.Text code>{modalAction.targetRow.ifname}</Typography.Text>
+									<Typography.Text type="secondary" className="app-ui-mono">
+										{' '}
+										（{modalAction.targetRow.pci}）
+									</Typography.Text>
+								</div>
 
-						{preview.has_in_use_removals ? (
-							<Alert
-								type="error"
-								showIcon
-								message="检测到待移除业务口存在活跃配置或控制器引用"
-								description={
-									<Space direction="vertical" size={8} style={{ width: '100%' }}>
-										<ul style={{ margin: 0, paddingLeft: 18 }}>
-											{inUseOccupations.map((occ) => (
-												<li key={occ.pci}>
-													<Typography.Text strong>
-														{occ.ifname}（{occ.pci}）
-													</Typography.Text>
-													：{occ.reasons.join('；')}
-													{occ.subinterfaces.length > 0
-														? `（将连带清理子接口：${occ.subinterfaces.join(', ')}）`
-														: ''}
-													{occ.managed_by_controller ? ' —— 请同步在 SDNC 控制器侧解除角色/隧道绑定' : ''}
-												</li>
-											))}
-										</ul>
-										<Checkbox checked={forceConfirm} onChange={(e) => setForceConfirm(e.target.checked)}>
-											<Typography.Text type="danger" strong>
-												我已了解上述业务中断与账本漂移风险，确认强制清理这些接口（含子接口）配置并退回 OS
+								<Typography.Text type="secondary">
+									仅移出该网卡并退回操作系统，不会重置设备注册身份、管理口或其他已接管业务网卡。
+								</Typography.Text>
+
+								{preview.requires_vbras_restart ? (
+									<Alert
+										type="warning"
+										showIcon
+										message="退回网卡需要短暂重启数据转发服务，期间设备业务流量将短时中断，完成后自动恢复。"
+									/>
+								) : null}
+
+								{preview.target_attach_pci.length === 0 ? (
+									<Alert
+										type="info"
+										showIcon
+										message="移出后本设备将暂无已接管业务网卡，后续可随时在下方重新接管。"
+									/>
+								) : null}
+
+							</>
+						)}
+
+						{preview.has_in_use_removals ? (() => {
+							const hasSub = inUseOccupations.some((o) => o.subinterfaces.length > 0);
+							const hasCtrl = inUseOccupations.some((o) => o.managed_by_controller);
+							return (
+								<Alert
+									type="error"
+									showIcon
+									message="该接口存在活跃业务配置，退回后将导致相关业务中断"
+									description={
+										<Space direction="vertical" size={8} style={{ width: '100%' }}>
+											<Typography.Text>
+												{`操作将清除该接口${hasSub ? '及其子接口' : ''}的业务配置${hasCtrl ? '，请同步在控制器中解除该接口的角色或隧道绑定' : ''}；具体配置可在下方「查看底层配置变更详情」核对。`}
 											</Typography.Text>
-										</Checkbox>
-									</Space>
-								}
-							/>
-						) : null}
+											<Checkbox
+												checked={forceConfirm}
+												onChange={(e) => setForceConfirm(e.target.checked)}
+											>
+												<Typography.Text type="danger" strong>
+													{`我已确认业务中断风险，同意清除该接口${hasSub ? '（含子接口）' : ''}配置并将其退回操作系统`}
+												</Typography.Text>
+											</Checkbox>
+										</Space>
+									}
+								/>
+							);
+						})() : null}
 
-						<pre className="app-code-block app-code-block-inset app-code-block-tall">
-							{preview.config_content || '(无变更)'}
-						</pre>
+						<Collapse
+							ghost
+							size="small"
+							items={[
+								{
+									key: 'diff',
+									label: '查看底层配置变更详情',
+									children: (
+										<pre className="app-code-block app-code-block-inset app-code-block-tall">
+											{preview.config_content || '(无变更)'}
+										</pre>
+									),
+								},
+							]}
+						/>
+
 						{error ? <Alert type="error" showIcon message={error} /> : null}
 					</Space>
 				) : null}

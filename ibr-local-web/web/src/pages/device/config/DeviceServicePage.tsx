@@ -10,7 +10,6 @@ import { PageHeader } from '../../../components/PageHeader';
 import { PageStack } from '../../../components/PageStack';
 import { useConfigFileEditor } from '../../../hooks/useConfigFileEditor';
 import { generateRandomMac, generateSnowflakeUuid } from '../../../utils/registerVrIdentity';
-import { MgmtRoutesCard } from './MgmtRoutesCard';
 
 type ServiceForm = {
 	tower_base?: string;
@@ -51,7 +50,6 @@ export function DeviceServicePage() {
 	const [identityLoading, setIdentityLoading] = useState(true);
 	const [identitySaving, setIdentitySaving] = useState(false);
 	const [registrationOnline, setRegistrationOnline] = useState<boolean | null>(null);
-	const [mgmtRoutesRefreshTick, setMgmtRoutesRefreshTick] = useState(0);
 	const [form] = Form.useForm<ServiceForm>();
 	const [identityForm] = Form.useForm<IdentityForm>();
 
@@ -85,15 +83,6 @@ export function DeviceServicePage() {
 		onSaved: () => {
 			message.success('已保存 vrcontrol.conf');
 		},
-	});
-
-	const mgmtRoutesEditor = useConfigFileEditor({
-		load: async () => {
-			const { data } = await api.get<{ ok: boolean; content?: string; error?: string }>('/sys/mgmt-routes/file');
-			if (!data?.ok) throw new Error(data?.error || '加载失败');
-			return String(data.content ?? '');
-		},
-		save: async () => undefined,
 	});
 
 	const stripUrlToHost = (raw: string): string => {
@@ -162,7 +151,6 @@ export function DeviceServicePage() {
 				api.post('/aisoc/base', { base: aisocBase }),
 			]);
 			await reloadServiceForm();
-			setMgmtRoutesRefreshTick((n) => n + 1);
 			message.success('已保存接入地址');
 		} catch (e) {
 			if (e && typeof e === 'object' && 'errorFields' in (e as object)) {
@@ -469,8 +457,6 @@ export function DeviceServicePage() {
 					</ContentBlock>
 				</Form>
 
-				<MgmtRoutesCard refreshTrigger={mgmtRoutesRefreshTick} />
-
 				<Form form={identityForm} layout="vertical" component={false}>
 					<ContentBlock>
 						<BlockHeader
@@ -594,11 +580,6 @@ export function DeviceServicePage() {
 									title: 'registervr.conf',
 									onClick: registerEditor.openDrawer,
 								},
-								{
-									key: 'mgmt_routes',
-									title: 'mgmt_routes.json',
-									onClick: mgmtRoutesEditor.openDrawer,
-								},
 							]}
 							renderItem={(item) => (
 								<List.Item
@@ -651,26 +632,6 @@ export function DeviceServicePage() {
 				onSave={() => void vrcontrolEditor.save()}
 				onCancelEdit={vrcontrolEditor.cancelEdit}
 				onDraftChange={vrcontrolEditor.setDraft}
-			/>
-
-			<ConfigFileDrawer
-				open={mgmtRoutesEditor.open}
-				onClose={mgmtRoutesEditor.closeDrawer}
-				readOnly
-				fileName="mgmt_routes.json"
-				filePath="/usr/local/src/vrconf/mgmt_routes.json"
-				hint="由上方「管理口静态路由」自动维护持久化；仅供只读排查，请勿直接改盘。"
-				loading={mgmtRoutesEditor.loading}
-				editing={mgmtRoutesEditor.editing}
-				error={mgmtRoutesEditor.error}
-				content={mgmtRoutesEditor.content}
-				draft={mgmtRoutesEditor.draft}
-				emptyText="（暂未配置管理口静态路由）"
-				onRefresh={() => void mgmtRoutesEditor.reload()}
-				onEdit={mgmtRoutesEditor.startEdit}
-				onSave={() => void mgmtRoutesEditor.save()}
-				onCancelEdit={mgmtRoutesEditor.cancelEdit}
-				onDraftChange={mgmtRoutesEditor.setDraft}
 			/>
 		</>
 	);

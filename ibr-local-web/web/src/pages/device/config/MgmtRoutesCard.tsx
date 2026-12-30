@@ -594,7 +594,7 @@ export function MgmtRoutesCard(props: { refreshTrigger?: number; onRoutesChanged
 				<Tag key={it.label} color="warning">
 					{hasManagedRoutes
 						? `${it.label}未命中管理口路由（${it.ip}），请检查下方静态路由`
-						: `当前跨网段未命中${it.label}（${it.ip}）路由，请点击「新增路由」配置`}
+						: `当前跨网段未命中${it.label}（${it.ip}）路由，请点击「新增」配置`}
 				</Tag>
 			);
 		}
@@ -602,7 +602,7 @@ export function MgmtRoutesCard(props: { refreshTrigger?: number; onRoutesChanged
 			const modeText = it.mode === 'direct' ? '直连' : it.mode === 'default' ? '默认路由' : '当前路由';
 			return (
 				<Tag key={it.label} color="warning">
-					{`当前经 ${it.dev}（${modeText}）无法连上${it.label}（${it.ip}），跨网段场景请点击「新增路由」指定管理口`}
+					{`当前经 ${it.dev}（${modeText}）无法连上${it.label}（${it.ip}），跨网段场景请点击「新增」指定管理口`}
 				</Tag>
 			);
 		}
@@ -652,7 +652,7 @@ export function MgmtRoutesCard(props: { refreshTrigger?: number; onRoutesChanged
 								disabled={loading || osInterfaces.length === 0}
 								onClick={openCreateModal}
 							>
-								新增路由
+								新增
 							</Button>
 						</Space>
 					}
@@ -673,7 +673,7 @@ export function MgmtRoutesCard(props: { refreshTrigger?: number; onRoutesChanged
 							</Space>
 						) : managedRoutes.length === 0 ? (
 							<Typography.Paragraph type="secondary" style={{ marginBottom: 4 }}>
-								保存上方接入地址后，将自动检测是否需要配置管理口静态路由。
+								在「端点配置及IBR注册」保存接入地址后，此处将自动检测是否需要配置管理口静态路由。
 							</Typography.Paragraph>
 						) : null}
 
