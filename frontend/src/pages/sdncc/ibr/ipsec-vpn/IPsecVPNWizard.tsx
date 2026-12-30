@@ -273,13 +273,20 @@ const IPsecVPNWizard: React.FC = () => {
       return null;
     };
     const savedCfg = parseSavedCfg();
+    const savedRole = String(savedCfg?.role || data?.role || '').trim().toUpperCase();
     const preset = savedCfg?.ipsec_preset || data?.ipsec_preset || null;
+    const hubInvWan =
+      savedRole === 'HUB_PE' || !savedRole
+        ? String(savedCfg?._towerHubInventory?.wan?.[0]?.ifName || '').trim()
+        : '';
     const wanCandidate = String(
       preset?.wan_interface ||
+        (savedRole === 'HUB_PE' ? hubInvWan : '') ||
         savedCfg?.pe?.publicConfig?.wanName ||
         savedCfg?.pe?.publicConfig?.wanDev ||
         savedCfg?.ce?.publicConfig?.wanName ||
         savedCfg?.ce?.publicConfig?.wanDev ||
+        hubInvWan ||
         '',
     ).trim();
     const lanCandidate = String(
@@ -370,6 +377,9 @@ const IPsecVPNWizard: React.FC = () => {
             });
             message.success('已从设备加载本端网络信息');
         } else {
+             setLocalPresetAvailable(false);
+             setUseLocalPreset(true);
+             setLocalPreset(null);
              message.warning('无法从设备获取网络信息，请手动输入');
         }
       } else {
@@ -390,6 +400,9 @@ const IPsecVPNWizard: React.FC = () => {
             });
             message.success('已从设备加载对端网络信息');
         } else {
+             setPeerPresetAvailable(false);
+             setUsePeerPreset(true);
+             setPeerPreset(null);
              message.warning('无法从设备获取网络信息，请手动输入');
         }
       }

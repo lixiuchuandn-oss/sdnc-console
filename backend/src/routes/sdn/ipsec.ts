@@ -19,15 +19,82 @@ export const ipsecRoutes = Router();
 const repo = () => AppDataSource.getRepository(IPsecVPN);
 const vrConfigRepo = () => AppDataSource.getRepository(VRConfig);
 
-// Helper to extract IPs from VRCacheExtended data
-const getVrWanIp = (data: any): string => {
-  if (!data || !Array.isArray(data.interfaces)) return '';
-  // Strict rule: Use the first interface (smallest PCI) as WAN
-  const firstIf = data.interfaces[0];
-  if (firstIf && firstIf.ipv4_static) {
-    return firstIf.ipv4_static.split('/')[0];
+const stripCidrPrefix = (raw: unknown): string => {
+  const s = String(raw ?? '').trim();
+  if (!s || s === '-') return '';
+  return s.split('/')[0].trim();
+};
+
+const normIfaceKey = (name: unknown): string =>
+  String(name ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '');
+
+const collectExtendedInterfaces = (data: Record<string, any> | null | undefined): any[] => {
+  if (!data || typeof data !== 'object') return [];
+  const all: any[] = [];
+  if (Array.isArray(data.interfaces)) all.push(...data.interfaces);
+  for (const [k, v] of Object.entries(data)) {
+    if (k.startsWith('interfaces_') && Array.isArray(v)) all.push(...v);
   }
-  return '';
+  return all;
+};
+
+/** 从平台保存的角色配置提取 WAN 接口名（绝不猜 interfaces[0]）。 */
+export const extractVrRoleWanName = (vrConfig?: Record<string, any> | null): string => {
+  if (!vrConfig || typeof vrConfig !== 'object') return '';
+  const role = String(vrConfig.role || '')
+    .trim()
+    .toUpperCase();
+  const presetWan = String(vrConfig.ipsec_preset?.wan_interface || '').trim();
+  const pePub = vrConfig.pe?.publicConfig;
+  const peWan = String(
+    pePub?.wanName || pePub?.wanDev || vrConfig.pe?.wanName || vrConfig.pe?.wanDev || '',
+  ).trim();
+  const cePub = vrConfig.ce?.publicConfig;
+  const ceWan = String(
+    cePub?.wanName || cePub?.wanDev || vrConfig.ce?.wanName || vrConfig.ce?.wanDev || '',
+  ).trim();
+  const invWanArr = Array.isArray(vrConfig._towerHubInventory?.wan)
+    ? vrConfig._towerHubInventory.wan
+    : [];
+  const hubInvWan = String(invWanArr[0]?.ifName || '').trim();
+
+  if (role === '标准' || role === 'SASE') return presetWan;
+  if (role === 'HUB_PE') return hubInvWan || peWan;
+  if (role === 'SPOKE_PE' || role === 'PE') return peWan;
+  if (role === 'CE') return ceWan;
+  return presetWan || peWan || ceWan || hubInvWan;
+};
+
+/**
+ * 解析 VR 的 IPsec WAN IP（去除掩码）：
+ * 优先按显式 wanName 或平台角色配置在 VR3 接口列表中精确匹配；
+ * 找不到时回落至 fallbackIp 或 ipsec_preset.public_ip/wan_ipv4；严禁盲取 interfaces[0]。
+ */
+export const resolveVrWanIp = (params: {
+  extendedData?: Record<string, any> | null;
+  vrConfig?: Record<string, any> | null;
+  wanName?: string | null;
+  fallbackIp?: string | null;
+}): string => {
+  const targetName = String(params.wanName || '').trim() || extractVrRoleWanName(params.vrConfig);
+  if (targetName) {
+    const key = normIfaceKey(targetName);
+    const ifaces = collectExtendedInterfaces(params.extendedData);
+    const hit = ifaces.find((iface) => normIfaceKey(iface?.name) === key);
+    if (hit) {
+      const ip = stripCidrPrefix(hit.ipv4_static || hit.ip);
+      if (ip) return ip;
+    }
+  }
+  const fb = stripCidrPrefix(params.fallbackIp);
+  if (fb) return fb;
+  const presetIp = stripCidrPrefix(
+    params.vrConfig?.ipsec_preset?.public_ip || params.vrConfig?.ipsec_preset?.wan_ipv4,
+  );
+  return presetIp;
 };
 
 // Helper for CIDR to Network
@@ -174,9 +241,25 @@ ipsecRoutes.get('/', async (req, res, next) => {
     });
     if (targetVrId) vrIds.add(String(targetVrId));
 
-    // Fetch VR Cache Extended for both IPs and Stats
+    // Fetch VRCacheExtended + VRConfig for deterministic WAN IP resolution
     const extRepo = AppDataSource.getRepository(VRCacheExtended);
-    const extendedRows = await extRepo.find({ where: { uuid: In(Array.from(vrIds)) } });
+    const vrIdsArr = Array.from(vrIds);
+    const [extendedRows, vrCfgRows] = await Promise.all([
+      vrIdsArr.length > 0 ? extRepo.find({ where: { uuid: In(vrIdsArr) } }) : Promise.resolve([]),
+      vrIdsArr.length > 0
+        ? vrConfigRepo().find({ where: { uuid: In(vrIdsArr) } })
+        : Promise.resolve([]),
+    ]);
+
+    const extendedMap = new Map<string, Record<string, any>>();
+    const vrConfigMap = new Map<string, Record<string, any>>();
+    vrCfgRows.forEach((r) => {
+      try {
+        if (r.config_json) vrConfigMap.set(String(r.uuid), JSON.parse(r.config_json));
+      } catch {
+        // ignore malformed config_json
+      }
+    });
 
     const vrCacheMap = new Map<string, { wan: string; lan: string }>();
     const ipsecStatsMap: Record<string, Record<string, any>> = {};
@@ -185,9 +268,13 @@ ipsecRoutes.get('/', async (req, res, next) => {
       try {
         const data = JSON.parse(row.data);
         const vrId = String(data?.uuid || row.uuid);
+        extendedMap.set(vrId, data);
 
-        // Extract IPs
-        const wan = getVrWanIp(data);
+        // Extract IPs using saved role config (never interfaces[0])
+        const wan = resolveVrWanIp({
+          extendedData: data,
+          vrConfig: vrConfigMap.get(vrId),
+        });
         const lan = String(
           data.lan_ip || data.private_ip || data.lanIp || data.privateIp || '',
         ).split('/')[0];
@@ -232,6 +319,25 @@ ipsecRoutes.get('/', async (req, res, next) => {
       );
 
       const peerCfg = row.peerVrId ? deviceConfigByVr[row.peerVrId] : undefined;
+      const rowCacheMap = new Map(vrCacheMap);
+      const localWanResolved = resolveVrWanIp({
+        extendedData: extendedMap.get(String(row.localVrId)),
+        vrConfig: vrConfigMap.get(String(row.localVrId)),
+        wanName: row.localVrWanName,
+        fallbackIp: row.localVrWanIP,
+      });
+      const prevLocal = rowCacheMap.get(String(row.localVrId)) || { wan: '', lan: '' };
+      rowCacheMap.set(String(row.localVrId), { ...prevLocal, wan: localWanResolved });
+      if (row.peerVrId) {
+        const peerWanResolved = resolveVrWanIp({
+          extendedData: extendedMap.get(String(row.peerVrId)),
+          vrConfig: vrConfigMap.get(String(row.peerVrId)),
+          wanName: row.peerVrWanName,
+          fallbackIp: row.peerVrWanIP,
+        });
+        const prevPeer = rowCacheMap.get(String(row.peerVrId)) || { wan: '', lan: '' };
+        rowCacheMap.set(String(row.peerVrId), { ...prevPeer, wan: peerWanResolved });
+      }
 
       const obj: any = formatIPsecResponse(
         row.id,
@@ -240,7 +346,7 @@ ipsecRoutes.get('/', async (req, res, next) => {
         row.localVrId,
         localCfg,
         peerCfg,
-        vrCacheMap,
+        rowCacheMap,
       );
       const stats = ipsecStatsMap[String(row.localVrId)]?.[String(obj.name)];
       if (stats) {
@@ -428,7 +534,7 @@ ipsecRoutes.put('/:id', async (req, res, next) => {
       localVrLanName,
       peerVrWanName,
       peerVrLanName,
-      _localVrWanIP,
+      localVrWanIP,
       localVrLanIP,
       peerVrLanIP,
       peerVrWanEIP,
@@ -486,35 +592,50 @@ ipsecRoutes.put('/:id', async (req, res, next) => {
 
     const _originalConfig = JSON.parse(JSON.stringify(stripMeta(currentConfig)));
 
-    // Determine ike_local_ip
-    const finalLocalIp = getVrWanIp(localExtended);
+    // Determine ike_local_ip (by explicit wanName or saved role config; never interfaces[0])
+    const finalLocalIp = resolveVrWanIp({
+      extendedData: localExtended,
+      vrConfig: currentConfig,
+      wanName: localVrWanName || vpn.localVrWanName,
+      fallbackIp: localVrWanIP || vpn.localVrWanIP,
+    });
     if (finalLocalIp) {
-      console.log(`[IPSEC] Using Local WAN IP from VRCacheExtended: ${finalLocalIp}`);
+      console.log(`[IPSEC] Using Local WAN IP: ${finalLocalIp}`);
     } else {
-      console.warn(`[IPSEC] Local VR Cache IP missing in VRCacheExtended for ${localVrId}`);
+      console.warn(`[IPSEC] Local WAN IP missing for ${localVrId}`);
     }
 
-    // Determine ike_remote_ip
-    let finalRemoteIp = peerVrWanIP;
+    // Fetch peerConfig first so role-based WAN lookup can use saved peer metadata
     let peerConfig: any;
-
-    if (localIkeRemoteIpAny) {
-      finalRemoteIp = '0.0.0.0';
-    } else if (peerVrWanEIP) {
-      finalRemoteIp = peerVrWanEIP;
-    } else if (peerVrId) {
-      const extendedPeerIp = getVrWanIp(peerExtended);
-      if (extendedPeerIp) {
-        finalRemoteIp = extendedPeerIp;
-        console.log(`[IPSEC] Using Peer WAN IP from VRCacheExtended: ${finalRemoteIp}`);
-      }
-
+    if (peerVrId) {
       try {
         const peerRecord = await vrConfigRepo().findOne({ where: { uuid: peerVrId } });
         if (peerRecord && peerRecord.config_json) {
           peerConfig = JSON.parse(peerRecord.config_json);
         }
-      } catch (err) {}
+      } catch (err) {
+        console.warn(`[IPSEC] Failed to parse peer VR config for ${peerVrId}`, err);
+      }
+    }
+    const peerResolvedWanIp = peerVrId
+      ? resolveVrWanIp({
+          extendedData: peerExtended,
+          vrConfig: peerConfig,
+          wanName: peerVrWanName || vpn.peerVrWanName,
+          fallbackIp: peerVrWanIP,
+        })
+      : stripCidrPrefix(peerVrWanIP);
+
+    // Determine ike_remote_ip
+    let finalRemoteIp = peerResolvedWanIp || stripCidrPrefix(peerVrWanIP);
+
+    if (localIkeRemoteIpAny) {
+      finalRemoteIp = '0.0.0.0';
+    } else if (peerVrWanEIP) {
+      finalRemoteIp = peerVrWanEIP;
+    } else if (peerVrId && peerResolvedWanIp) {
+      finalRemoteIp = peerResolvedWanIp;
+      console.log(`[IPSEC] Using Peer WAN IP: ${finalRemoteIp}`);
     }
 
     const newIpsecItem: any = {
@@ -572,14 +693,14 @@ ipsecRoutes.put('/:id', async (req, res, next) => {
               : { ipsec: [] };
         }
 
-        const finalPeerLocalIp = getVrWanIp(peerExtended);
+        const finalPeerLocalIp = peerResolvedWanIp;
         if (finalPeerLocalIp) {
-          console.log(`[IPSEC] Using Peer WAN IP from VRCacheExtended: ${finalPeerLocalIp}`);
+          console.log(`[IPSEC] Using Peer WAN IP: ${finalPeerLocalIp}`);
         } else {
-          console.warn(`[IPSEC] Peer VR Cache IP missing in VRCacheExtended for ${peerVrId}`);
+          console.warn(`[IPSEC] Peer WAN IP missing for ${peerVrId}`);
         }
 
-        let finalPeerRemoteIp = finalLocalIp; // Use the already resolved local IP from cache
+        let finalPeerRemoteIp = finalLocalIp; // Use the already resolved local IP
         if (remoteIkeRemoteIpAny) {
           finalPeerRemoteIp = '0.0.0.0';
         } else if (localVrWanEIP) {
@@ -648,7 +769,7 @@ ipsecRoutes.put('/:id', async (req, res, next) => {
     vpn.peerVrName = peerVrName;
     vpn.peerVrWanName = peerVrWanName;
     // Store the actual device WAN IP (not EIP/Any)
-    vpn.peerVrWanIP = peerVrId ? getVrWanIp(peerExtended) : peerVrWanIP;
+    vpn.peerVrWanIP = peerVrId ? peerResolvedWanIp : peerVrWanIP;
     vpn.peerVrWanEIP = peerVrWanEIP;
     vpn.peerVrLanName = peerVrLanName;
     vpn.peerVrLanIP = peerVrLanIP;
@@ -805,7 +926,7 @@ ipsecRoutes.post('/', async (req, res, next) => {
       localVrLanName,
       peerVrWanName,
       peerVrLanName,
-      _localVrWanIP,
+      localVrWanIP,
       _localVrLanIP,
       _peerVrLanIP,
       peerVrWanEIP,
@@ -873,27 +994,23 @@ ipsecRoutes.post('/', async (req, res, next) => {
       console.warn('[IPSEC] Failed to fetch VRCacheExtended', e);
     }
 
-    // Determine ike_local_ip
-    const finalLocalIp = getVrWanIp(localExtended);
+    // Determine ike_local_ip (by explicit wanName or saved role config; never interfaces[0])
+    const finalLocalIp = resolveVrWanIp({
+      extendedData: localExtended,
+      vrConfig: currentConfig,
+      wanName: localVrWanName,
+      fallbackIp: localVrWanIP,
+    });
     if (finalLocalIp) {
-      console.log(`[IPSEC] Using Local WAN IP from VRCacheExtended: ${finalLocalIp}`);
+      console.log(`[IPSEC] Using Local WAN IP: ${finalLocalIp}`);
     } else {
-      console.warn(`[IPSEC] Local VR Cache IP missing in VRCacheExtended for ${localVrId}`);
+      console.warn(`[IPSEC] Local WAN IP missing for ${localVrId}`);
     }
 
-    // Determine ike_remote_ip
-    let finalRemoteIp = peerVrWanIP;
+    // Fetch peerConfig first so role-based WAN lookup can use saved peer metadata
     let peerConfig: any;
-
-    if (localIkeRemoteIpAny) {
-      finalRemoteIp = '0.0.0.0';
-    } else if (peerVrWanEIP) {
-      finalRemoteIp = peerVrWanEIP;
-      console.log(`[IPSEC] Using User Input Peer EIP: ${finalRemoteIp}`);
-    } else if (peerVrId) {
+    if (peerVrId) {
       try {
-        console.log(`[IPSEC] Resolving Peer IP for ${peerVrId}`);
-
         console.log(`[IPSEC] Fetching peer config from DB Cache: ${peerVrId}`);
         const peerRecord = await vrConfigRepo().findOne({ where: { uuid: peerVrId } });
         if (peerRecord && peerRecord.config_json) {
@@ -902,26 +1019,33 @@ ipsecRoutes.post('/', async (req, res, next) => {
           } catch (e) {
             console.error(`[IPSEC] Failed to parse peer config from DB for ${peerVrId}`, e);
           }
-        }
-
-        if (peerConfig) {
-          if (!finalRemoteIp) {
-            finalRemoteIp = getVrWanIp(peerExtended);
-            if (finalRemoteIp) {
-              console.log(
-                `[IPSEC] Using Peer WAN IP from VRCacheExtended for ike_remote_ip: ${finalRemoteIp}`,
-              );
-            }
-          }
         } else {
           console.warn(`[IPSEC] Peer VR ${peerVrId} not found in DB cache.`);
         }
       } catch (err) {
-        console.warn(
-          `[IPSEC] Failed to resolve peer IP, falling back to user input: ${peerVrWanIP}`,
-          err,
-        );
+        console.warn(`[IPSEC] Failed to read peer config for ${peerVrId}`, err);
       }
+    }
+    const peerResolvedWanIp = peerVrId
+      ? resolveVrWanIp({
+          extendedData: peerExtended,
+          vrConfig: peerConfig,
+          wanName: peerVrWanName,
+          fallbackIp: peerVrWanIP,
+        })
+      : stripCidrPrefix(peerVrWanIP);
+
+    // Determine ike_remote_ip
+    let finalRemoteIp = peerResolvedWanIp || stripCidrPrefix(peerVrWanIP);
+
+    if (localIkeRemoteIpAny) {
+      finalRemoteIp = '0.0.0.0';
+    } else if (peerVrWanEIP) {
+      finalRemoteIp = peerVrWanEIP;
+      console.log(`[IPSEC] Using User Input Peer EIP: ${finalRemoteIp}`);
+    } else if (peerVrId && peerResolvedWanIp) {
+      finalRemoteIp = peerResolvedWanIp;
+      console.log(`[IPSEC] Using Peer WAN IP for ike_remote_ip: ${finalRemoteIp}`);
     }
 
     const newIpsecItem: any = {
@@ -996,22 +1120,18 @@ ipsecRoutes.post('/', async (req, res, next) => {
 
         if (!peerConfig) peerConfig = { ipsec: [] };
 
-        const finalPeerLocalIp = getVrWanIp(peerExtended);
+        const finalPeerLocalIp = peerResolvedWanIp;
         if (finalPeerLocalIp) {
-          console.log(`[IPSEC] Using Peer WAN IP from VRCacheExtended: ${finalPeerLocalIp}`);
+          console.log(`[IPSEC] Using Peer WAN IP: ${finalPeerLocalIp}`);
         } else {
-          console.warn(`[IPSEC] Peer VR Cache IP missing in VRCacheExtended for ${peerVrId}`);
+          console.warn(`[IPSEC] Peer WAN IP missing for ${peerVrId}`);
         }
 
-        let finalPeerRemoteIp = finalLocalIp; // Use the already resolved local IP from cache
+        let finalPeerRemoteIp = finalLocalIp;
         if (remoteIkeRemoteIpAny) {
           finalPeerRemoteIp = '0.0.0.0';
         } else if (localVrWanEIP) {
           finalPeerRemoteIp = localVrWanEIP;
-        }
-
-        if (!finalPeerRemoteIp) {
-          finalPeerRemoteIp = getVrWanIp(localExtended);
         }
 
         if (!finalPeerRemoteIp) {
@@ -1089,7 +1209,7 @@ ipsecRoutes.post('/', async (req, res, next) => {
       peerVrId,
       peerVrName,
       peerVrWanName,
-      peerVrWanIP: peerVrId ? getVrWanIp(peerExtended) : req.body.peerVrWanIP,
+      peerVrWanIP: peerVrId ? peerResolvedWanIp : req.body.peerVrWanIP,
       peerVrWanEIP,
       peerVrLanName,
       peerVrLanIP: req.body.peerVrLanIP,
