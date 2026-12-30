@@ -86,6 +86,11 @@ export function ensureServiceReachabilityBackgroundProbe(): void {
 	setInterval(() => void runServiceReachabilityProbeLoop(), INTERVAL_MS);
 }
 
+/** 管理口路由或服务地址变更后主动重探一次，避免前端继续等待 45 秒轮询窗口。 */
+export function triggerServiceReachabilityProbeNow(): void {
+	void runServiceReachabilityProbeLoop();
+}
+
 export function serviceReachabilityForStatus(paths: ReturnType<typeof getPaths>): {
 	pending: boolean;
 	sdnc_console: boolean | null;

@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { normalizeVppCliIfname, pciToVppCliIfname } from './pciVpp.js';
 import { runVbrasCli, type VbrasCliPaths } from './vbrasCli.js';
 
-import type { InitMode, PciNic } from './vrwizard.js';
+import type { PciNic } from './vrwizard.js';
 import { type NicIdentity, roleForPci } from './services/network/nicIdentity.js';
 
 function exists(p: string): boolean {
@@ -129,13 +129,12 @@ export function nicRolesSnapshotCriticallyStale(
 	return false;
 }
 
-/** state 中 os_nic_attach_pci 与 nic_roles 各行 attached 不一致时为 true。 */
+/** state 中 os_nic_attach_pci 与 nic_roles 各行 attached 不一致时为 true（含空池 []）。 */
 export function nicRolesAttachStateStale(
 	rolesConf: Record<string, unknown> | null | undefined,
 	attachPci: string[],
 ): boolean {
-	if (attachPci.length === 0) return false;
-	if (!rolesConf || typeof rolesConf !== 'object') return true;
+	if (!rolesConf || typeof rolesConf !== 'object') return attachPci.length > 0;
 	const roles = Array.isArray((rolesConf as { roles?: unknown }).roles) ? (rolesConf as { roles: unknown[] }).roles : [];
 	const attachSet = new Set(attachPci.map((p) => p.trim()).filter(Boolean));
 	for (const pci of attachSet) {
@@ -611,10 +610,9 @@ function buildWriterOsVbras(
 }
 
 export async function buildNicRolesSnapshot(params: {
-	mode: InitMode;
 	pcis: string[];
 	attachPci: string[];
-	/** 身份权威；有则按 identity 投影 role，禁止 PCI 下标。 */
+	/** 身份权威；仅标注管理面身份（mgmt / control_plane），业务口统一以 attached 标识。 */
 	identity?: NicIdentity | null;
 	existing?: JsonObject | null;
 	pciDetails?: PciNic[] | null;
@@ -629,7 +627,7 @@ export async function buildNicRolesSnapshot(params: {
 		if (r[1].status === 'fulfilled') hwMaps = r[1].value;
 	}
 	const { pcis, attachPci, existing, pciDetails, identity } = params;
-	const id: NicIdentity = identity ?? { mgmtPci: null, wanPci: null, lanPci: null };
+	const id: NicIdentity = identity ?? { mgmtPci: null, controlPlanePci: null };
 	const osIpv4ByIf = readOsIpv4ByIf();
 	const existingRoles = existing?.roles;
 	const existingByPci = new Map<string, Record<string, unknown>>();

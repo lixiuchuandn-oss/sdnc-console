@@ -8,8 +8,7 @@ import { useAppNavSections } from './layout/useAppMenus';
 import { HomePage } from './pages/device/overview/overview';
 import { SetIpPage } from './pages/device/config/SetIpPage';
 import { FactoryResetPage } from './pages/device/config/FactoryResetPage';
-import { NicExpandPage } from './pages/device/config/NicExpandPage';
-import { NicInitPage } from './pages/device/config/NicInitPage';
+import { NicPoolPage } from './pages/device/config/NicPoolPage';
 import { DeviceServicePage } from './pages/device/config/DeviceServicePage';
 import { HealthPage } from './pages/device/ops/HealthPage';
 import { LogsPage } from './pages/device/ops/LogsPage';
@@ -86,16 +85,20 @@ function useMe(enabled: boolean) {
 	return { user, loading, meError, retryMe: () => setMeRetry((n) => n + 1) };
 }
 
+const HIDE_SET_IP = import.meta.env.VITE_HIDE_SET_IP === 'true';
+
 function AppRoutes() {
 	return (
 		<Routes>
 			<Route path="/" element={<HomePage />} />
-			<Route path="/init" element={<NicInitPage />} />
-			<Route path="/device/nics/expand" element={<NicExpandPage />} />
+			<Route path="/device/nics" element={<NicPoolPage />} />
 			<Route path="/device/factory-reset" element={<FactoryResetPage />} />
-			<Route path="/device/ip" element={<SetIpPage />} />
+			<Route
+				path="/device/ip"
+				element={HIDE_SET_IP ? <Navigate to="/" replace /> : <SetIpPage />}
+			/>
 			<Route path="/device/service" element={<DeviceServicePage />} />
-			<Route path="/device/nic-reset" element={<Navigate to="/init" replace />} />
+			<Route path="/device/nic-reset" element={<Navigate to="/device/nics" replace />} />
 			<Route path="/ops/health" element={<HealthPage />} />
 			<Route path="/ops/logs" element={<LogsPage />} />
 			<Route path="/ops/agent" element={<AgentStatusPage />} />

@@ -9,9 +9,8 @@ import {
   VrRoleTag,
   collectVrPhysicalInterfaces,
   getVrHealthStatusKey,
-  resolveVrWanEndpoint,
+  resolveVrWanEndpoints,
 } from './vrListDisplay';
-import { pickIfaceIpv6FromDevice } from './vrIpv6Utils';
 
 export type VrListRow = Record<string, unknown> & {
   id?: string;
@@ -177,30 +176,34 @@ export function useVrListColumns(params: UseVrListColumnsParams): ColumnsType<Vr
         title: 'WAN IP',
         key: 'wan_ip',
         render: (_v, row) => {
-          const endpoint = resolveVrWanEndpoint(row);
-          if (endpoint) {
+          const endpoints = resolveVrWanEndpoints(row);
+          if (endpoints.length === 0) return '—';
+          if (endpoints.length === 1) {
+            const ep = endpoints[0]!;
             return (
-              <div style={commonTableStyles.cellMultiLineStack}>
-                IPv4: {endpoint.ipv4}
-                <br />
-                IPv6: {endpoint.ipv6}
-              </div>
+              <Tooltip title={ep.ifName}>
+                <div style={commonTableStyles.cellMultiLineStack}>
+                  IPv4: {ep.ipv4}
+                  <br />
+                  IPv6: {ep.ipv6}
+                </div>
+              </Tooltip>
             );
           }
-          const legacy = parseJsonField(row.interfaces);
-          if (Array.isArray(legacy) && legacy.length > 0) {
-            const wan = legacy[0] as Record<string, unknown>;
-            const ipv4 = String(wan.ipv4_static || wan.ip || '-');
-            const ipv6 = pickIfaceIpv6FromDevice(wan) || '-';
-            return (
-              <div style={commonTableStyles.cellMultiLineStack}>
-                IPv4: {ipv4}
-                <br />
-                IPv6: {ipv6}
-              </div>
-            );
-          }
-          return '—';
+          return (
+            <div style={commonTableStyles.cellMultiLineStack}>
+              {endpoints.map((ep, idx) => (
+                <div
+                  key={`${ep.ifName}-${idx}`}
+                  style={idx > 0 ? { marginTop: 4, paddingTop: 4, borderTop: '1px dashed rgba(0,0,0,0.08)' } : undefined}
+                >
+                  <div style={{ fontSize: 11, color: 'rgba(0,0,0,0.55)' }}>{ep.ifName}</div>
+                  <div>IPv4: {ep.ipv4}</div>
+                  <div>IPv6: {ep.ipv6}</div>
+                </div>
+              ))}
+            </div>
+          );
         },
       },
       {

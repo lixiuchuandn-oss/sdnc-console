@@ -3,13 +3,10 @@
  */
 import { buildNicRolesSnapshot } from '../../nicRolesSnapshot.js';
 import {
-	assertAuxOpsIdentity,
 	defaultMgmtPciFromOs,
-	deriveWanLanForInit,
+	listVfioBoundPcis,
 	readNicIdentity,
-	resolveExtraAttachPcis,
-	resolveInitReleasePcis,
-	resolveProtectedFromIdentity,
+	resolvePoolReleasePcis,
 	roleForPci,
 } from './nicIdentity.js';
 
@@ -28,101 +25,77 @@ assert(mgmt === '0000:00:03.0', 'mgmt 默认应取仍有 OS netdev 的口，而�
 
 const id = readNicIdentity({
 	mgmt_pci: '0000:00:03.0',
-	wan_pci: '0000:00:07.0',
-	lan_pci: '0000:00:08.0',
+	control_plane_pci: '0000:00:09.0',
 });
-assert(roleForPci('0000:00:07.0', id) === 'wan', 'roleForPci wan');
-assert(roleForPci('0000:00:03.1', id) === null, '无身份 PCI 不得按下标赋 role');
-assert(roleForPci('0000:00:02.0', id) === null, '热加更小 BDF 不得抢 wan/lan');
-assert(roleForPci('0000:00:03.0', id) === 'mgmt', 'mgmt 按 identity');
-assert(resolveProtectedFromIdentity(id).includes('0000:00:07.0'), 'protected 含 wan');
+assert(roleForPci('0000:00:03.0', id) === 'mgmt', 'roleForPci mgmt');
+assert(roleForPci('0000:00:09.0', id) === 'control_plane', 'roleForPci control_plane');
+assert(roleForPci('0000:00:07.0', id) === null, '业务口不得再赋 wan/lan 身份');
+assert(roleForPci('0000:00:03.1', id) === null, '无身份 PCI 不得赋 role');
 
-const empty = readNicIdentity({});
-assert(assertAuxOpsIdentity({ initMode: 'static', identity: empty }).ok === false, 'static 身份空应拒辅助口');
-assert(assertAuxOpsIdentity({ initMode: 'dhcp', identity: empty }).ok === false, 'P0: dhcp 身份全空也不得猜保护口');
+const sameMgmtCp = readNicIdentity({ mgmt_pci: '0000:00:03.0', control_plane_pci: '0000:00:03.0' });
+assert(roleForPci('0000:00:03.0', sameMgmtCp) === 'mgmt', '访问口与控制面同口时应标 mgmt');
+
+const vfioList = listVfioBoundPcis(
+	[
+		{ pci: '0000:00:03.0', ifnames: ['ens3'], macs: [], driver: 'virtio-pci' },
+		{ pci: '0000:00:07.0', ifnames: [], macs: [], driver: 'vfio-pci' },
+		{ pci: '0000:00:08.0', ifnames: [], macs: [] },
+	],
+	(pci) => (pci === '0000:00:08.0' ? 'vfio-pci' : pci === '0000:00:07.0' ? 'vfio-pci' : 'virtio-pci'),
+);
 assert(
-	assertAuxOpsIdentity({
-		initMode: 'dhcp',
-		identity: { mgmtPci: '0000:00:03.0', wanPci: '0000:00:07.0', lanPci: null },
-	}).ok === true,
-	'dhcp 仅 wan 已写入时应允许辅助口',
+	vfioList.length === 2 && vfioList.includes('0000:00:07.0') && vfioList.includes('0000:00:08.0'),
+	'listVfioBoundPcis 应返回全部 vfio-pci 口',
 );
 
-const derived = deriveWanLanForInit({
-	mode: 'static',
-	selection: [
-		{ pci: '0000:00:07.0', role: 'wan' },
-		{ pci: '0000:00:08.0', role: 'lan' },
-	],
-	attachPci: ['0000:00:07.0', '0000:00:08.0', '0000:00:09.0'],
-});
-assert(derived.wanPci === '0000:00:07.0' && derived.lanPci === '0000:00:08.0', 'static 从 selection 写身份');
-
-const dhcpId = deriveWanLanForInit({
-	mode: 'dhcp',
-	attachPci: ['0000:00:07.0', '0000:00:08.0', '0000:00:09.0'],
-});
-assert(dhcpId.wanPci === '0000:00:07.0' && dhcpId.lanPci === '0000:00:08.0', 'dhcp 按 attach 序写身份');
-
-const dhcpPicked = deriveWanLanForInit({
-	mode: 'dhcp',
-	selection: [{ pci: '0000:00:07.0', role: 'wan' }],
-	attachPci: ['0000:00:03.1', '0000:00:07.0', '0000:00:08.0'],
-});
-assert(dhcpPicked.wanPci === '0000:00:07.0' && dhcpPicked.lanPci === null, 'dhcp 显式选 WAN 不得把更小 BDF 写成 WAN');
-
-const extras = resolveExtraAttachPcis(['0000:00:07.0', '0000:00:08.0', '0000:00:09.0'], id);
-assert(extras.length === 1 && extras[0] === '0000:00:09.0', '辅助口 = attach 减 wan/lan');
-
 const snap = await buildNicRolesSnapshot({
-	mode: 'static',
-	pcis: ['0000:00:02.0', '0000:00:03.0', '0000:00:07.0', '0000:00:08.0'],
+	pcis: ['0000:00:02.0', '0000:00:03.0', '0000:00:07.0', '0000:00:08.0', '0000:00:09.0'],
 	attachPci: ['0000:00:07.0', '0000:00:08.0'],
 	identity: {
 		mgmtPci: '0000:00:03.0',
-		wanPci: '0000:00:07.0',
-		lanPci: '0000:00:08.0',
+		controlPlanePci: '0000:00:09.0',
 	},
 });
 const roleByPci = new Map(snap.roles.map((r) => [String(r.pci), r.role ?? null]));
-assert(roleByPci.get('0000:00:02.0') == null, '热加口快照不得赋主角色');
+const attachedByPci = new Map(snap.roles.map((r) => [String(r.pci), Boolean(r.attached)]));
+assert(roleByPci.get('0000:00:02.0') == null, '未入池业务口无 role');
 assert(roleByPci.get('0000:00:03.0') === 'mgmt', '快照 mgmt 按 identity');
-assert(roleByPci.get('0000:00:07.0') === 'wan', '快照 wan 按 identity 非下标');
-assert(roleByPci.get('0000:00:08.0') === 'lan', '快照 lan 按 identity 非下标');
+assert(roleByPci.get('0000:00:09.0') === 'control_plane', '快照 control_plane 按 identity');
+assert(roleByPci.get('0000:00:07.0') == null && attachedByPci.get('0000:00:07.0') === true, '业务口无 wan/lan role，仅 attached=true');
+assert(roleByPci.get('0000:00:08.0') == null && attachedByPci.get('0000:00:08.0') === true, '业务口无 wan/lan role，仅 attached=true');
 
-const afterFactory = resolveInitReleasePcis({
+const noRelease = resolvePoolReleasePcis({
 	prevAttachPci: [],
-	prevIdentityPci: [],
 	dataplaneCandidatePcis: [],
-	mgmtPci: '0000:00:03.0',
-	newAttachPci: ['0000:00:07.0', '0000:00:08.0'],
+	protectedMgmtPcis: ['0000:00:03.0'],
+	targetAttachPci: ['0000:00:07.0', '0000:00:08.0'],
 });
-assert(afterFactory.length === 0, '出厂后再次初始化不得把 OS 闲置口写成释放');
-const released = resolveInitReleasePcis({
+assert(noRelease.length === 0, '无遗留/无移除时待释放集应为空');
+
+const released = resolvePoolReleasePcis({
 	prevAttachPci: ['0000:00:07.0', '0000:00:08.0', '0000:00:03.1'],
-	mgmtPci: '0000:00:03.0',
-	newAttachPci: ['0000:00:07.0', '0000:00:08.0'],
+	protectedMgmtPcis: ['0000:00:03.0'],
+	targetAttachPci: ['0000:00:07.0', '0000:00:08.0'],
 });
-assert(released.length === 1 && released[0] === '0000:00:03.1', '再次初始化应释放上次 attach 中未再选中的辅助口');
-const releasedSwap = resolveInitReleasePcis({
+assert(released.length === 1 && released[0] === '0000:00:03.1', '应释放上次 attach 中移出池的口');
+
+const releasedGhost = resolvePoolReleasePcis({
+	prevAttachPci: ['0000:00:07.0'],
+	dataplaneCandidatePcis: ['0000:00:07.0', '0000:00:08.0', '0000:00:09.0'],
+	protectedMgmtPcis: ['0000:00:03.0', '0000:00:09.0'],
+	targetAttachPci: ['0000:00:07.0'],
+});
+assert(
+	releasedGhost.length === 1 && releasedGhost[0] === '0000:00:08.0',
+	'1:1 强一致：未入池的 vfio-pci 非管理口（08.0）必须纳入释放集，且保护管理口 09.0 排除在外',
+);
+
+const releaseAll = resolvePoolReleasePcis({
 	prevAttachPci: ['0000:00:07.0', '0000:00:08.0'],
-	mgmtPci: '0000:00:03.0',
-	newAttachPci: ['0000:00:07.0', '0000:00:03.1'],
+	dataplaneCandidatePcis: ['0000:00:07.0', '0000:00:08.0'],
+	protectedMgmtPcis: ['0000:00:03.0'],
+	targetAttachPci: [],
 });
-assert(releasedSwap.includes('0000:00:08.0') && !releasedSwap.includes('0000:00:03.1'), '改选 LAN 后旧 LAN 须释放、新 LAN 保留');
-const releasedByIdentity = resolveInitReleasePcis({
-	prevAttachPci: [],
-	prevIdentityPci: ['0000:00:07.0', '0000:00:08.0'],
-	mgmtPci: '0000:00:03.0',
-	newAttachPci: ['0000:00:07.0', '0000:00:09.0'],
-});
-assert(releasedByIdentity.includes('0000:00:08.0') && !releasedByIdentity.includes('0000:00:07.0'), 'attach 空时仍应按上次身份释放旧 LAN');
-const releasedVfioOrphan = resolveInitReleasePcis({
-	prevAttachPci: [],
-	dataplaneCandidatePcis: ['0000:00:03.1', '0000:00:07.0'],
-	mgmtPci: '0000:00:03.0',
-	newAttachPci: ['0000:00:07.0', '0000:00:08.0'],
-});
-assert(releasedVfioOrphan.length === 1 && releasedVfioOrphan[0] === '0000:00:03.1', '仍为 vfio 且未选入的口须释放；纯 OS 口不在候选中');
+assert(releaseAll.length === 2, '目标池为空时应释放全部非管理口');
 
 console.log('nicIdentity.selftest: ok');

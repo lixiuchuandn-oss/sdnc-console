@@ -8,6 +8,7 @@ export type ConfigFileDrawerProps = {
 	fileName: string;
 	filePath: string;
 	hint?: ReactNode;
+	readOnly?: boolean;
 	loading: boolean;
 	editing: boolean;
 	error: string | null;
@@ -55,15 +56,24 @@ export function ConfigFileDrawer(props: ConfigFileDrawerProps) {
 						<Button loading={props.loading} onClick={props.onRefresh}>
 							刷新
 						</Button>
-						<Button disabled={props.loading} onClick={props.onEdit}>
-							编辑
-						</Button>
-						<Button type="primary" disabled={props.loading || !props.editing} loading={props.loading} onClick={props.onSave}>
-							保存
-						</Button>
-						<Button disabled={props.loading || !props.editing} onClick={props.onCancelEdit}>
-							取消
-						</Button>
+						{!props.readOnly ? (
+							<>
+								<Button disabled={props.loading} onClick={props.onEdit}>
+									编辑
+								</Button>
+								<Button
+									type="primary"
+									disabled={props.loading || !props.editing}
+									loading={props.loading}
+									onClick={props.onSave}
+								>
+									保存
+								</Button>
+								<Button disabled={props.loading || !props.editing} onClick={props.onCancelEdit}>
+									取消
+								</Button>
+							</>
+						) : null}
 					</Space>
 					{props.error ? (
 						<Typography.Paragraph type="danger" className="app-conf-drawer-error">
@@ -72,7 +82,7 @@ export function ConfigFileDrawer(props: ConfigFileDrawerProps) {
 					) : null}
 				</div>
 				<div className="app-conf-drawer-body">
-					{props.editing ? (
+					{!props.readOnly && props.editing ? (
 						<Input.TextArea
 							className="app-conf-drawer-textarea"
 							value={props.draft}

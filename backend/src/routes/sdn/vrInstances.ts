@@ -5,7 +5,6 @@ import { VRCacheExtended } from '../../entities/vRouter/VRCacheExtended';
 import { VRCacheDevice } from '../../entities/vRouter/VRCacheDevice';
 import { VRCacheService, type VrCacheSyncDiagnostics } from '../../services/vrouter/VRCacheService';
 import { extractRoleFromVr2Config } from '../../services/vrouter/ibrVrRoleResolve';
-import { parsePaasNicIdentityJson } from '../../services/vrouter/paasNicIdentityUtils';
 import {
   getVR2QueryResult,
   getVR3ListMeta,
@@ -116,13 +115,6 @@ export function mergeOne(params: {
   }
   if (deviceData && typeof deviceData === 'object') {
     merged.vr_tower_vrctl = deviceData;
-    const paasNicIdentity = parsePaasNicIdentityJson(deviceData.paasNicIdentityJson);
-    if (paasNicIdentity) {
-      merged.paasNicIdentity = paasNicIdentity;
-      if (deviceData.paasNicIdentityUpdatedAt) {
-        merged.paas_nic_identity_updated_at = deviceData.paasNicIdentityUpdatedAt;
-      }
-    }
   }
   if (params.vr2Query != null) {
     merged._vr2_query = params.vr2Query;

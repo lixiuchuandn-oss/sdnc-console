@@ -1,14 +1,4 @@
-/** 与设备 Console status 身份字段一致：WAN/LAN 只认 wan_pci/lan_pci，禁止 PCI 下标。 */
-
-export function resolveWanLanPci(params: {
-	wanPci?: string | null;
-	lanPci?: string | null;
-}): { wanPci: string; lanPci: string } {
-	return {
-		wanPci: String(params.wanPci ?? '').trim(),
-		lanPci: String(params.lanPci ?? '').trim(),
-	};
-}
+/** 设备 Console 网卡快照解析辅助：业务口不再携带 WAN/LAN 角色，仅管理面保留 mgmt / control_plane 标识。 */
 
 export type NicRoleRowLike = {
 	pci?: string;

@@ -37,13 +37,28 @@ function formatPciNicSelectLabel(nic, role) {
 	return parts.join(' · ') || pci;
 }
 
+function resolveProtectedMgmtPcis(params) {
+	const set = new Set();
+	const mgmt = String(params?.mgmtPci ?? '').trim();
+	const cp = String(params?.controlPlanePci ?? '').trim();
+	if (mgmt) set.add(mgmt);
+	if (cp) set.add(cp);
+	for (const item of params?.protectedMgmtPcis ?? []) {
+		const p = String(item ?? '').trim();
+		if (p) set.add(p);
+	}
+	return Array.from(set);
+}
+
 function buildUnattachedPciSelectOptions(params) {
 	const attached = new Set((params.attachedPcis ?? []).map((x) => String(x).trim()).filter(Boolean));
-	const mgmt = String(params.mgmtPci ?? '').trim();
+	const protectedMgmt = new Set(
+		resolveProtectedMgmtPcis({ mgmtPci: params.mgmtPci, protectedMgmtPcis: params.protectedMgmtPcis }),
+	);
 	const out = [];
 	for (const n of params.pciNics ?? []) {
 		const pci = String(n?.pci ?? '').trim();
-		if (!pci || pci === mgmt || attached.has(pci)) continue;
+		if (!pci || protectedMgmt.has(pci) || attached.has(pci)) continue;
 		out.push({ value: pci, label: formatPciNicSelectLabel(n) });
 	}
 	return out;
@@ -103,5 +118,22 @@ const recovery = buildUnattachedPciSelectOptions({
 	attachedPcis: [],
 });
 assert(recovery.length === 2, '身份未齐时不按 attach 过滤，可恢复选型');
+
+const dualProtectedOpts = buildUnattachedPciSelectOptions({
+	pciNics: [
+		{ pci: '0000:00:03.0', ifnames: ['ens3'] },
+		{ pci: '0000:00:07.0', ifnames: ['ens7'] },
+		{ pci: '0000:00:08.0', ifnames: ['ens8'] },
+		{ pci: '0000:00:09.0', ifnames: ['ens9'] },
+	],
+	mgmtPci: '0000:00:03.0',
+	protectedMgmtPcis: ['0000:00:03.0', '0000:00:09.0'],
+	attachedPcis: [],
+});
+assert(
+	dualProtectedOpts.length === 2 &&
+		!dualProtectedOpts.some((o) => o.value === '0000:00:03.0' || o.value === '0000:00:09.0'),
+	'候选必须同时排除双管理口（访问口 + 控制面出口）',
+);
 
 console.log('nicRoleResolve.selftest: ok');

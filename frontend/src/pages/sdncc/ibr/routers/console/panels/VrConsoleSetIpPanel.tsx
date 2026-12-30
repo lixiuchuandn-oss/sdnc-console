@@ -1,22 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ReloadOutlined } from '@ant-design/icons';
-import { Button, Form, Input, Spin, Typography } from 'antd';
+import React, { useCallback, useEffect, useState } from 'react';
+import { LockOutlined, ReloadOutlined, UnlockOutlined } from '@ant-design/icons';
+import { Alert, Button, Input, Modal, Segmented, Space, Spin, Tag, Typography, message } from 'antd';
 import { getApiErrorMessage } from '../../../../../../services/api';
 import {
-	applyIbrDeviceExtraLans,
-	applyIbrDeviceNicIp,
-	fetchIbrDeviceStatus,
-	type IbrDeviceStatusResp,
+	applyIbrDeviceInterfacesIp,
+	fetchIbrDeviceInterfacesIp,
+	type IbrDeviceInterfacesIpResp,
 } from '../../../../../../services/ibrDeviceOpsApi';
 import { useIbrConsoleWritePermission } from '../lib/useIbrConsoleWritePermission';
-import {
-	findNicRoleByPci,
-	normalizeIp,
-	pciToVbrasIfname,
-	resolveNicDisplayIp,
-	resolveWanLanPci,
-	type NicRoleRowLike,
-} from '../lib/nicRoleResolve';
 import { VrConsoleNoDevicePanel } from './VrConsoleNoDevicePanel';
 
 type Props = {
@@ -24,169 +15,102 @@ type Props = {
 	managementIp: string;
 };
 
-const WAN_CIDR_RULE = {
-	pattern: /^\s*\d+\.\d+\.\d+\.\d+\/\d{1,2}\s*$/,
-	message: '示例：10.0.0.2/24',
-} as const;
-
-const LAN_CIDR_RULE = {
-	pattern: /^\s*\d+\.\d+\.\d+\.\d+\/\d{1,2}\s*$/,
-	message: '示例：192.168.1.1/24',
-} as const;
-
-function hydrateFormFromStatus(
-	status: IbrDeviceStatusResp,
-	form: ReturnType<typeof Form.useForm<{ public_ip?: string; private_ip?: string }>>[0],
-	setExtraCidrByIfname: React.Dispatch<React.SetStateAction<Record<string, string>>>,
-) {
-	const initMode = status.init_mode === 'dhcp' ? 'dhcp' : 'static';
-	const roles = Array.isArray(status.nic_roles?.roles) ? status.nic_roles?.roles ?? [] : [];
-	const { wanPci, lanPci } = resolveWanLanPci({ wanPci: status.wan_pci, lanPci: status.lan_pci });
-	const wanRow = findNicRoleByPci(roles, wanPci);
-	const lanRow = findNicRoleByPci(roles, lanPci);
-	const wanIp = resolveNicDisplayIp(
-		status.net_overview?.wan?.ip,
-		wanRow?.vbras?.ip,
-		status.last_apply?.public_ip,
-	);
-	const lanIp = resolveNicDisplayIp(
-		status.net_overview?.lan?.ip,
-		lanRow?.vbras?.ip,
-		status.last_apply?.private_ip,
-	);
-	form.setFieldsValue({
-		public_ip: wanIp || undefined,
-		private_ip: lanIp || undefined,
-	});
-	if (initMode === 'static') {
-		const mgmt = String(status.mgmt_pci ?? '').trim();
-		const attach = Array.isArray(status.os_nic_attach_pci)
-			? status.os_nic_attach_pci.map((x) => String(x).trim()).filter(Boolean)
-			: [];
-		const extraRows = roles.filter((r) => {
-			const pci = typeof r?.pci === 'string' ? r.pci.trim() : '';
-			if (!pci || pci === wanPci || pci === lanPci || pci === mgmt) return false;
-			if (attach.length > 0 && !attach.includes(pci)) return false;
-			return !!r?.attached;
-		}).slice(0, 5);
-		const next: Record<string, string> = {};
-		for (const r of extraRows) {
-			const pci = typeof r?.pci === 'string' ? r.pci.trim() : '';
-			if (!pci) continue;
-			const ifname = pciToVbrasIfname(pci);
-			if (!ifname) continue;
-			const cidr = normalizeIp(r?.vbras?.ip);
-			if (cidr) next[ifname] = cidr;
-		}
-		setExtraCidrByIfname(next);
-	} else {
-		setExtraCidrByIfname({});
-	}
-}
+type DraftRow = {
+	mode: 'static' | 'dhcp';
+	ipv4: string;
+	ipv6: string;
+};
 
 export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) => {
 	const canWrite = useIbrConsoleWritePermission('networks.vr-config:write');
 
 	const [loading, setLoading] = useState(true);
 	const [refreshing, setRefreshing] = useState(false);
-	const [loadError, setLoadError] = useState<string | null>(null);
-	const [status, setStatus] = useState<IbrDeviceStatusResp | null>(null);
-
 	const [saving, setSaving] = useState(false);
+	const [loadError, setLoadError] = useState<string | null>(null);
 	const [applyError, setApplyError] = useState<string | null>(null);
 	const [applyLogs, setApplyLogs] = useState<string[]>([]);
+	const [resp, setResp] = useState<IbrDeviceInterfacesIpResp | null>(null);
+	const [draftByPci, setDraftByPci] = useState<Record<string, DraftRow>>({});
+	const [defaultGateway, setDefaultGateway] = useState('');
+	const [unlocked, setUnlocked] = useState(false);
 
-	const [extraSaving, setExtraSaving] = useState(false);
-	const [extraError, setExtraError] = useState<string | null>(null);
-	const [extraLogs, setExtraLogs] = useState<string[]>([]);
-	const [extraCidrByIfname, setExtraCidrByIfname] = useState<Record<string, string>>({});
-
-	const [form] = Form.useForm<{ public_ip?: string; private_ip?: string }>();
-	const watchedPublicIp = Form.useWatch('public_ip', form);
-	const watchedPrivateIp = Form.useWatch('private_ip', form);
-
-	const loadStatus = useCallback(async () => {
-		setRefreshing(true);
-		setLoadError(null);
-		try {
-			const data = await fetchIbrDeviceStatus(vrUuid, { skipCache: true });
-			setStatus(data);
-			hydrateFormFromStatus(data, form, setExtraCidrByIfname);
-		} catch (e) {
-			setLoadError(getApiErrorMessage(e, '加载设备状态失败'));
-		} finally {
-			setLoading(false);
-			setRefreshing(false);
+	const hydrate = useCallback((data: IbrDeviceInterfacesIpResp) => {
+		setResp(data);
+		const nextDraft: Record<string, DraftRow> = {};
+		for (const row of data.interfaces ?? []) {
+			nextDraft[row.pci] = {
+				mode: row.mode === 'dhcp' ? 'dhcp' : 'static',
+				ipv4: row.ipv4 ?? '',
+				ipv6: row.ipv6 ?? '',
+			};
 		}
-	}, [vrUuid, form]);
+		setDraftByPci(nextDraft);
+		setDefaultGateway(data.default_gateway ?? '');
+		if (!data.controller_managed_bak) {
+			setUnlocked(true);
+		}
+	}, []);
+
+	const loadData = useCallback(
+		async (resetUnlock = false) => {
+			setRefreshing(true);
+			setLoadError(null);
+			try {
+				const data = await fetchIbrDeviceInterfacesIp(vrUuid, { skipCache: true });
+				if (!data?.ok) throw new Error(data?.error || '读取失败');
+				hydrate(data);
+				if (resetUnlock) setUnlocked(!data.controller_managed_bak);
+			} catch (e) {
+				setLoadError(getApiErrorMessage(e, '加载业务口 IP 配置失败'));
+			} finally {
+				setLoading(false);
+				setRefreshing(false);
+			}
+		},
+		[vrUuid, hydrate],
+	);
 
 	useEffect(() => {
 		setLoading(true);
-		void loadStatus();
-	}, [vrUuid, loadStatus]);
+		void loadData(true);
+	}, [loadData]);
 
-	const initMode = status?.init_mode === 'dhcp' ? 'dhcp' : 'static';
-	const roles = useMemo(
-		() => (Array.isArray(status?.nic_roles?.roles) ? status!.nic_roles!.roles! : []) as NicRoleRowLike[],
-		[status],
-	);
-	const { wanPci, lanPci } = useMemo(
-		() => resolveWanLanPci({ wanPci: status?.wan_pci, lanPci: status?.lan_pci }),
-		[status?.wan_pci, status?.lan_pci],
-	);
-	const mgmtPci = String(status?.mgmt_pci ?? '').trim();
-	const attachSet = useMemo(
-		() =>
-			Array.isArray(status?.os_nic_attach_pci)
-				? status!.os_nic_attach_pci!.map((x) => String(x).trim()).filter(Boolean)
-				: [],
-		[status],
-	);
+	const handleUnlock = () => {
+		Modal.confirm({
+			title: '解锁本地编辑？',
+			content:
+				'当前设备检测到控制器下发配置（.bak）。本地修改业务口 IP/DHCP 或默认路由会造成账本漂移，并可能在下次同步时被控制器覆盖。确认继续解锁编辑？',
+			okText: '确认解锁',
+			cancelText: '保持只读',
+			okButtonProps: { danger: true },
+			onOk: () => setUnlocked(true),
+		});
+	};
 
-	const wanIf =
-		normalizeIp(status?.net_overview?.wan?.name) || pciToVbrasIfname(wanPci) || '-';
-	const lanIf =
-		normalizeIp(status?.net_overview?.lan?.name) || pciToVbrasIfname(lanPci) || '-';
-
-	const extraCandidates = useMemo(() => {
-		return roles
-			.filter((r) => {
-				const pci = typeof r?.pci === 'string' ? r.pci.trim() : '';
-				if (!pci || pci === wanPci || pci === lanPci || pci === mgmtPci) return false;
-				if (attachSet.length > 0 && !attachSet.includes(pci)) return false;
-				return !!r?.attached;
-			})
-			.slice(0, 5)
-			.map((r, i) => {
-				const pci = typeof r?.pci === 'string' ? r.pci.trim() : '';
-				const ifname = pci ? pciToVbrasIfname(pci) : '';
-				const attached = !!r?.attached;
-				const currentIp = normalizeIp(r?.vbras?.ip) || '-';
-				return { idx: i + 4, pci, ifname, attached, currentIp };
-			})
-			.filter((x) => !!x.pci);
-	}, [roles, wanPci, lanPci, mgmtPci, attachSet]);
-
-	const identityReady = Boolean(wanPci || lanPci);
-	const extraHasEditable = identityReady && extraCandidates.some((x) => x.attached && !!x.ifname);
-	const netInitOk = status?.net_init_ok !== false;
-	const writeDisabled = !canWrite || !netInitOk || !identityReady;
-
-	const applyMain = async (values: { public_ip?: string; private_ip?: string }) => {
+	const handleApply = async () => {
+		if (!resp || !canWrite) return;
 		setSaving(true);
 		setApplyError(null);
 		setApplyLogs([]);
 		try {
-			const data = await applyIbrDeviceNicIp(vrUuid, {
-				scope: 'all',
-				public_ip: values.public_ip,
-				private_ip: values.private_ip,
-			});
-			if (!data?.ok) throw new Error(data?.error || '配置失败');
-			setApplyLogs(Array.isArray(data.logs) ? data.logs.map(String) : []);
-			const nextStatus = await fetchIbrDeviceStatus(vrUuid, { skipCache: true });
-			setStatus(nextStatus);
-			hydrateFormFromStatus(nextStatus, form, setExtraCidrByIfname);
+			const payload = {
+				interfaces: (resp.interfaces ?? []).map((row) => {
+					const draft = draftByPci[row.pci] ?? { mode: row.mode, ipv4: row.ipv4, ipv6: row.ipv6 };
+					return {
+						pci: row.pci,
+						mode: draft.mode,
+						ipv4: draft.mode === 'static' ? draft.ipv4.trim() : '',
+						ipv6: draft.ipv6.trim(),
+					};
+				}),
+				default_gateway: defaultGateway.trim() || null,
+			};
+			const out = await applyIbrDeviceInterfacesIp(vrUuid, payload);
+			if (!out?.ok) throw new Error(out?.error || '应用失败');
+			setApplyLogs(Array.isArray(out.logs) ? out.logs.map(String) : []);
+			message.success('业务口 IP 配置已应用');
+			await loadData(false);
 		} catch (e) {
 			setApplyError(getApiErrorMessage(e, '配置失败'));
 		} finally {
@@ -194,248 +118,183 @@ export const VrConsoleSetIpPanel: React.FC<Props> = ({ vrUuid, managementIp }) =
 		}
 	};
 
-	const applyExtraLans = async () => {
-		setExtraSaving(true);
-		setExtraError(null);
-		setExtraLogs([]);
-		try {
-			const items = roles
-				.filter((r) => {
-					const pci = typeof r?.pci === 'string' ? r.pci.trim() : '';
-					if (!pci || pci === wanPci || pci === lanPci || pci === mgmtPci) return false;
-					if (attachSet.length > 0 && !attachSet.includes(pci)) return false;
-					return !!r?.attached;
-				})
-				.slice(0, 5)
-				.map((r) => {
-					const pci = typeof r?.pci === 'string' ? r.pci.trim() : '';
-					const ifname = pci ? pciToVbrasIfname(pci) : '';
-					const attached = !!r?.attached;
-					const cidr = ifname ? String(extraCidrByIfname[ifname] ?? '').trim() : '';
-					if (!attached || !ifname || !cidr) return null;
-					return { ifname, cidr };
-				})
-				.filter((x): x is { ifname: string; cidr: string } => !!x);
-			const data = await applyIbrDeviceExtraLans(vrUuid, { items });
-			if (!data?.ok) throw new Error(data?.error || '配置失败');
-			setExtraLogs(Array.isArray(data.logs) ? data.logs.map(String) : []);
-			const nextStatus = await fetchIbrDeviceStatus(vrUuid, { skipCache: true });
-			setStatus(nextStatus);
-			hydrateFormFromStatus(nextStatus, form, setExtraCidrByIfname);
-		} catch (e) {
-			setExtraError(getApiErrorMessage(e, '配置失败'));
-		} finally {
-			setExtraSaving(false);
-		}
-	};
+	if (!managementIp) return <VrConsoleNoDevicePanel />;
 
-	if (!managementIp) {
-		return <VrConsoleNoDevicePanel />;
-	}
-
-	if (loading && !status) {
+	if (loading && !resp) {
 		return (
 			<div className="ibr-console-ops-panel">
 				<div className="ibr-console-ops-loading">
-					<Spin tip="加载网卡状态…" />
+					<Spin tip="加载业务口 IP 配置…" />
 				</div>
 			</div>
 		);
 	}
 
-	if (!status) {
+	if (!resp) {
 		return (
 			<div className="ibr-console-ops-panel">
 				<div className="ibr-console-ops-section">
 					<Typography.Paragraph type="danger" className="ibr-console-ops-error">
 						{loadError ?? '无法加载状态'}
 					</Typography.Paragraph>
-					<Button onClick={() => void loadStatus()}>重试</Button>
+					<Button onClick={() => void loadData(true)}>重试</Button>
 				</div>
 			</div>
 		);
 	}
 
+	const bakLocked = Boolean(resp.controller_managed_bak && !unlocked);
+	const readOnly = !canWrite || bakLocked || !resp.nics_initialized;
+
 	return (
 		<div className="ibr-console-ops-panel">
-			<Form form={form} component={false} onFinish={(v) => void applyMain(v)}>
-				<div className="ibr-console-ops-section">
-					<div className="ibr-console-ops-section-head">
-						<Typography.Text className="ibr-console-ops-section-title">主网卡</Typography.Text>
-						<div className="ibr-console-ops-actions">
-							<Button
-								type="text"
-								className="ibr-console-ops-text-btn"
-								icon={<ReloadOutlined spin={refreshing} />}
-								onClick={() => void loadStatus()}
-								disabled={refreshing || saving}
-							>
-								刷新
-							</Button>
-							{canWrite ? (
-								<Button
-									type="primary"
-									loading={saving}
-									disabled={writeDisabled || refreshing}
-									onClick={() => form.submit()}
-								>
-									保存并应用
+			{resp.controller_managed_bak ? (
+				<Alert
+					type={bakLocked ? 'warning' : 'error'}
+					showIcon
+					icon={bakLocked ? <LockOutlined /> : <UnlockOutlined />}
+					style={{ marginBottom: 12 }}
+					message={bakLocked ? '当前设备存在控制器下发配置（默认只读锁屏）' : '已解锁本地编辑（注意控制器账本漂移风险）'}
+					description={`检测到：${(resp.controller_bak_files ?? []).join(', ') || '*.bak'}。`}
+					action={
+						canWrite ? (
+							bakLocked ? (
+								<Button size="small" danger onClick={handleUnlock}>
+									解锁编辑
 								</Button>
-							) : null}
-						</div>
-					</div>
-					<div className="ibr-console-ops-card">
-						{!identityReady ? (
-							<Typography.Paragraph type="warning" className="ibr-console-ops-hint">
-								尚未写入 WAN/LAN 身份，请先完成「初始化网卡」后再设定 IP。
-							</Typography.Paragraph>
-						) : !netInitOk ? (
-							<Typography.Paragraph type="warning" className="ibr-console-ops-hint">
-								请先完成网卡初始化并确保 VBRAS 正常启动。
-							</Typography.Paragraph>
-						) : null}
-						{!canWrite ? (
-							<Typography.Paragraph type="secondary" className="ibr-console-ops-hint">
-								当前账号缺少 IBR 写权限（networks.vr-config:write），仅可查看。
-							</Typography.Paragraph>
-						) : null}
-						<div className="ibr-console-set-ip-rows">
-							<div className="ibr-console-set-ip-row">
-								<div className="ibr-console-set-ip-row-meta">
-									<div className="ibr-console-set-ip-row-title">WAN 口</div>
-									<div className="ibr-console-set-ip-row-desc">接口 {wanIf}</div>
-								</div>
-								{canWrite ? (
-									<Form.Item name="public_ip" rules={[WAN_CIDR_RULE]} className="ibr-console-set-ip-field">
-										<Input
-											className="ibr-console-ops-input"
-											placeholder="例如 10.0.0.2/24"
-											disabled={writeDisabled || saving || !wanPci}
-										/>
-									</Form.Item>
-								) : (
-									<Typography.Text className="ibr-console-set-ip-field">
-										{watchedPublicIp || '—'}
-									</Typography.Text>
-								)}
-							</div>
-							<div className="ibr-console-set-ip-row">
-								<div className="ibr-console-set-ip-row-meta">
-									<div className="ibr-console-set-ip-row-title">LAN 口</div>
-									<div className="ibr-console-set-ip-row-desc">接口 {lanIf}</div>
-								</div>
-								{canWrite ? (
-									<Form.Item name="private_ip" rules={[LAN_CIDR_RULE]} className="ibr-console-set-ip-field">
-										<Input
-											className="ibr-console-ops-input"
-											placeholder="例如 192.168.1.1/24"
-											disabled={writeDisabled || saving || !lanPci}
-										/>
-									</Form.Item>
-								) : (
-									<Typography.Text className="ibr-console-set-ip-field">
-										{watchedPrivateIp || '—'}
-									</Typography.Text>
-								)}
-							</div>
-						</div>
-						{applyError || applyLogs.length > 0 ? (
-							<div className="ibr-console-set-ip-result">
-								{applyError ? (
-									<Typography.Paragraph type="danger" className="ibr-console-ops-error">
-										{applyError}
-									</Typography.Paragraph>
-								) : null}
-								{applyLogs.length > 0 ? (
-									<pre className="ibr-console-ops-pre ibr-console-ops-pre--inline">{applyLogs.join('\n')}</pre>
-								) : null}
-							</div>
-						) : null}
-					</div>
-				</div>
-			</Form>
+							) : (
+								<Button size="small" onClick={() => setUnlocked(false)}>
+									恢复锁定
+								</Button>
+							)
+						) : null
+					}
+				/>
+			) : null}
 
 			<div className="ibr-console-ops-section">
 				<div className="ibr-console-ops-section-head">
-					<Typography.Text className="ibr-console-ops-section-title">辅助网卡</Typography.Text>
-					{canWrite && initMode !== 'dhcp' ? (
+					<Typography.Text className="ibr-console-ops-section-title">已接管业务口列表</Typography.Text>
+					<Space size={8}>
 						<Button
-							type="primary"
-							loading={extraSaving}
-							disabled={!extraHasEditable || writeDisabled || refreshing}
-							onClick={() => void applyExtraLans()}
+							type="text"
+							className="ibr-console-ops-text-btn"
+							icon={<ReloadOutlined spin={refreshing} />}
+							onClick={() => void loadData(false)}
+							disabled={refreshing || saving}
 						>
-							保存并应用
+							刷新
 						</Button>
-					) : null}
+						{canWrite ? (
+							<Button
+								type="primary"
+								loading={saving}
+								disabled={readOnly || refreshing}
+								onClick={() => void handleApply()}
+							>
+								保存并应用
+							</Button>
+						) : null}
+					</Space>
 				</div>
+
 				<div className="ibr-console-ops-card">
-					{initMode === 'dhcp' ? (
-						<Typography.Paragraph type="secondary" className="ibr-console-ops-hint">
-							静态模式（三网卡）下才可配置辅助网口。
-						</Typography.Paragraph>
-					) : extraCandidates.length === 0 ? (
-						<Typography.Paragraph type="secondary" className="ibr-console-ops-hint">
-							请在设备侧完成网卡初始化并接管网卡 4–8 后，此处将显示可配置的辅助 LAN 口。
+					{!resp.nics_initialized || (resp.interfaces ?? []).length === 0 ? (
+						<Typography.Paragraph type="warning" className="ibr-console-ops-hint">
+							当前尚未接管任何业务口，请先在「业务网卡管理」中纳管网卡。
 						</Typography.Paragraph>
 					) : (
-						<>
-							<div className="ibr-console-set-ip-rows">
-								{extraCandidates.map((c) => {
-									const label = `NIC#${c.idx}`;
-									const statusText = c.ifname ? (c.attached ? '已挂载' : '未挂载') : '未识别接口名';
-									const descParts = [`接口 ${c.ifname || '-'}`];
-									if (c.currentIp !== '-') descParts.push(`当前 ${c.currentIp}`);
-									descParts.push(statusText);
-									return (
-										<div key={`${label}-${c.pci}`} className="ibr-console-set-ip-row">
-											<div className="ibr-console-set-ip-row-meta">
-												<div className="ibr-console-set-ip-row-title">{label}</div>
-												<div className="ibr-console-set-ip-row-desc">{descParts.join(' · ')}</div>
+						<div className="ibr-console-set-ip-rows">
+							{resp.interfaces.map((row) => {
+								const draft = draftByPci[row.pci] ?? { mode: row.mode, ipv4: row.ipv4, ipv6: row.ipv6 };
+								return (
+									<div key={row.pci} className="ibr-console-set-ip-row">
+										<div className="ibr-console-set-ip-row-meta">
+											<div className="ibr-console-set-ip-row-title">
+												{row.ifname} <Tag>{row.pci}</Tag>
 											</div>
-											{canWrite ? (
-												<Input
-													className="ibr-console-ops-input ibr-console-set-ip-field-input"
-													disabled={!c.attached || !c.ifname || extraSaving || writeDisabled}
-													placeholder="例如 192.168.10.1/24"
-													value={c.ifname ? extraCidrByIfname[c.ifname] ?? '' : ''}
-													onChange={(e) => {
-														if (!c.ifname) return;
-														const v = e.target.value;
-														setExtraCidrByIfname((prev) => ({ ...prev, [c.ifname]: v }));
-													}}
-												/>
-											) : (
-												<Typography.Text className="ibr-console-set-ip-field">
-													{(c.ifname ? extraCidrByIfname[c.ifname] : '') || c.currentIp || '—'}
-												</Typography.Text>
-											)}
+											<div className="ibr-console-set-ip-row-desc">
+												{row.speed_grade && row.speed_grade !== 'unknown' ? row.speed_grade : row.state}
+											</div>
 										</div>
-									);
-								})}
-							</div>
-							{extraError || extraLogs.length > 0 ? (
-								<div className="ibr-console-set-ip-result">
-									{extraError ? (
-										<Typography.Paragraph type="danger" className="ibr-console-ops-error">
-											{extraError}
-										</Typography.Paragraph>
-									) : null}
-									{extraLogs.length > 0 ? (
-										<pre className="ibr-console-ops-pre ibr-console-ops-pre--inline">{extraLogs.join('\n')}</pre>
-									) : null}
-								</div>
-							) : null}
-						</>
+										<Space size={8} wrap align="center">
+											<Segmented
+												size="small"
+												disabled={readOnly || saving}
+												value={draft.mode}
+												options={[
+													{ label: '静态', value: 'static' },
+													{ label: 'DHCP', value: 'dhcp' },
+												]}
+												onChange={(val) =>
+													setDraftByPci((prev) => ({
+														...prev,
+														[row.pci]: { ...draft, mode: val as 'static' | 'dhcp' },
+													}))
+												}
+											/>
+											<Input
+												className="ibr-console-ops-input"
+												style={{ width: 170 }}
+												placeholder={draft.mode === 'dhcp' ? 'DHCP 自动获取' : 'IPv4 CIDR 如 10.0.0.2/24'}
+												disabled={readOnly || saving || draft.mode === 'dhcp'}
+												value={draft.mode === 'dhcp' ? '' : draft.ipv4}
+												onChange={(e) =>
+													setDraftByPci((prev) => ({
+														...prev,
+														[row.pci]: { ...draft, ipv4: e.target.value },
+													}))
+												}
+											/>
+											<Input
+												className="ibr-console-ops-input"
+												style={{ width: 190 }}
+												placeholder="IPv6 CIDR（可选）"
+												disabled={readOnly || saving}
+												value={draft.ipv6}
+												onChange={(e) =>
+													setDraftByPci((prev) => ({
+														...prev,
+														[row.pci]: { ...draft, ipv6: e.target.value },
+													}))
+												}
+											/>
+										</Space>
+									</div>
+								);
+							})}
+						</div>
 					)}
 				</div>
 			</div>
 
-			{loadError ? (
-				<Typography.Paragraph type="warning" className="ibr-console-ops-hint">
-					刷新失败：{loadError}
-				</Typography.Paragraph>
-			) : null}
+			<div className="ibr-console-ops-section">
+				<div className="ibr-console-ops-section-head">
+					<Typography.Text className="ibr-console-ops-section-title">默认路由 / 网关</Typography.Text>
+				</div>
+				<div className="ibr-console-ops-card">
+					<Input
+						className="ibr-console-ops-input"
+						style={{ maxWidth: 280 }}
+						placeholder="IPv4 默认网关（如 10.0.0.1），留空清除"
+						disabled={readOnly || saving}
+						value={defaultGateway}
+						onChange={(e) => setDefaultGateway(e.target.value)}
+					/>
+					{applyError || applyLogs.length > 0 ? (
+						<div className="ibr-console-set-ip-result">
+							{applyError ? (
+								<Typography.Paragraph type="danger" className="ibr-console-ops-error">
+									{applyError}
+								</Typography.Paragraph>
+							) : null}
+							{applyLogs.length > 0 ? (
+								<pre className="ibr-console-ops-pre ibr-console-ops-pre--inline">{applyLogs.join('\n')}</pre>
+							) : null}
+						</div>
+					) : null}
+				</div>
+			</div>
 		</div>
 	);
 };

@@ -34,16 +34,83 @@ function throwIfClishFailed(label: string, res: ClishResult): void {
 	throw new Error(res.error?.trim() || `${label} 配置失败`);
 }
 
+/** 静态模式下将口切到 DHCP：先清除旧静态 IPv4，再写 `ip address dhcp` + `no shutdown` + `do save`。 */
+export async function applyPhysicalInterfaceDhcp(
+	paths: Paths,
+	params: { ifname: string; oldV4Cidr?: string; ensureUp?: boolean },
+): Promise<ClishResult> {
+	const { ifname } = params;
+	const cmds: string[] = [clishInterfaceContext(ifname)];
+	if (params.ensureUp !== false) cmds.push('no shutdown');
+	const oldList = params.oldV4Cidr ? splitCidrs(params.oldV4Cidr) : [];
+	for (const old of oldList) {
+		cmds.push(`no ip address ${old}`);
+	}
+	cmds.push('ip address dhcp');
+	cmds.push('do save');
+	const res = await runClishChain(paths, cmds);
+	throwIfClishFailed(`接口 ${ifname} DHCP`, res);
+	return res;
+}
+
+/** 取消接口 DHCP：`no ip address dhcp` + `do save`。 */
+export async function clearPhysicalInterfaceDhcp(
+	paths: Paths,
+	params: { ifname: string },
+): Promise<ClishResult> {
+	const cmds: string[] = [clishInterfaceContext(params.ifname), 'no ip address dhcp', 'do save'];
+	const res = await runClishChain(paths, cmds);
+	throwIfClishFailed(`接口 ${params.ifname} 取消 DHCP`, res);
+	return res;
+}
+
+/** 解析 `do show running-config` 中各接口是否为 dhcp 模式，以及默认 IPv4 路由网关。 */
+export function parseRunningInterfaceModesAndGateway(runningOutput: string): {
+	dhcpIfKeys: Set<string>;
+	defaultGateway: string;
+} {
+	const dhcpIfKeys = new Set<string>();
+	let defaultGateway = '';
+	if (!runningOutput) return { dhcpIfKeys, defaultGateway };
+	let currentIfKey = '';
+	for (const raw of runningOutput.replace(/\r\n/g, '\n').split('\n')) {
+		const isIndented = /^\s/.test(raw);
+		const trimmed = raw.trim();
+		if (!trimmed) continue;
+		if (trimmed === '!') {
+			currentIfKey = '';
+			continue;
+		}
+		if (!isIndented) {
+			currentIfKey = '';
+			if (/^interface\s+/i.test(trimmed)) {
+				currentIfKey = trimmed.replace(/^interface\s+/i, '').replace(/\s+/g, '').toLowerCase();
+				continue;
+			}
+			const gwMatch = /^ip\s+route\s+0\.0\.0\.0\/0\s+via\s+(\d+\.\d+\.\d+\.\d+)\b/i.exec(trimmed);
+			if (gwMatch && !defaultGateway) {
+				defaultGateway = gwMatch[1]!;
+			}
+			continue;
+		}
+		if (currentIfKey && /^ip\s+address\s+dhcp\b/i.test(trimmed)) {
+			dhcpIfKeys.add(currentIfKey);
+		}
+	}
+	return { dhcpIfKeys, defaultGateway };
+}
+
 /** interfaces.lua: add_interface_v4addr / del_interface_v4addr + set_interface_status(no shutdown)。 */
 export async function applyPhysicalInterfaceIpv4(
 	paths: Paths,
-	params: { ifname: string; cidr: string; oldCidr?: string; ensureUp?: boolean },
+	params: { ifname: string; cidr: string; oldCidr?: string; ensureUp?: boolean; clearDhcp?: boolean },
 ): Promise<ClishResult> {
 	const { ifname, cidr } = params;
 	if (!isCidr(cidr)) throw new Error(`接口 ${ifname} IP 格式错误（需 CIDR）`);
 
 	const cmds: string[] = [clishInterfaceContext(ifname)];
 	if (params.ensureUp !== false) cmds.push('no shutdown');
+	if (params.clearDhcp) cmds.push('no ip address dhcp');
 
 	const oldList = params.oldCidr ? splitCidrs(params.oldCidr) : [];
 	for (const old of oldList) {

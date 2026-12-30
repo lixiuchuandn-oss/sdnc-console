@@ -115,9 +115,10 @@ export function useAppNavSections(domain: AppDomain): NavSection[] {
 				key: 'sub-nics',
 				title: '业务网卡',
 				items: [
-					{ key: '/init', label: '初始化网卡', icon: <ApiOutlined /> },
-					{ key: '/device/ip', label: '设置网口IP', icon: <LaptopOutlined /> },
-					{ key: '/device/nics/expand', label: '辅助网卡管理', icon: <ApiOutlined /> },
+					{ key: '/device/nics', label: '业务网卡管理', icon: <ApiOutlined /> },
+					...(import.meta.env.VITE_HIDE_SET_IP === 'true'
+						? []
+						: [{ key: '/device/ip', label: '设置网口IP', icon: <LaptopOutlined /> }]),
 				],
 			},
 			{

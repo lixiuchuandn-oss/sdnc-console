@@ -1,13 +1,18 @@
 /**
  * 手工回归：npx tsx src/services/network/nicInitClean.selftest.ts
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { isIpv6Cidr } from '../../routes/api/helpers.js';
 import { parseVbrasTapInject } from '../../nicRolesSnapshot.js';
 import {
 	buildFactoryFrrConf,
 	clearLastApplyInterfaceIps,
+	ensureFrrActive,
 	lastApplyHasInterfaceIps,
 	parseVtyshInterfaceBlocks,
+	resetFrrFactoryBaseline,
 	selectFrrVswIpTargets,
 	shouldReapplyLastApplyIps,
 } from './nicInitClean.js';
@@ -99,5 +104,156 @@ assert(frrBase.includes('service integrated-vtysh-config'), '出厂 FRR 应启�
 assert(!/router bgp/i.test(frrBase), '出厂 FRR 不得含 BGP');
 assert(!/segment-routing/i.test(frrBase), '出厂 FRR 不得含 SRv6');
 assert(!/ip route /i.test(frrBase), '出厂 FRR 不得含业务静路');
+
+// resetFrrFactoryBaseline: startAfterReset=false 不得启动 frr，且必须 stop -> 写空 -> reset-failed
+const tmpFrrDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paas-frr-reset-'));
+const tmpFrrConf = path.join(tmpFrrDir, 'frr.conf');
+try {
+	fs.writeFileSync(tmpFrrConf, 'router bgp 65001\n!\n', 'utf8');
+	const callsNoStart: string[] = [];
+	const logsNoStart: string[] = [];
+	const resNoStart = resetFrrFactoryBaseline(logsNoStart, {
+		platform: 'linux',
+		confPath: tmpFrrConf,
+		startAfterReset: false,
+		skipFlushVsw: true,
+		runCmd: (cmd, args) => {
+			callsNoStart.push(`${cmd} ${args.join(' ')}`);
+			return '';
+		},
+	});
+	assert(resNoStart.ok === true, 'startAfterReset=false 应返回 ok=true');
+	const confAfter = fs.readFileSync(tmpFrrConf, 'utf8');
+	assert(!/router bgp 65001/.test(confAfter) && /service integrated-vtysh-config/.test(confAfter), '应写空 frr.conf');
+	assert(callsNoStart[0] === 'systemctl stop frr', '应先 stop frr');
+	assert(callsNoStart.includes('systemctl reset-failed frr'), '应清除 frr 失败计数');
+	assert(!callsNoStart.includes('systemctl start frr'), 'startAfterReset=false 不得调用 systemctl start frr');
+
+	const callsWithStart: string[] = [];
+	const logsWithStart: string[] = [];
+	const resWithStart = resetFrrFactoryBaseline(logsWithStart, {
+		platform: 'linux',
+		confPath: tmpFrrConf,
+		startAfterReset: true,
+		skipFlushVsw: true,
+		runCmd: (cmd, args) => {
+			callsWithStart.push(`${cmd} ${args.join(' ')}`);
+			return '';
+		},
+	});
+	assert(resWithStart.ok === true, 'startAfterReset=true 应返回 ok=true');
+	const idxStop = callsWithStart.indexOf('systemctl stop frr');
+	const idxReset = callsWithStart.indexOf('systemctl reset-failed frr');
+	const idxStart = callsWithStart.indexOf('systemctl start frr');
+	assert(idxStop >= 0 && idxReset > idxStop && idxStart > idxReset, 'startAfterReset=true 顺序应为 stop -> reset-failed -> start');
+} finally {
+	fs.rmSync(tmpFrrDir, { recursive: true, force: true });
+}
+
+// ensureFrrActive 场景 1: 直接 active -> 不重启，recovered=false
+{
+	const calls: string[] = [];
+	const logs: string[] = [];
+	const res = await ensureFrrActive(logs, {
+		platform: 'linux',
+		sleepMs: async () => {},
+		runCmd: (cmd, args) => {
+			calls.push(`${cmd} ${args.join(' ')}`);
+			if (args[0] === 'is-active' && args[1] === 'frr') return 'active';
+			if (args[0] === 'is-active' && args[1] === 'vbras') return 'active';
+			return '';
+		},
+	});
+	assert(res.ok === true && res.recovered === false && res.state === 'active', '场景1: 直接 active 应 ok=true, recovered=false');
+	assert(!calls.some((c) => c.includes('start frr')), '场景1: 不应触发 start frr');
+}
+
+// ensureFrrActive 场景 2: vbras/frr 处于 activating 随后变 active -> 等待后正常返回，不重复 start
+{
+	const calls: string[] = [];
+	const logs: string[] = [];
+	let frrProbe = 0;
+	let vbrasProbe = 0;
+	const res = await ensureFrrActive(logs, {
+		platform: 'linux',
+		waitTimeoutMs: 5000,
+		pollIntervalMs: 100,
+		sleepMs: async () => {},
+		runCmd: (cmd, args) => {
+			calls.push(`${cmd} ${args.join(' ')}`);
+			if (args[0] === 'is-active' && args[1] === 'vbras') {
+				vbrasProbe += 1;
+				return vbrasProbe <= 2 ? 'activating' : 'active';
+			}
+			if (args[0] === 'is-active' && args[1] === 'frr') {
+				frrProbe += 1;
+				if (frrProbe === 1) return 'active';
+				if (frrProbe === 2) {
+					const err = new Error('activating') as Error & { stdout?: string };
+					err.stdout = 'activating\n';
+					throw err;
+				}
+				return 'active';
+			}
+			return '';
+		},
+	});
+	assert(res.ok === true && res.recovered === false, '场景2: 过渡态完成后应正常返回且不算 recovered');
+	assert(vbrasProbe >= 3 && frrProbe >= 3, '场景2: 应轮询等待 vbras/frr 脱离 activating');
+	assert(!calls.some((c) => c.includes('start frr')), '场景2: 等待后已 active 不得触发 start frr');
+}
+
+// ensureFrrActive 场景 3: frr 处于 failed (start-limit-hit) -> reset-failed + start 自动拉活
+{
+	const calls: string[] = [];
+	const logs: string[] = [];
+	let recovered = false;
+	const res = await ensureFrrActive(logs, {
+		platform: 'linux',
+		sleepMs: async () => {},
+		runCmd: (cmd, args) => {
+			calls.push(`${cmd} ${args.join(' ')}`);
+			if (args[0] === 'is-active' && args[1] === 'vbras') return 'active';
+			if (args[0] === 'is-active' && args[1] === 'frr') {
+				if (recovered) return 'active';
+				const err = new Error('failed') as Error & { stdout?: string };
+				err.stdout = 'failed\n';
+				throw err;
+			}
+			if (args[0] === 'start' && args[1] === 'frr') {
+				recovered = true;
+				return '';
+			}
+			return '';
+		},
+	});
+	assert(res.ok === true && res.recovered === true && res.state === 'active', '场景3: failed 应通过 reset-failed + start 自动恢复');
+	const idxReset = calls.indexOf('systemctl reset-failed frr');
+	const idxStart = calls.indexOf('systemctl start frr');
+	assert(idxReset >= 0 && idxStart > idxReset, '场景3: 必须先 reset-failed 再 start');
+}
+
+// ensureFrrActive 场景 4: 兜底拉起仍失败 -> 返回 ok=false 且带清晰错误
+{
+	const logs: string[] = [];
+	const res = await ensureFrrActive(logs, {
+		platform: 'linux',
+		sleepMs: async () => {},
+		runCmd: (_cmd, args) => {
+			if (args[0] === 'is-active' && args[1] === 'vbras') return 'active';
+			if (args[0] === 'is-active' && args[1] === 'frr') {
+				const err = new Error('failed') as Error & { stdout?: string };
+				err.stdout = 'failed\n';
+				throw err;
+			}
+			if (args[0] === 'start' && args[1] === 'frr') {
+				throw new Error('Job for frr.service failed');
+			}
+			return '';
+		},
+	});
+	assert(res.ok === false && res.recovered === false && res.state === 'failed', '场景4: 兜底失败必须返回 ok=false');
+	assert(Boolean(res.error && res.error.includes('FRR')), '场景4: 必须带清晰 FRR 错误描述');
+}
 
 console.log('nicInitClean.selftest: ok');

@@ -1,4 +1,4 @@
-/** 与 status 身份字段一致：WAN/LAN 只认 state 投影的 wan_pci/lan_pci，禁止 PCI 下标。 */
+/** 仪表板与业务网卡管理工具函数：业务口不再区分 WAN/LAN，仅保护管理面 PCI。 */
 
 export type PciNicBrief = {
 	pci?: string;
@@ -7,16 +7,6 @@ export type PciNicBrief = {
 	driver?: string;
 	vpp_ifname?: string;
 };
-
-export function resolveWanLanPci(params: {
-	wanPci?: string | null;
-	lanPci?: string | null;
-}): { wanPci: string; lanPci: string } {
-	return {
-		wanPci: String(params.wanPci ?? '').trim(),
-		lanPci: String(params.lanPci ?? '').trim(),
-	};
-}
 
 export type NicRoleRowLike = {
 	pci?: string;
@@ -79,19 +69,40 @@ export function formatPciNicSelectLabel(nic: PciNicBrief | null | undefined, rol
 	return parts.join(' · ') || pci;
 }
 
-/** 初始化/扩容候选：排除管理口与已纳入业务清单的 PCI。 */
+/** 汇总受保护的管理口 PCI（优先使用后端返回的 protected_mgmt_pcis，向后兼容仅 mgmt_pci）。 */
+export function resolveProtectedMgmtPcis(params: {
+	mgmtPci?: string | null;
+	controlPlanePci?: string | null;
+	protectedMgmtPcis?: (string | null | undefined)[] | null;
+}): string[] {
+	const set = new Set<string>();
+	const mgmt = String(params.mgmtPci ?? '').trim();
+	const cp = String(params.controlPlanePci ?? '').trim();
+	if (mgmt) set.add(mgmt);
+	if (cp) set.add(cp);
+	for (const item of params.protectedMgmtPcis ?? []) {
+		const p = String(item ?? '').trim();
+		if (p) set.add(p);
+	}
+	return Array.from(set);
+}
+
+/** 初始化/扩容候选：排除受保护管理口与已纳入业务清单的 PCI。 */
 export function buildUnattachedPciSelectOptions(params: {
 	pciNics: PciNicBrief[] | null | undefined;
 	mgmtPci: string | null | undefined;
+	protectedMgmtPcis?: (string | null | undefined)[] | null;
 	attachedPcis: string[] | null | undefined;
 	roles?: NicRoleRowLike[] | null;
 }): { label: string; value: string }[] {
 	const attached = new Set((params.attachedPcis ?? []).map((x) => String(x).trim()).filter(Boolean));
-	const mgmt = String(params.mgmtPci ?? '').trim();
+	const protectedMgmt = new Set(
+		resolveProtectedMgmtPcis({ mgmtPci: params.mgmtPci, protectedMgmtPcis: params.protectedMgmtPcis }),
+	);
 	const out: { label: string; value: string }[] = [];
 	for (const n of params.pciNics ?? []) {
 		const pci = String(n?.pci ?? '').trim();
-		if (!pci || pci === mgmt || attached.has(pci)) continue;
+		if (!pci || protectedMgmt.has(pci) || attached.has(pci)) continue;
 		out.push({
 			value: pci,
 			label: formatPciNicSelectLabel(n, findNicRoleByPci(params.roles, pci)),

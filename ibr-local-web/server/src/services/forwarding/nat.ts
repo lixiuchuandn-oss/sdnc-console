@@ -1,8 +1,51 @@
-import type { Paths } from '../../vrwizard.js';
-import { detectWanVppIfname } from './wanDetect.js';
+import { loadState, pciToVppCliIfname, readNicRolesConf, saveState, type Paths } from '../../vrwizard.js';
 import { csmIfnameForScript, isForwardingMock, runClishStdin, runCsmScript, type ClishResult } from './clishCsm.js';
 
 const DEFAULT_GROUP_ID = 6;
+
+/** 从已接管业务口池（os_nic_attach_pci）列举 NAT 外网出接口候选名。 */
+export function listNatOutInterfaceCandidates(paths: Paths): string[] {
+	try {
+		const state = loadState(paths) as Record<string, unknown>;
+		const attach = Array.isArray(state.os_nic_attach_pci)
+			? (state.os_nic_attach_pci as unknown[]).map((x) => String(x ?? '').trim()).filter(Boolean)
+			: [];
+		const rolesConf = readNicRolesConf(paths) as { roles?: Array<Record<string, unknown>> } | null;
+		const roles = Array.isArray(rolesConf?.roles) ? rolesConf!.roles! : [];
+		const out: string[] = [];
+		for (const pci of attach) {
+			const row = roles.find((r) => r && typeof r === 'object' && String(r.pci ?? '').trim() === pci);
+			const vbras = row && typeof row.vbras === 'object' && row.vbras ? (row.vbras as Record<string, unknown>) : null;
+			let name = typeof vbras?.name === 'string' ? vbras.name.trim() : '';
+			if (!name) {
+				try {
+					name = pciToVppCliIfname(pci);
+				} catch {
+					name = '';
+				}
+			}
+			if (name && !out.includes(name)) out.push(name);
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+function readSavedNatOutIfname(paths: Paths): string {
+	try {
+		const state = loadState(paths) as Record<string, unknown>;
+		return typeof state.nat_out_ifname === 'string' ? state.nat_out_ifname.trim() : '';
+	} catch {
+		return '';
+	}
+}
+
+function saveNatOutIfname(paths: Paths, ifname: string): void {
+	const state = loadState(paths) as Record<string, unknown>;
+	state.nat_out_ifname = ifname.trim() || null;
+	saveState(paths, state);
+}
 
 async function runShowRunning(paths: Paths): Promise<ClishResult> {
 	return runClishStdin('do show running-config', paths);
@@ -33,24 +76,29 @@ export async function natGlobalFromDevice(paths: Paths): Promise<{
 	group_exists: boolean;
 	enabled: boolean;
 	use_wan_ip_as_pool: boolean;
+	available_interfaces: string[];
 }> {
+	const available = listNatOutInterfaceCandidates(paths);
+	const savedIf = readSavedNatOutIfname(paths);
 	if (isForwardingMock(paths)) {
 		return {
 			group_id: DEFAULT_GROUP_ID,
-			wan_if: '',
+			wan_if: savedIf || available[0] || '',
 			group_exists: false,
 			enabled: false,
 			use_wan_ip_as_pool: true,
+			available_interfaces: available,
 		};
 	}
 	const res = await runShowRunning(paths);
 	if (!res.ok) {
 		return {
 			group_id: DEFAULT_GROUP_ID,
-			wan_if: detectWanVppIfname(paths),
+			wan_if: savedIf,
 			group_exists: false,
 			enabled: false,
 			use_wan_ip_as_pool: true,
+			available_interfaces: available,
 		};
 	}
 	const output = res.output;
@@ -84,7 +132,7 @@ export async function natGlobalFromDevice(paths: Paths): Promise<{
 			}
 		}
 	}
-	if (!wanIf) wanIf = detectWanVppIfname(paths);
+	if (!wanIf) wanIf = savedIf;
 	const groupExists = natGroupExistsFromRc(output, groupId);
 	const outsideOnIf = natOutsideOnIfFromRc(output, groupId);
 	const enabled = groupExists && outsideOnIf;
@@ -94,6 +142,7 @@ export async function natGlobalFromDevice(paths: Paths): Promise<{
 		group_exists: groupExists,
 		enabled,
 		use_wan_ip_as_pool: true,
+		available_interfaces: available,
 	};
 }
 
@@ -106,6 +155,7 @@ export async function getNatStatus(paths: Paths) {
 			group_id: g.group_id,
 			use_wan_ip_as_pool: g.use_wan_ip_as_pool,
 			group_exists: g.group_exists,
+			available_interfaces: g.available_interfaces,
 		},
 	};
 }
@@ -117,16 +167,17 @@ export async function enableNat(
 	const groupId = DEFAULT_GROUP_ID;
 	let wanIf = (body.wan_if ?? '').trim();
 	if (!wanIf || /未绑定|检测中/.test(wanIf) || wanIf.includes('(') || wanIf.includes(')')) {
-		wanIf = detectWanVppIfname(paths);
+		wanIf = readSavedNatOutIfname(paths);
 	}
 	if (!wanIf) {
 		return {
-			error: '未检测到有效的 WAN 口，请先在「网络配置/重置网卡」中完成 WAN/LAN 识别后再启用 NAT。',
+			error: '请选择一个已接管的业务网口作为 NAT 外网出接口。',
 		};
 	}
 	const useWanIp = body.use_wan_ip_as_pool !== false;
 
 	if (isForwardingMock(paths)) {
+		saveNatOutIfname(paths, wanIf);
 		return { ok: true, mock: true, global: await natGlobalFromDevice(paths) };
 	}
 
@@ -149,6 +200,7 @@ export async function enableNat(
 	);
 	if (!resEnable.ok) return { error: resEnable.error };
 
+	saveNatOutIfname(paths, wanIf);
 	return {
 		ok: true,
 		global: await natGlobalFromDevice(paths),
@@ -195,19 +247,19 @@ export async function disableNat(paths: Paths): Promise<Record<string, unknown>>
 export async function toggleNatUseWanIp(paths: Paths, enabled: boolean): Promise<Record<string, unknown>> {
 	const g = await natGlobalFromDevice(paths);
 	const groupId = g.group_id;
-	const wanIf = (g.wan_if ?? '').trim() || detectWanVppIfname(paths);
+	const wanIf = (g.wan_if ?? '').trim();
 
 	if (isForwardingMock(paths)) {
 		return { ok: true, mock: true, global: g };
 	}
 	if (!g.enabled) {
-		return { error: '请先启用 NAT，再配置是否使用 WAN 口 IP 作为 SNAT 地址。' };
+		return { error: '请先启用 NAT，再配置是否使用外网口 IP 作为 SNAT 地址。' };
 	}
 	if (!g.group_exists) {
 		return { error: `地址池 group ${groupId} 在设备配置中不存在，请先启用 NAT。` };
 	}
 	if (!wanIf) {
-		return { error: '未检测到有效的 WAN 口，请先在「网络配置/重置网卡」中完成 WAN/LAN 识别后再重试。' };
+		return { error: '未指定 NAT 外网出接口，请先启用 NAT 并选择有效业务网口后再重试。' };
 	}
 
 	const opt = enabled ? 'nat_group_address_config_by_if' : 'nat_no_group_address_config_by_if';
@@ -292,7 +344,7 @@ export async function getNatEntries(paths: Paths): Promise<{ entries?: NatEntry[
 		if (idx >= parts.length || parts[idx]!.toLowerCase() !== 'inside') continue;
 		let i = idx + 1;
 		if (i >= parts.length) continue;
-		let insideIp = parts[i]!;
+		const insideIp = parts[i]!;
 		i += 1;
 		let insidePort: number | null = null;
 		if (i < parts.length && /^\d+$/.test(parts[i]!)) {

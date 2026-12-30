@@ -2,6 +2,17 @@ import { Router } from 'express';
 import { checkVrNameWithCsmctl, parseRegisterVrIdentityText, type CsmctlNameCheckResult } from '../../lib/csmctlNameCheck.js';
 import { httpRequestJson } from '../../lib/httpsInsecure.js';
 import { kickManagementIpReport, reportManagementIpToSdnc } from '../../lib/managementIpReporter.js';
+import { triggerServiceReachabilityProbeNow } from '../../lib/serviceReachability.js';
+import { persistMgmtContextChanges, resolveMgmtProtectionContext } from '../../services/network/mgmtNicResolver.js';
+import {
+	MgmtRouteError,
+	createMgmtRoute,
+	deleteMgmtRoute,
+	getMgmtRoutesOverview,
+	readMgmtRoutesFileText,
+	reconcileMgmtRoutes,
+	updateMgmtRoute,
+} from '../../services/network/mgmtRoutes.js';
 import {
 	clearSdncCsmctlConfig,
 	normalizeHostPort,
@@ -29,8 +40,11 @@ import {
 } from '../../services/forwarding/forwardingExtended.js';
 import { tracePayload } from './helpers.js';
 import {
+	computeNicsInitialized,
 	getPaths,
+	listPciNicsDetailed,
 	loadState,
+	readNicRolesConf,
 	readVrcontrolConf,
 	readVrcontrolConfText,
 	readVrcontrolString,
@@ -124,6 +138,8 @@ export function createConfigSysRouter(customDeps?: ConfigSysRouterDeps): Router 
 		// 旧读者（上报、SASE）仍读 compute_tower_base；概览不再把它展示为 Compute Tower。
 		conf.compute_tower_base = base;
 		writeVrcontrolConf(paths, conf);
+		triggerServiceReachabilityProbeNow();
+		kickMgmtReport('sdnc-config-save');
 		res.json({ ok: true });
 	});
 
@@ -144,6 +160,8 @@ export function createConfigSysRouter(customDeps?: ConfigSysRouterDeps): Router 
 				delete (state.last_apply as Record<string, unknown>).manageip;
 				saveState(paths, state);
 			}
+			kickMgmtReport('sdnc-config-save');
+			triggerServiceReachabilityProbeNow();
 			res.json({ ok: true, cleared: true });
 			return;
 		}
@@ -157,6 +175,8 @@ export function createConfigSysRouter(customDeps?: ConfigSysRouterDeps): Router 
 		lastApply.manageip = address;
 		state.last_apply = lastApply;
 		saveState(paths, state);
+		triggerServiceReachabilityProbeNow();
+		kickMgmtReport('sdnc-config-save');
 		res.json({ ok: true });
 	});
 
@@ -189,6 +209,128 @@ export function createConfigSysRouter(customDeps?: ConfigSysRouterDeps): Router 
 	};
 	r.post('/sys/sdnc/report-management-ip', (req, res) => void reportManagementIpHandler(req, res));
 	r.post('/sys/tower/report-management-ip', (req, res) => void reportManagementIpHandler(req, res));
+
+	const syncAfterMgmtRouteChange = async (
+		paths: ReturnType<typeof getPaths>,
+		requestLocalAddress: string | null | undefined,
+	) => {
+		try {
+			const state = loadState(paths) as Record<string, unknown>;
+			const rolesConf = readNicRolesConf(paths);
+			const pciNics = listPciNicsDetailed({ rolesConf });
+			const ctx = await resolveMgmtProtectionContext({
+				paths,
+				state,
+				pciNics,
+				requestLocalAddress: requestLocalAddress ?? null,
+				persistFromSession: computeNicsInitialized(state),
+			});
+			if (ctx.stateChanged) persistMgmtContextChanges(paths, ctx);
+		} catch {
+			/* 保护集刷新失败不阻断已生效的路由响应 */
+		}
+		triggerServiceReachabilityProbeNow();
+		kickMgmtReport('mgmt-route-change');
+	};
+
+	const sendMgmtRouteError = (res: Parameters<Parameters<Router['get']>[1]>[1], e: unknown) => {
+		if (e instanceof MgmtRouteError) {
+			res.status(e.status).json({
+				ok: false,
+				error: e.message,
+				...(e.suggestedCidr ? { suggested_cidr: e.suggestedCidr } : {}),
+			});
+			return;
+		}
+		res.status(500).json({ ok: false, error: e instanceof Error ? e.message : String(e) });
+	};
+
+	r.get('/sys/mgmt-routes', async (req, res) => {
+		try {
+			const paths = resolvePaths();
+			const overview = await getMgmtRoutesOverview({
+				paths,
+				requestLocalAddress: req.socket?.localAddress ?? null,
+			});
+			res.json(overview);
+		} catch (e) {
+			sendMgmtRouteError(res, e);
+		}
+	});
+
+	r.post('/sys/mgmt-routes', async (req, res) => {
+		try {
+			const paths = resolvePaths();
+			const result = await createMgmtRoute({
+				paths,
+				input: (req.body ?? {}) as Record<string, unknown>,
+				requestLocalAddress: req.socket?.localAddress ?? null,
+				requestRemoteAddress: req.socket?.remoteAddress ?? null,
+			});
+			await syncAfterMgmtRouteChange(paths, req.socket?.localAddress ?? null);
+			res.json(result);
+		} catch (e) {
+			sendMgmtRouteError(res, e);
+		}
+	});
+
+	r.put('/sys/mgmt-routes/:id', async (req, res) => {
+		try {
+			const paths = resolvePaths();
+			const id = String(req.params?.id ?? '').trim();
+			const result = await updateMgmtRoute({
+				paths,
+				id,
+				input: (req.body ?? {}) as Record<string, unknown>,
+				requestLocalAddress: req.socket?.localAddress ?? null,
+				requestRemoteAddress: req.socket?.remoteAddress ?? null,
+			});
+			await syncAfterMgmtRouteChange(paths, req.socket?.localAddress ?? null);
+			res.json(result);
+		} catch (e) {
+			sendMgmtRouteError(res, e);
+		}
+	});
+
+	r.delete('/sys/mgmt-routes/:id', async (req, res) => {
+		try {
+			const paths = resolvePaths();
+			const id = String(req.params?.id ?? '').trim();
+			const result = await deleteMgmtRoute({
+				paths,
+				id,
+				requestLocalAddress: req.socket?.localAddress ?? null,
+				requestRemoteAddress: req.socket?.remoteAddress ?? null,
+			});
+			await syncAfterMgmtRouteChange(paths, req.socket?.localAddress ?? null);
+			res.json(result);
+		} catch (e) {
+			sendMgmtRouteError(res, e);
+		}
+	});
+
+	r.post('/sys/mgmt-routes/reconcile', async (req, res) => {
+		try {
+			const paths = resolvePaths();
+			const result = await reconcileMgmtRoutes({ paths });
+			if (result.applied > 0) {
+				await syncAfterMgmtRouteChange(paths, req.socket?.localAddress ?? null);
+			}
+			res.json(result);
+		} catch (e) {
+			sendMgmtRouteError(res, e);
+		}
+	});
+
+	r.get('/sys/mgmt-routes/file', (_req, res) => {
+		try {
+			const paths = resolvePaths();
+			const file = readMgmtRoutesFileText(paths);
+			res.json({ ok: true, ...file });
+		} catch (e) {
+			res.status(500).json({ ok: false, error: (e as Error).message || '读取失败' });
+		}
+	});
 
 	/**
 	 * 设备身份（registervr.conf）
@@ -320,6 +462,7 @@ export function createConfigSysRouter(customDeps?: ConfigSysRouterDeps): Router 
 			const content = typeof req.body?.content === 'string' ? String(req.body.content) : '';
 			const paths = getPaths();
 			writeVrcontrolConfText(paths, content);
+			kickMgmtReport('sdnc-config-save');
 			res.json({ ok: true });
 		} catch (e) {
 			const msg = (e as Error).message || '保存失败';
@@ -422,6 +565,8 @@ export function createConfigSysRouter(customDeps?: ConfigSysRouterDeps): Router 
 		lastApply.manageip = manageip;
 		state.last_apply = lastApply;
 		saveState(paths, state);
+		triggerServiceReachabilityProbeNow();
+		kickMgmtReport('sdnc-config-save');
 		res.json({ ok: true });
 	});
 

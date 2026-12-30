@@ -10,6 +10,7 @@ import {
 	InputNumber,
 	Modal,
 	Row,
+	Select,
 	Space,
 	Spin,
 	Switch,
@@ -43,18 +44,21 @@ type NatGlobal = {
 	group_id: number;
 	use_wan_ip_as_pool: boolean;
 	group_exists: boolean;
+	available_interfaces?: string[];
 };
 
 /** 三页共用的 NAT 全局配置抽屉（本文件内私有） */
 function NatGlobalConfigDrawer(props: { open: boolean; onClose: () => void }) {
 	const [loading, setLoading] = useState(false);
 	const [g, setG] = useState<NatGlobal | null>(null);
+	const [selectedIf, setSelectedIf] = useState('');
 
 	const load = useCallback(async () => {
 		setLoading(true);
 		try {
 			const { data } = await api.get<{ global: NatGlobal }>('/forwarding/nat/status');
 			setG(data.global);
+			setSelectedIf(data.global.wan_if || data.global.available_interfaces?.[0] || '');
 		} catch (e) {
 			message.error(e instanceof Error ? e.message : '加载 NAT 状态失败');
 		} finally {
@@ -67,8 +71,12 @@ function NatGlobalConfigDrawer(props: { open: boolean; onClose: () => void }) {
 	}, [props.open, load]);
 
 	const enable = async () => {
+		if (!selectedIf.trim()) {
+			message.warning('请先选择外网出接口');
+			return;
+		}
 		try {
-			await api.post('/forwarding/nat/enable', { wan_if: g?.wan_if ?? '', use_wan_ip_as_pool: g?.use_wan_ip_as_pool !== false });
+			await api.post('/forwarding/nat/enable', { wan_if: selectedIf.trim(), use_wan_ip_as_pool: g?.use_wan_ip_as_pool !== false });
 			message.success('已下发启用 NAT');
 			void load();
 		} catch (e) {
@@ -109,10 +117,20 @@ function NatGlobalConfigDrawer(props: { open: boolean; onClose: () => void }) {
 										（地址组已存在且 WAN 口已启用外网侧 NAT）
 									</Typography.Text>
 								</Descriptions.Item>
-								<Descriptions.Item label="WAN 外网口">
-									<Typography.Text code style={{ wordBreak: 'break-all' }}>
-										{g.wan_if || '—'}
-									</Typography.Text>
+								<Descriptions.Item label="外网出接口">
+									{g.enabled ? (
+										<Typography.Text code style={{ wordBreak: 'break-all' }}>
+											{g.wan_if || '—'}
+										</Typography.Text>
+									) : (
+										<Select
+											style={{ width: '100%' }}
+											placeholder="选择已接管的业务网口"
+											value={selectedIf || undefined}
+											onChange={(v) => setSelectedIf(String(v ?? ''))}
+											options={(g.available_interfaces ?? []).map((name) => ({ label: name, value: name }))}
+										/>
+									)}
 								</Descriptions.Item>
 								<Descriptions.Item label="NAT 地址组 ID">{g.group_id}</Descriptions.Item>
 								<Descriptions.Item label="地址组是否已存在">

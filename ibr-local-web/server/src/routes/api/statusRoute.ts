@@ -1,10 +1,19 @@
 import type { Router } from 'express';
 import os from 'node:os';
 import { fetchVbrasInterfaceTelemetry, lookupVbrasTeleIp } from '../../nicRolesSnapshot.js';
+import { resolveMgmtIpv4Detailed } from '../../lib/managementIpReporter.js';
 import { serviceReachabilityForStatus } from '../../lib/serviceReachability.js';
 import { readSdncConsoleBase, readSdncCsmctlAddress } from '../../lib/sdncServiceConfig.js';
 import { ensureNicRolesSnapshotFresh, resolveOsNicAttachPci } from '../../services/network/netApply.js';
-import { ensureMgmtPciInState, readNicIdentity } from '../../services/network/nicIdentity.js';
+import {
+	findOsIpv4ForPci,
+	isValidIpv4,
+	persistMgmtContextChanges,
+	resolveMgmtProtectionContext,
+	type MgmtProtectionContext,
+} from '../../services/network/mgmtNicResolver.js';
+import { readNicIdentity } from '../../services/network/nicIdentity.js';
+import { detectControllerBakFiles } from '../../services/network/nicPoolOccupation.js';
 import {
 	EMPTY_SYSTEM_STATS,
 	readOsPrettyName,
@@ -22,7 +31,6 @@ import {
 	listPciNicsDetailed,
 	describePciNicForStatus,
 	loadState,
-	normalizeInitMode,
 	normalizeVppCliIfname,
 	nicRolesSnapshotCriticallyStale,
 	nicRolesSnapshotNeedsRefresh,
@@ -31,7 +39,6 @@ import {
 	readRegisterVrName,
 	readVrcontrolString,
 	runVbrasCli,
-	saveState,
 	speedMbpsToGrade,
 	type SystemStats,
 } from '../../vrwizard.js';
@@ -41,11 +48,10 @@ let lastAutoNicRolesSyncMs = 0;
 const AUTO_NIC_ROLES_SYNC_MS = 15_000;
 
 export function registerStatusRoute(r: Router): void {
-	r.get('/status', async (_req, res) => {
+	r.get('/status', async (req, res) => {
 		const degraded: string[] = [];
 		const paths = getPaths();
 		const state = loadState(paths);
-		const initMode = normalizeInitMode(state.init_mode);
 		const sdnc_csmctl_address = readSdncCsmctlAddress(paths);
 		const sdwan_manageip = sdnc_csmctl_address;
 		const sdnc_console_base = readSdncConsoleBase(paths);
@@ -55,12 +61,7 @@ export function registerStatusRoute(r: Router): void {
 		const pcis = pciNicsDetailed.length > 0 ? pciNicsDetailed.map((x) => x.pci) : listAvailablePciNics({ rolesConf });
 		const attachPci = resolveOsNicAttachPci(state, rolesConf);
 		const stateRec = state as Record<string, unknown>;
-		const { filled: mgmtFilled } = ensureMgmtPciInState(stateRec, pciNicsDetailed);
-		if (mgmtFilled) saveState(paths, stateRec);
-		const identity = readNicIdentity(stateRec);
-		const mgmtPci = identity.mgmtPci;
-		const wanPci = identity.wanPci;
-		const lanPci = identity.lanPci;
+		const requestLocalAddress = req.socket?.localAddress ?? null;
 		const nicsInitialized = computeNicsInitialized(state);
 		const vrName = readRegisterVrName(paths);
 
@@ -86,7 +87,61 @@ export function registerStatusRoute(r: Router): void {
 				(e) => ({ ok: false as const, v: '', err: e instanceof Error ? e.message : String(e) }),
 			),
 			fetchVbrasInterfaceTelemetry(paths),
+			resolveMgmtProtectionContext({
+				paths,
+				state: stateRec,
+				pciNics: pciNicsDetailed,
+				requestLocalAddress,
+				// 未完成网卡初始化前仅实时预览，不在只读 /status 抢先写死 mgmt_pci（避免出厂重标时被旧页跳回或轮询回锁）；
+				// 已初始化老机若历史上缺 mgmt_pci 仍允许补齐写盘。
+				persistFromSession: nicsInitialized,
+			}),
 		]);
+
+		let mgmtCtx: MgmtProtectionContext;
+		if (settled[4]?.status === 'fulfilled') {
+			mgmtCtx = settled[4].value;
+			if (mgmtCtx.stateChanged) persistMgmtContextChanges(paths, mgmtCtx);
+		} else {
+			degraded.push('mgmt_nic_probe');
+			const fallbackId = readNicIdentity(stateRec);
+			mgmtCtx = {
+				mgmtPci: fallbackId.mgmtPci,
+				mgmtPciLocked: Boolean(fallbackId.mgmtPci),
+				sessionMgmtPci: fallbackId.mgmtPci,
+				effectiveAccessPcis: fallbackId.mgmtPci ? [fallbackId.mgmtPci] : [],
+				mgmtPcis: fallbackId.mgmtPci ? [fallbackId.mgmtPci] : [],
+				mgmtPciFilled: false,
+				effectiveMgmtPci: fallbackId.mgmtPci,
+				controlPlanePci: fallbackId.controlPlanePci ?? null,
+				controlPlanePciChanged: false,
+				controlPlanePcis: fallbackId.controlPlanePci ? [fallbackId.controlPlanePci] : [],
+				mgmtRoutePcis: [],
+				requestLocalOsPcis: [],
+				protectedMgmtPcis: [fallbackId.mgmtPci, fallbackId.controlPlanePci].filter((x): x is string => Boolean(x)),
+				isSeparated: Boolean(fallbackId.mgmtPci && fallbackId.controlPlanePci && fallbackId.controlPlanePci !== fallbackId.mgmtPci),
+				usedRuntimeFallback: false,
+				stateChanged: false,
+				controlPlaneRoutes: {
+					hasConfiguredTarget: false,
+					sdnc: null,
+					csmctl: null,
+					primaryPci: null,
+					controlPlanePcis: [],
+					primarySrcIpv4: '',
+				},
+				requestLocal: { ip: '', isLoopback: false, ifnames: [], pcis: [] },
+			};
+		}
+
+		const displayMgmtPci = mgmtCtx.sessionMgmtPci;
+		const reportedMgmt = await resolveMgmtIpv4Detailed(paths, {
+			state: stateRec,
+			rolesConf,
+			pciNicsDetailed,
+			osNicState,
+			controlPlaneRoutes: mgmtCtx.controlPlaneRoutes,
+		});
 
 		let stats: SystemStats = { ...EMPTY_SYSTEM_STATS };
 		if (settled[0]?.status === 'fulfilled') stats = settled[0].value;
@@ -120,9 +175,9 @@ export function registerStatusRoute(r: Router): void {
 
 		const criticalNicStale = nicRolesSnapshotCriticallyStale(rolesConf, pcis);
 		const nicStale = nicRolesSnapshotNeedsRefresh(rolesConf, { vbrasIfTele, pcis, attachPci });
-		if (nicStale) {
+		if (nicStale || mgmtCtx.stateChanged) {
 			const now = Date.now();
-			if (criticalNicStale || now - lastAutoNicRolesSyncMs >= AUTO_NIC_ROLES_SYNC_MS) {
+			if (criticalNicStale || mgmtCtx.stateChanged || now - lastAutoNicRolesSyncMs >= AUTO_NIC_ROLES_SYNC_MS) {
 				lastAutoNicRolesSyncMs = now;
 				const fresh = await ensureNicRolesSnapshotFresh(paths, {
 					pcis,
@@ -138,7 +193,7 @@ export function registerStatusRoute(r: Router): void {
 		const findByPci = (pci: string) => roles.find((row) => row && typeof row === 'object' && (row as any).pci === pci);
 		const buildNetEntry = (
 			pci: string,
-			role: 'mgmt' | 'wan' | 'lan',
+			role: 'mgmt' | 'control_plane' | 'dataplane',
 			tele: Map<string, { state: string; ip: string }> | null,
 		) => {
 			const row = findByPci(pci);
@@ -174,8 +229,15 @@ export function registerStatusRoute(r: Router): void {
 			}
 			if (!displayName && vppOk) displayName = normalizeVppCliIfname(String(vInfo.name ?? ''));
 
-			// 已接 vbras 的口只用 VPP 地址；OS 兜底仅用于未接管的 OS 网口
-			if (!vppOk && ip === '-' && stOs?.ipv4) ip = stOs.ipv4;
+			// 已接 vbras 的口只用 VPP 地址；OS 兜底仅用于未接管的 OS 网口（含 bridge/bond/VLAN 下追）
+			if (!vppOk && ip === '-') {
+				if (stOs?.ipv4) {
+					ip = stOs.ipv4;
+				} else if (role === 'mgmt' || role === 'control_plane') {
+					const bridgedIp = findOsIpv4ForPci(pci, pciNicsDetailed, osNicState);
+					if (bridgedIp) ip = bridgedIp;
+				}
+			}
 
 			const hw =
 				vInfo && vInfo.vpp_hw && typeof vInfo.vpp_hw === 'object' ? (vInfo.vpp_hw as Record<string, unknown>) : null;
@@ -293,47 +355,53 @@ export function registerStatusRoute(r: Router): void {
 			};
 		};
 
-		const net_overview: Record<string, unknown> = {};
-		const overviewByRole: Record<'mgmt' | 'wan' | 'lan', string | null> = {
-			mgmt: mgmtPci,
-			wan: wanPci,
-			lan: lanPci,
+		const dataplane = attachPci.map((pci) => buildNetEntry(pci, 'dataplane', vbrasIfTele));
+		const net_overview: Record<string, unknown> = {
+			mgmt: displayMgmtPci
+				? buildNetEntry(displayMgmtPci, 'mgmt', vbrasIfTele)
+				: {
+						role: 'mgmt',
+						attached: false,
+						source: 'os',
+						pci: null,
+						name: '-',
+						ip: '-',
+						gateway: null,
+						rate: '-',
+						display: '请使用管理地址打开本页',
+						link: null,
+						os_ifname: null,
+						nic_os: null,
+						nic_vbras: null,
+						identity_missing: true,
+					},
+			control_plane: null,
+			dataplane,
 		};
-		for (const k of ['mgmt', 'wan', 'lan'] as const) {
-			const pci = overviewByRole[k];
-			if (!pci) {
-				net_overview[k] = {
-					role: k,
-					attached: false,
-					source: 'os',
-					pci: null,
-					name: '-',
-					ip: '-',
-					gateway: null,
-					rate: '-',
-					display: '未初始化身份',
-					link: null,
-					os_ifname: null,
-					nic_os: null,
-					nic_vbras: null,
-					identity_missing: true,
-				};
-				continue;
+		const accessSet = new Set([displayMgmtPci, ...mgmtCtx.effectiveAccessPcis].filter((x): x is string => Boolean(x)));
+		if (mgmtCtx.controlPlanePci && !accessSet.has(mgmtCtx.controlPlanePci)) {
+			const cpEntry = buildNetEntry(mgmtCtx.controlPlanePci, 'control_plane', vbrasIfTele);
+			if (cpEntry.ip === '-') {
+				const matchedHit = [mgmtCtx.controlPlaneRoutes.sdnc, mgmtCtx.controlPlaneRoutes.csmctl].find(
+					(h) => h?.ok && h.pcis.includes(mgmtCtx.controlPlanePci!) && isValidIpv4(h.src),
+				);
+				if (matchedHit?.src) {
+					cpEntry.ip = matchedHit.src;
+					cpEntry.display = cpEntry.rate !== '-' ? `${cpEntry.ip} / ${cpEntry.rate}` : cpEntry.ip;
+				}
 			}
-			net_overview[k] = buildNetEntry(pci, k, vbrasIfTele);
+			net_overview.control_plane = cpEntry;
 		}
-		const wanEntry = net_overview.wan as any;
-		const lanEntry = net_overview.lan as any;
-		const net_init_ok = !!(wanEntry && lanEntry && wanEntry.source === 'vpp' && lanEntry.source === 'vpp');
+		const net_init_ok = dataplane.length > 0 && dataplane.every((e) => e.source === 'vpp');
+		const controller_bak_files = detectControllerBakFiles(paths);
+		const controller_managed_bak = controller_bak_files.length > 0;
 
 		const last_apply = state.last_apply && typeof state.last_apply === 'object' ? state.last_apply : null;
-		const extra_lans = Array.isArray((state as any).extra_lans) ? (state as any).extra_lans : null;
 
 		const service_reachability = serviceReachabilityForStatus(paths);
 
 		res.json({
 			...tracePayload(res),
-			init_mode: initMode,
 			vbras_running: vbrasIsRunning,
 			vr_name: vrName,
 			vbras_process: vbrasProc,
@@ -347,16 +415,22 @@ export function registerStatusRoute(r: Router): void {
 			pci_nics: (pciNicsDetailed.length > 0 ? pciNicsDetailed : pcis.map((pci) => ({ pci, ifnames: [], macs: [] }))).map(
 				describePciNicForStatus,
 			),
-			mgmt_pci: mgmtPci,
-			wan_pci: wanPci,
-			lan_pci: lanPci,
-			os_nic_attach_pci: Array.isArray(state.os_nic_attach_pci) ? state.os_nic_attach_pci : null,
+			mgmt_pci: displayMgmtPci,
+			mgmt_pci_locked: mgmtCtx.mgmtPciLocked,
+			control_plane_pci: mgmtCtx.controlPlanePci,
+			mgmt_route_pcis: mgmtCtx.mgmtRoutePcis,
+			protected_mgmt_pcis: mgmtCtx.protectedMgmtPcis,
+			mgmt_separated: mgmtCtx.isSeparated,
+			reported_management_ip: reportedMgmt.ip || null,
+			reported_management_ip_source: reportedMgmt.source,
+			os_nic_attach_pci: Array.isArray(state.os_nic_attach_pci) ? state.os_nic_attach_pci : [],
 			nics_initialized: nicsInitialized,
 			nic_roles: rolesConf,
 			net_overview,
 			net_init_ok,
+			controller_managed_bak,
+			controller_bak_files,
 			last_apply,
-			extra_lans,
 			sdnc_console_base,
 			sdnc_csmctl_address,
 			sdwan_manageip,

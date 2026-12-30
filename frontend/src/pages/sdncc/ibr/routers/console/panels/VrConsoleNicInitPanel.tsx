@@ -1,17 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Button, Divider, Form, Radio, Select, Space, Spin, Tag, Tooltip, Typography, message } from 'antd';
+import { ReloadOutlined } from '@ant-design/icons';
+import { Alert, Button, Checkbox, Space, Spin, Table, Tag, Typography, message } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { getApiErrorMessage } from '../../../../../../services/api';
 import {
-	applyIbrDeviceNicInitRestart,
+	applyIbrDeviceNicPool,
 	fetchIbrDeviceStatus,
-	previewIbrDeviceNicInit,
-	setIbrDeviceNicMode,
-	type IbrDeviceInitMode,
-	type IbrDeviceNicInitPayload,
+	previewIbrDeviceNicPool,
+	type IbrDeviceNicPoolPreviewResult,
 	type IbrDeviceStatusResp,
 } from '../../../../../../services/ibrDeviceOpsApi';
 import { useIbrConsoleWritePermission } from '../lib/useIbrConsoleWritePermission';
+import { findNicRoleByPci, pciToVbrasIfname } from '../lib/nicRoleResolve';
 import { ConsoleOpsModal } from '../lib/forwardPanelUi';
 import { VrConsoleNoDevicePanel } from './VrConsoleNoDevicePanel';
 
@@ -20,11 +20,17 @@ type Props = {
 	managementIp: string;
 };
 
-type FormValues = {
-	mode: IbrDeviceInitMode;
-	wan_pci?: string;
-	lan_pci?: string;
+type NicRow = {
+	pci: string;
+	osIfname: string;
+	vppIfname: string;
+	mac: string;
+	driver: string;
+	currentlyAttached: boolean;
+	currentlyVfio: boolean;
 };
+
+const POOL_SOFT_WARN_THRESHOLD = 8;
 
 export const VrConsoleNicInitPanel: React.FC<Props> = ({ vrUuid, managementIp }) => {
 	const canWrite = useIbrConsoleWritePermission('networks.vr-config:write');
@@ -33,134 +39,160 @@ export const VrConsoleNicInitPanel: React.FC<Props> = ({ vrUuid, managementIp })
 	const [refreshing, setRefreshing] = useState(false);
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [status, setStatus] = useState<IbrDeviceStatusResp | null>(null);
+	const [selectedPcis, setSelectedPcis] = useState<string[]>([]);
 
-	const [saving, setSaving] = useState(false);
+	const [previewing, setPreviewing] = useState(false);
+	const [applying, setApplying] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [previewOpen, setPreviewOpen] = useState(false);
-	const [previewContent, setPreviewContent] = useState('');
-	const [previewNote, setPreviewNote] = useState('');
-	const [previewNeedsRestart, setPreviewNeedsRestart] = useState(true);
-	const [pendingPayload, setPendingPayload] = useState<IbrDeviceNicInitPayload | null>(null);
+	const [preview, setPreview] = useState<IbrDeviceNicPoolPreviewResult | null>(null);
+	const [forceConfirm, setForceConfirm] = useState(false);
 
-	const [form] = Form.useForm<FormValues>();
-	const mode = (Form.useWatch('mode', form) as IbrDeviceInitMode | undefined) ?? 'static';
-	const watchedWan = String(Form.useWatch('wan_pci', form) ?? '');
+	const applyStatus = useCallback((data: IbrDeviceStatusResp) => {
+		setStatus(data);
+		const attach = Array.isArray(data.os_nic_attach_pci)
+			? data.os_nic_attach_pci.map((x) => String(x).trim()).filter(Boolean)
+			: [];
+		setSelectedPcis(attach);
+	}, []);
 
 	const loadStatus = useCallback(async () => {
 		setRefreshing(true);
 		setLoadError(null);
 		try {
 			const data = await fetchIbrDeviceStatus(vrUuid, { skipCache: true });
-			setStatus(data);
-			form.setFieldsValue({
-				mode: data.init_mode === 'dhcp' ? 'dhcp' : 'static',
-				wan_pci: undefined,
-				lan_pci: undefined,
-			});
+			applyStatus(data);
 		} catch (e) {
 			setLoadError(getApiErrorMessage(e, '加载设备状态失败'));
 		} finally {
 			setLoading(false);
 			setRefreshing(false);
 		}
-	}, [vrUuid, form]);
+	}, [vrUuid, applyStatus]);
 
 	useEffect(() => {
 		setLoading(true);
 		void loadStatus();
 	}, [loadStatus]);
 
-	const pcis = useMemo(
-		() => (status?.pci_nics ?? []).map((x) => String(x.pci ?? '').trim()).filter(Boolean),
+	const protectedSet = useMemo(() => {
+		const s = new Set<string>();
+		for (const p of status?.protected_mgmt_pcis ?? []) {
+			const t = String(p ?? '').trim();
+			if (t) s.add(t);
+		}
+		if (status?.mgmt_pci) s.add(String(status.mgmt_pci).trim());
+		if (status?.control_plane_pci) s.add(String(status.control_plane_pci).trim());
+		return s;
+	}, [status]);
+
+	const currentAttachSet = useMemo(
+		() =>
+			new Set(
+				(status?.os_nic_attach_pci ?? []).map((x) => String(x).trim()).filter(Boolean),
+			),
 		[status],
 	);
-	const mgmtPci = status?.mgmt_pci ?? null;
 
-	const businessOptions = useMemo(
-		() =>
-			pcis
-				.filter((pci) => pci !== mgmtPci)
-				.map((pci) => ({ label: pci, value: pci })),
-		[pcis, mgmtPci],
-	);
+	const businessRows = useMemo((): NicRow[] => {
+		const roles = status?.nic_roles?.roles ?? [];
+		return (status?.pci_nics ?? [])
+			.map((nic) => {
+				const pci = String(nic.pci ?? '').trim();
+				if (!pci || protectedSet.has(pci)) return null;
+				const roleRow = findNicRoleByPci(roles, pci);
+				const osIfname = String(nic.ifnames?.[0] ?? roleRow?.os?.name ?? '').trim();
+				const vppIfname = String(roleRow?.vbras?.name ?? pciToVbrasIfname(pci)).trim();
+				const driver = String(nic.driver ?? '').trim();
+				return {
+					pci,
+					osIfname,
+					vppIfname,
+					mac: String(nic.macs?.[0] ?? '').trim(),
+					driver,
+					currentlyAttached: currentAttachSet.has(pci),
+					currentlyVfio: Boolean(nic.vpp_bound) || driver.toLowerCase() === 'vfio-pci',
+				};
+			})
+			.filter((x): x is NicRow => Boolean(x));
+	}, [status, protectedSet, currentAttachSet]);
 
-	const lanOptions = useMemo(
-		() => businessOptions.map((o) => ({ ...o, disabled: o.value === watchedWan })),
-		[businessOptions, watchedWan],
-	);
+	const protectedList = useMemo(() => Array.from(protectedSet).filter(Boolean), [protectedSet]);
 
-	const onSubmit = async (values: FormValues) => {
+	const handlePreview = async () => {
 		if (!canWrite) return;
-		const nextMode = values.mode ?? 'static';
-		const wan = values.wan_pci?.trim() || '';
-		const lan = values.lan_pci?.trim() || '';
-		if (!wan) {
-			setError('请选择 WAN 口');
-			return;
-		}
-		if (nextMode === 'static' && !lan) {
-			setError('请选择 LAN 口');
-			return;
-		}
-		if (lan && wan === lan) {
-			setError('WAN 与 LAN 不能是同一块网卡');
-			return;
-		}
-		const attachPci = Array.from(new Set([wan, lan].filter(Boolean)));
-		const payload: IbrDeviceNicInitPayload = {
-			mode: nextMode,
-			nics: [
-				{ pci: wan, role: 'wan' },
-				...(lan ? [{ pci: lan, role: 'lan' as const }] : []),
-			],
-			attach_pci: attachPci.length > 0 ? attachPci : undefined,
-		};
-
-		setSaving(true);
+		setPreviewing(true);
 		setError(null);
+		setForceConfirm(false);
 		try {
-			await setIbrDeviceNicMode(vrUuid, { mode: payload.mode });
-			setPendingPayload(payload);
-			const preview = await previewIbrDeviceNicInit(vrUuid, payload);
-			if (!preview?.ok) throw new Error(preview?.error || '生成配置失败');
-			setPreviewContent(String(preview.config_content ?? ''));
-			setPreviewNote(String(preview.preview_note ?? preview.message ?? ''));
-			setPreviewNeedsRestart(Boolean(preview.requires_vbras_restart));
+			const data = await previewIbrDeviceNicPool(vrUuid, { target_pcis: selectedPcis });
+			if (!data?.ok) throw new Error(data?.error || '预览失败');
+			setPreview(data);
 			setPreviewOpen(true);
 		} catch (e) {
-			setError(getApiErrorMessage(e, '初始化失败'));
+			setError(getApiErrorMessage(e, '预览失败'));
 		} finally {
-			setSaving(false);
+			setPreviewing(false);
 		}
 	};
 
-	const confirmApplyRestart = async () => {
-		if (!pendingPayload || !canWrite) return;
-		setSaving(true);
+	const confirmApply = async () => {
+		if (!preview || !canWrite) return;
+		if (preview.has_in_use_removals && !forceConfirm) {
+			message.warning('请先勾选风险确认，再强制清理占用配置并移除');
+			return;
+		}
+		setApplying(true);
 		setError(null);
 		try {
-			const data = await applyIbrDeviceNicInitRestart(vrUuid, pendingPayload);
+			const data = await applyIbrDeviceNicPool(vrUuid, {
+				target_pcis: preview.target_attach_pci,
+				force_clean_in_use: preview.has_in_use_removals ? forceConfirm : false,
+			});
 			if (!data?.ok) throw new Error(data?.error || '应用失败');
 			setPreviewOpen(false);
-			setPendingPayload(null);
-			message.success(data.vbras_restarted ? '初始化完成（已重启 VBRAS）' : '初始化完成');
+			setPreview(null);
+			setForceConfirm(false);
+			message.success(data.vbras_restarted ? '业务网卡池已对齐（已重启 VBRAS）' : '业务网卡池已对齐');
 			await loadStatus();
 		} catch (e) {
-			setError(getApiErrorMessage(e, '应用失败'));
+			const msg = getApiErrorMessage(e, '应用失败');
+			setError(msg);
+			message.error(msg);
 		} finally {
-			setSaving(false);
+			setApplying(false);
 		}
 	};
 
-	if (!managementIp) {
-		return <VrConsoleNoDevicePanel />;
-	}
+	const columns: ColumnsType<NicRow> = [
+		{ title: 'PCI', dataIndex: 'pci', key: 'pci' },
+		{
+			title: '接口名',
+			key: 'ifname',
+			render: (_v, row) => row.vppIfname || row.osIfname || '—',
+		},
+		{
+			title: '驱动 / 当前归属',
+			key: 'driver',
+			render: (_v, row) => (
+				<Space size={4} wrap>
+					<Tag color={row.currentlyAttached ? 'green' : 'default'}>
+						{row.currentlyAttached ? '在池 (VPP)' : 'OS'}
+					</Tag>
+					{row.driver ? <Tag>{row.driver}</Tag> : null}
+				</Space>
+			),
+		},
+		{ title: 'MAC', dataIndex: 'mac', key: 'mac', render: (v: string) => v || '—' },
+	];
+
+	if (!managementIp) return <VrConsoleNoDevicePanel />;
 
 	if (loading && !status) {
 		return (
 			<div className="ibr-console-ops-panel">
 				<div className="ibr-console-ops-loading">
-					<Spin tip="加载网卡状态…" />
+					<Spin tip="加载业务网卡池…" />
 				</div>
 			</div>
 		);
@@ -183,31 +215,29 @@ export const VrConsoleNicInitPanel: React.FC<Props> = ({ vrUuid, managementIp })
 		<div className="ibr-console-ops-panel">
 			<div className="ibr-console-ops-section">
 				<div className="ibr-console-ops-section-head">
-					<Typography.Text className="ibr-console-ops-section-title">当前状态</Typography.Text>
+					<Typography.Text className="ibr-console-ops-section-title">受保护管理面网卡（OS）</Typography.Text>
 					<Button
 						type="text"
 						className="ibr-console-ops-text-btn"
 						icon={<ReloadOutlined spin={refreshing} />}
 						onClick={() => void loadStatus()}
-						disabled={refreshing || saving}
+						disabled={refreshing || previewing || applying}
 					>
 						刷新
 					</Button>
 				</div>
 				<div className="ibr-console-ops-card">
 					<Space size={8} wrap>
-						<Tag color={status.nics_initialized ? 'success' : 'warning'}>
-							{status.nics_initialized ? '已初始化' : '未初始化'}
-						</Tag>
-						{status.nics_initialized ? (
-							<Typography.Text type="secondary" className="ibr-console-ops-meta">
-								模式：{status.init_mode === 'dhcp' ? 'DHCP' : '静态'}，已绑定 PCI：
-								{(status.os_nic_attach_pci ?? []).join(', ') || '-'}
-							</Typography.Text>
+						{protectedList.length > 0 ? (
+							protectedList.map((pci) => (
+								<Tag key={pci} color="blue">
+									{pci}
+									{pci === status.mgmt_pci ? '（访问管理口）' : ''}
+									{pci === status.control_plane_pci && pci !== status.mgmt_pci ? '（控制面出口）' : ''}
+								</Tag>
+							))
 						) : (
-							<Typography.Text type="secondary" className="ibr-console-ops-meta">
-								请选择模式与 WAN/LAN 后执行初始化
-							</Typography.Text>
+							<Typography.Text type="secondary">—</Typography.Text>
 						)}
 					</Space>
 				</div>
@@ -215,146 +245,137 @@ export const VrConsoleNicInitPanel: React.FC<Props> = ({ vrUuid, managementIp })
 
 			<div className="ibr-console-ops-section">
 				<div className="ibr-console-ops-section-head">
-					<Typography.Text className="ibr-console-ops-section-title">初始化配置</Typography.Text>
+					<Typography.Text className="ibr-console-ops-section-title">
+						VPP 业务网卡池（已选 {selectedPcis.length} / {businessRows.length}）
+					</Typography.Text>
+					{canWrite ? (
+						<Space size={8} wrap>
+							<Button
+								size="small"
+								disabled={businessRows.length === 0 || previewing || applying}
+								onClick={() => setSelectedPcis(businessRows.map((r) => r.pci))}
+							>
+								全选全部
+							</Button>
+							<Button
+								size="small"
+								disabled={selectedPcis.length === 0 || previewing || applying}
+								onClick={() => setSelectedPcis([])}
+							>
+								清空
+							</Button>
+							<Button
+								type="primary"
+								loading={previewing}
+								disabled={applying || refreshing}
+								onClick={() => void handlePreview()}
+							>
+								预览并应用
+							</Button>
+						</Space>
+					) : null}
 				</div>
 				<div className="ibr-console-ops-card">
-					{!canWrite ? (
-						<>
-							<Typography.Paragraph type="secondary" className="ibr-console-ops-hint">
-								当前账号缺少 IBR 写权限（networks.vr-config:write），仅可查看。
-							</Typography.Paragraph>
-							<div className="ibr-console-set-ip-rows">
-								<div className="ibr-console-set-ip-row">
-									<div className="ibr-console-set-ip-row-meta">
-										<div className="ibr-console-set-ip-row-title">初始化模式</div>
-									</div>
-									<Typography.Text>
-										{status.init_mode === 'dhcp' ? 'DHCP 模式（2 网口）' : '静态模式（3 网口）'}
-									</Typography.Text>
-								</div>
-								<div className="ibr-console-set-ip-row">
-									<div className="ibr-console-set-ip-row-meta">
-										<div className="ibr-console-set-ip-row-title">已绑定 PCI</div>
-									</div>
-									<Typography.Text>
-										{(status.os_nic_attach_pci ?? []).join(', ') || '—'}
-									</Typography.Text>
-								</div>
-								{mgmtPci ? (
-									<div className="ibr-console-set-ip-row">
-										<div className="ibr-console-set-ip-row-meta">
-											<div className="ibr-console-set-ip-row-title">管理口 PCI</div>
-										</div>
-										<Typography.Text>{mgmtPci}</Typography.Text>
-									</div>
-								) : null}
-							</div>
-						</>
-					) : (
-					<Form form={form} layout="vertical" onFinish={(v) => void onSubmit(v)}>
-						<Form.Item
-							label={
-								<Space size={6} align="center">
-									<span>初始化模式</span>
-									<Tooltip
-										placement="right"
-										overlayClassName="ibr-console-ops-tooltip"
-										title="管理口留 OS；未选中的原业务口将释放口级配置。初始化后不自动灌回 IP。"
-									>
-										<QuestionCircleOutlined className="ibr-console-ops-help-icon" />
-									</Tooltip>
-								</Space>
-							}
-							name="mode"
-							rules={[{ required: true, message: '请选择模式' }]}
-							initialValue="static"
-						>
-							<Radio.Group
-								disabled={saving}
-								options={[
-									{ label: '静态模式（3 网口）', value: 'static' },
-									{ label: 'DHCP 模式（2 网口）', value: 'dhcp' },
-								]}
-							/>
-						</Form.Item>
-
-						<Divider className="ibr-console-ops-divider" />
-
-						<Typography.Paragraph type="secondary" className="ibr-console-ops-hint">
-							{mode === 'static'
-								? `请选定 WAN 与 LAN；管理口（${mgmtPci ?? '-'}）留 OS。每次需重新选择，避免误用旧口。`
-								: `请选定 WAN（必选）；LAN 可选。管理口（${mgmtPci ?? '-'}）留 OS。`}
-						</Typography.Paragraph>
-
-						<Form.Item label="WAN 口（PCI）" name="wan_pci" rules={[{ required: true, message: '请选择 WAN 口' }]}>
-							<Select
-								className="ibr-console-ops-select"
-								placeholder="选择 PCI"
-								disabled={saving}
-								options={businessOptions}
-								showSearch
-								optionFilterProp="label"
-								onChange={(nextWan) => {
-									const nextLan = String(form.getFieldValue('lan_pci') ?? '');
-									if (nextWan && nextLan && nextWan === nextLan) {
-										form.setFieldsValue({ lan_pci: undefined });
+					{selectedPcis.length >= POOL_SOFT_WARN_THRESHOLD ? (
+						<Alert
+							type="warning"
+							showIcon
+							style={{ marginBottom: 12 }}
+							message={`已选 ${selectedPcis.length} 块业务口（≥ ${POOL_SOFT_WARN_THRESHOLD} 块），请核对 DPDK 大页内存与 VPP worker 核数。`}
+						/>
+					) : null}
+					{selectedPcis.length === 0 ? (
+						<Alert
+							type="info"
+							showIcon
+							style={{ marginBottom: 12 }}
+							message="当前目标业务口池为空：应用后将释放全部业务口并退回 OS（保留设备身份与管理面）。"
+						/>
+					) : null}
+					<Table
+						size="small"
+						rowKey="pci"
+						pagination={false}
+						columns={columns}
+						dataSource={businessRows}
+						rowSelection={
+							canWrite
+								? {
+										selectedRowKeys: selectedPcis,
+										onChange: (keys) => setSelectedPcis(keys.map(String)),
 									}
-								}}
-							/>
-						</Form.Item>
-
-						<Form.Item
-							label={mode === 'dhcp' ? 'LAN 口（PCI，可选）' : 'LAN 口（PCI）'}
-							name="lan_pci"
-							rules={mode === 'static' ? [{ required: true, message: '请选择 LAN 口' }] : []}
-						>
-							<Select
-								className="ibr-console-ops-select"
-								allowClear={mode === 'dhcp'}
-								placeholder={mode === 'dhcp' ? '可不选' : '选择 PCI'}
-								disabled={saving}
-								options={lanOptions}
-								showSearch
-								optionFilterProp="label"
-							/>
-						</Form.Item>
-
-						{error ? (
-							<Typography.Paragraph type="danger" className="ibr-console-ops-error">
-								{error}
-							</Typography.Paragraph>
-						) : null}
-
-						<Button type="primary" htmlType="submit" loading={saving}>
-							执行初始化
-						</Button>
-					</Form>
-					)}
+								: undefined
+						}
+					/>
+					{error ? (
+						<Typography.Paragraph type="danger" className="ibr-console-ops-error" style={{ marginTop: 12 }}>
+							{error}
+						</Typography.Paragraph>
+					) : null}
 				</div>
 			</div>
 
-			{loadError ? (
-				<Typography.Paragraph type="warning" className="ibr-console-ops-hint">
-					刷新失败：{loadError}
-				</Typography.Paragraph>
-			) : null}
-
 			<ConsoleOpsModal
-				title="接口配置预览"
+				title="业务网卡池变更预览"
 				open={previewOpen}
-				okText={previewNeedsRestart ? '应用并重启 VBRAS' : '应用'}
+				width={700}
+				okText={preview?.requires_vbras_restart ? '确认应用并重启 VBRAS' : '确认应用'}
 				cancelText="取消"
-				onCancel={() => setPreviewOpen(false)}
-				onOk={() => void confirmApplyRestart()}
-				okButtonProps={{ loading: saving, danger: previewNeedsRestart }}
+				onCancel={() => {
+					setPreviewOpen(false);
+					setForceConfirm(false);
+				}}
+				onOk={() => void confirmApply()}
+				okButtonProps={{
+					loading: applying,
+					danger: Boolean(preview?.requires_vbras_restart || preview?.has_in_use_removals),
+					disabled: Boolean(preview?.has_in_use_removals && !forceConfirm),
+				}}
 				destroyOnClose
 			>
-				<Typography.Paragraph type="secondary" className="ibr-console-ops-hint">
-					{previewNote || '确认后应用；仅清相关口配置。'}
-				</Typography.Paragraph>
-				<pre className="ibr-console-ops-pre ibr-console-ops-pre--scroll ibr-console-ops-pre--drawer">
-					{previewContent || '(空)'}
-				</pre>
+				{preview ? (
+					<Space direction="vertical" size={12} style={{ width: '100%' }}>
+						<Typography.Text>{preview.preview_note}</Typography.Text>
+						{preview.warnings.map((w, idx) => (
+							<Alert key={idx} type="warning" showIcon message={w} />
+						))}
+						{preview.has_in_use_removals ? (
+							<Alert
+								type="error"
+								showIcon
+								message="待移除业务口命中活跃配置或控制器引用"
+								description={
+									<div>
+										{preview.occupations
+											.filter((o) => o.in_use)
+											.map((o) => (
+												<div key={o.pci} style={{ marginBottom: 6 }}>
+													<strong>
+														{o.ifname} ({o.pci})
+													</strong>
+													：{o.reasons.join('；')}
+													{o.subinterfaces.length > 0 ? (
+														<div>连带子接口：{o.subinterfaces.join(', ')}</div>
+													) : null}
+												</div>
+											))}
+										<Checkbox
+											checked={forceConfirm}
+											onChange={(e) => setForceConfirm(e.target.checked)}
+											style={{ marginTop: 8 }}
+										>
+											我已知晓风险，确认强制清理上述接口及子接口配置并退回 OS（若含控制器 .bak 引用，请同步在 SDNC 侧解绑）
+										</Checkbox>
+									</div>
+								}
+							/>
+						) : null}
+						<pre className="ibr-console-ops-pre ibr-console-ops-pre--scroll ibr-console-ops-pre--drawer">
+							{preview.config_content || '(无配置变更)'}
+						</pre>
+						{error ? <Alert type="error" showIcon message={error} /> : null}
+					</Space>
+				) : null}
 			</ConsoleOpsModal>
 		</div>
 	);

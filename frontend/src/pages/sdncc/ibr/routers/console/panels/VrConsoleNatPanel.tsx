@@ -7,6 +7,7 @@ import {
 	Form,
 	Input,
 	InputNumber,
+	Select,
 	Space,
 	Spin,
 	Switch,
@@ -69,13 +70,18 @@ function NatGlobalDrawer(props: {
 }) {
 	const [loading, setLoading] = useState(false);
 	const [g, setG] = useState<IbrForwardingNatGlobal | null>(null);
+	const [selectedOutIf, setSelectedOutIf] = useState<string>('');
 
 	const load = useCallback(async () => {
 		setLoading(true);
 		try {
 			const data = await fetchIbrForwardingNatStatus(props.vrUuid, { skipCache: true });
 			if (data.error) throw new Error(data.error);
-			setG(data.global ?? null);
+			const nextG = data.global ?? null;
+			setG(nextG);
+			if (nextG) {
+				setSelectedOutIf((prev) => nextG.wan_if || prev || nextG.available_interfaces?.[0] || '');
+			}
 		} catch (e) {
 			message.error(getApiErrorMessage(e, '加载 NAT 状态失败'));
 		} finally {
@@ -88,9 +94,14 @@ function NatGlobalDrawer(props: {
 	}, [props.open, load]);
 
 	const enable = async () => {
+		const targetIf = selectedOutIf || g?.wan_if || '';
+		if (!targetIf) {
+			message.warning('请先选择外网出接口');
+			return;
+		}
 		try {
 			const res = await enableIbrForwardingNat(props.vrUuid, {
-				wan_if: g?.wan_if ?? '',
+				wan_if: targetIf,
 				use_wan_ip_as_pool: g?.use_wan_ip_as_pool !== false,
 			});
 			if (res.error) throw new Error(res.error);
@@ -138,10 +149,23 @@ function NatGlobalDrawer(props: {
 							<Descriptions.Item label="NAT 运行状态">
 								{g.enabled ? <Tag color="success">已启用</Tag> : <Tag>未启用</Tag>}
 							</Descriptions.Item>
-							<Descriptions.Item label="WAN 外网口">
-								<Typography.Text code style={{ wordBreak: 'break-all' }}>
-									{g.wan_if || '—'}
-								</Typography.Text>
+							<Descriptions.Item label="外网出接口">
+								{!g.enabled && props.canWrite ? (
+									<Select
+										style={{ width: '100%' }}
+										placeholder="从已接管业务口中选择"
+										value={selectedOutIf || undefined}
+										onChange={(val) => setSelectedOutIf(val)}
+										options={(g.available_interfaces ?? []).map((name) => ({
+											label: name,
+											value: name,
+										}))}
+									/>
+								) : (
+									<Typography.Text code style={{ wordBreak: 'break-all' }}>
+										{g.wan_if || '—'}
+									</Typography.Text>
+								)}
 							</Descriptions.Item>
 							<Descriptions.Item label="NAT 地址组 ID">{g.group_id}</Descriptions.Item>
 							<Descriptions.Item label="地址组是否已存在">

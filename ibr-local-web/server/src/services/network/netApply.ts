@@ -1,6 +1,6 @@
 /**
- * 网卡快照同步与 WAN/LAN/辅助 LAN 配置应用（clish，与 agent Lua 一致）。
- * 业务域：网络 / 网卡配置应用（与 `services/forwarding` 转发域分离）。
+ * 网卡快照同步与统一业务口池 IP/DHCP/默认路由配置应用（clish，与 agent Lua 一致）。
+ * 不再区分 WAN/LAN 与辅助口，无数量截断。
  */
 import { isCidr, isIpv4, isIpv6Cidr, pciToVbrasIfname, splitIpFamilyFields } from '../../routes/api/helpers.js';
 import type { Paths } from '../../vrwizard.js';
@@ -12,45 +12,59 @@ import {
 	listPciNicsDetailed,
 	loadState,
 	nicRolesSnapshotNeedsRefresh,
-	normalizeInitMode,
-	normalizeVppCliIfname,
 	readNicRolesConf,
-	saveState,
 	writeNicRolesConf,
 	type JsonObject,
 } from '../../vrwizard.js';
+import { runClishStdin } from '../forwarding/clishCsm.js';
+import { pokeMonitoringAgent } from '../forwarding/forwardingExtended.js';
 import {
 	applyDefaultRouteVia,
+	applyPhysicalInterfaceDhcp,
 	applyPhysicalInterfaceIpv4,
 	applyPhysicalInterfaceIpv6,
 	clearPhysicalInterfaceAddresses,
+	clearPhysicalInterfaceDhcp,
+	parseRunningInterfaceModesAndGateway,
 } from './interfaceClishApply.js';
-import { ensureMgmtPciInState, readNicIdentity, resolveExtraAttachPcis } from './nicIdentity.js';
+import { readNicIdentity } from './nicIdentity.js';
+import { detectControllerBakFiles } from './nicPoolOccupation.js';
 
 export type { Paths };
 
-/** 与 apply / 快照同步一致：优先 state.os_nic_attach_pci，否则 nic_roles 中 attached 行。 */
+/** 权威业务口池清单：优先 state.os_nic_attach_pci；缺失时才回落 nic_roles 中 attached 行。 */
 export function resolveOsNicAttachPci(state: JsonObject, rolesConf: JsonObject | null): string[] {
-	let attachPci = Array.isArray(state.os_nic_attach_pci)
-		? (state.os_nic_attach_pci as unknown[])
-				.map((x) => (typeof x === 'string' ? x.trim() : ''))
-				.filter(Boolean)
-		: [];
-	if (attachPci.length === 0 && rolesConf && typeof rolesConf === 'object') {
-		const arr = Array.isArray((rolesConf as { roles?: unknown }).roles) ? ((rolesConf as { roles?: unknown[] }).roles ?? []) : [];
+	if (Array.isArray(state.os_nic_attach_pci)) {
+		return (state.os_nic_attach_pci as unknown[])
+			.map((x) => (typeof x === 'string' ? x.trim() : ''))
+			.filter(Boolean);
+	}
+	if (rolesConf && typeof rolesConf === 'object') {
+		const arr = Array.isArray((rolesConf as { roles?: unknown }).roles)
+			? ((rolesConf as { roles?: unknown[] }).roles ?? [])
+			: [];
 		const fromRows = arr
-			.filter((row) => row && typeof row === 'object' && (row as { attached?: boolean }).attached === true && typeof (row as { pci?: unknown }).pci === 'string')
+			.filter(
+				(row) =>
+					row &&
+					typeof row === 'object' &&
+					(row as { attached?: boolean }).attached === true &&
+					typeof (row as { pci?: unknown }).pci === 'string',
+			)
 			.map((row) => String((row as { pci: string }).pci).trim())
 			.filter(Boolean);
-		attachPci = Array.from(new Set(fromRows));
+		return Array.from(new Set(fromRows));
 	}
-	return attachPci;
+	return [];
 }
 
 let syncNicRolesSnapshotInFlight: Promise<void> | null = null;
 
-/** 并发请求共用同一次快照同步，避免重复打 vbras CLI。 */
-export async function syncNicRolesSnapshotDeduped(paths: Paths, logs: string[], existingOverride?: Record<string, unknown> | null): Promise<void> {
+export async function syncNicRolesSnapshotDeduped(
+	paths: Paths,
+	logs: string[],
+	existingOverride?: Record<string, unknown> | null,
+): Promise<void> {
 	if (syncNicRolesSnapshotInFlight) {
 		await syncNicRolesSnapshotInFlight;
 		return;
@@ -61,10 +75,6 @@ export async function syncNicRolesSnapshotDeduped(paths: Paths, logs: string[], 
 	await syncNicRolesSnapshotInFlight;
 }
 
-/**
- * `/status`、配置页读取前：若快照过期则同步并返回最新 nic_roles。
- * @returns synced 表示本次是否执行了落盘同步
- */
 export async function ensureNicRolesSnapshotFresh(
 	paths: Paths,
 	opts: {
@@ -90,14 +100,13 @@ export async function ensureNicRolesSnapshotFresh(
 	return { synced: true, rolesConf };
 }
 
-/**
- * 用 `buildNicRolesSnapshot` 重写 nic_roles.conf（含 OS sysfs + vbras CLI 合并后的完整 os/vbras 维度）。
- * @param existingOverride 若刚在内存里改过 roles（如 apply IP），传入同一对象可避免先写「残缺 JSON」再读盘导致丢字段。
- */
-export async function syncNicRolesSnapshot(paths: Paths, logs: string[], existingOverride?: Record<string, unknown> | null): Promise<void> {
+export async function syncNicRolesSnapshot(
+	paths: Paths,
+	logs: string[],
+	existingOverride?: Record<string, unknown> | null,
+): Promise<void> {
 	try {
 		const state = loadState(paths);
-		const initMode = normalizeInitMode(state.init_mode);
 		const rolesFromDisk = readNicRolesConf(paths);
 		const rolesConf =
 			existingOverride != null && typeof existingOverride === 'object' && !Array.isArray(existingOverride)
@@ -105,23 +114,24 @@ export async function syncNicRolesSnapshot(paths: Paths, logs: string[], existin
 				: rolesFromDisk;
 
 		const pciNicsDetailed = listPciNicsDetailed({ rolesConf: rolesConf ?? rolesFromDisk });
-		const pcis = pciNicsDetailed.length > 0 ? pciNicsDetailed.map((x) => x.pci) : listAvailablePciNics({ rolesConf: rolesConf ?? rolesFromDisk });
+		const pcis =
+			pciNicsDetailed.length > 0
+				? pciNicsDetailed.map((x) => x.pci)
+				: listAvailablePciNics({ rolesConf: rolesConf ?? rolesFromDisk });
 		if (pcis.length === 0) {
 			logs.push('网卡快照未执行：未发现 PCI 网卡');
 			return;
 		}
 
 		const stateRec = state as Record<string, unknown>;
-		const { filled: mgmtFilled } = ensureMgmtPciInState(stateRec, pciNicsDetailed);
-		if (mgmtFilled) saveState(paths, stateRec);
-
 		const attachPci = resolveOsNicAttachPci(stateRec as JsonObject, rolesConf ?? rolesFromDisk);
 		const identity = readNicIdentity(stateRec);
 		const existingForBuild =
-			rolesConf && typeof rolesConf === 'object' && !Array.isArray(rolesConf) ? rolesConf : ({ roles: [] } as JsonObject);
+			rolesConf && typeof rolesConf === 'object' && !Array.isArray(rolesConf)
+				? rolesConf
+				: ({ roles: [] } as JsonObject);
 
 		const snapshot = await buildNicRolesSnapshot({
-			mode: initMode,
 			pcis,
 			attachPci,
 			identity,
@@ -130,7 +140,7 @@ export async function syncNicRolesSnapshot(paths: Paths, logs: string[], existin
 			paths,
 		});
 		writeNicRolesConf(paths, snapshot as JsonObject);
-		logs.push('已同步网卡快照（nic_roles.conf，含 vbras 实时接口地址；role 按 state 身份投影）');
+		logs.push('已同步网卡快照（nic_roles.conf，含 vbras 实时接口地址）');
 	} catch (e) {
 		logs.push(`网卡快照同步失败：${e instanceof Error ? e.message : String(e)}`);
 	}
@@ -145,357 +155,265 @@ function vbrasFamilyCidrs(vbras: Record<string, unknown> | null | undefined, fam
 	return Array.from(new Set(list)).join(', ');
 }
 
-export async function applyNetConfig(params: {
-	scope: 'all' | 'wan' | 'lan';
-	public_ip?: string;
-	public_ipv6?: string;
-	/** 仅当调用方显式传入时才改默认路由；省略则保留现网网关。 */
-	public_gw?: string | null;
-	private_ip?: string;
-	private_ipv6?: string;
-}): Promise<{ ok: boolean; logs: string[] }> {
-	const { scope } = params;
-	const public_ip = typeof params.public_ip === 'string' ? params.public_ip.trim() : '';
-	const public_ipv6 = typeof params.public_ipv6 === 'string' ? params.public_ipv6.trim() : '';
-	const private_ip = typeof params.private_ip === 'string' ? params.private_ip.trim() : '';
-	const private_ipv6 = typeof params.private_ipv6 === 'string' ? params.private_ipv6.trim() : '';
-	const gatewayProvided = Object.prototype.hasOwnProperty.call(params, 'public_gw');
-	const public_gw = gatewayProvided
-		? typeof params.public_gw === 'string'
-			? params.public_gw.trim()
-			: ''
-		: '';
-	const logs: string[] = [];
-
-	const hasAnyIp =
-		((scope === 'all' || scope === 'wan') && (public_ip || public_ipv6)) ||
-		((scope === 'all' || scope === 'lan') && (private_ip || private_ipv6)) ||
-		((scope === 'all' || scope === 'wan') && gatewayProvided);
-	if (!hasAnyIp) {
-		throw new Error('请至少填写一项 IPv4 / IPv6（或显式指定网关）');
-	}
-
-	if ((scope === 'all' || scope === 'wan') && public_ip && !isCidr(public_ip)) {
-		throw new Error('WAN 口 IPv4 格式错误，请使用 CIDR（例如 10.0.0.2/24）');
-	}
-	if ((scope === 'all' || scope === 'wan') && public_ipv6 && !isIpv6Cidr(public_ipv6)) {
-		throw new Error('WAN 口 IPv6 格式错误，请使用 CIDR（例如 2100::100/64）');
-	}
-	if ((scope === 'all' || scope === 'lan') && private_ip && !isCidr(private_ip)) {
-		throw new Error('LAN 口 IPv4 格式错误，请使用 CIDR（例如 192.168.1.1/24）');
-	}
-	if ((scope === 'all' || scope === 'lan') && private_ipv6 && !isIpv6Cidr(private_ipv6)) {
-		throw new Error('LAN 口 IPv6 格式错误，请使用 CIDR（例如 2100::1/64）');
-	}
-	if ((scope === 'all' || scope === 'wan') && gatewayProvided && public_gw && !isIpv4(public_gw)) {
-		throw new Error('WAN 口网关格式错误（例如 10.0.0.1）');
-	}
-
-	const paths = getPaths();
-	const state = loadState(paths);
-	const initMode = normalizeInitMode(state.init_mode);
-	if (!computeNicsInitialized(state)) {
-		throw new Error('请先完成网卡初始化向导');
-	}
-
-	const rolesConf = readNicRolesConf(paths);
-	const pciNicsDetailed = listPciNicsDetailed({ rolesConf });
-	const stateRec = state as Record<string, unknown>;
-	const { filled: mgmtFilled } = ensureMgmtPciInState(stateRec, pciNicsDetailed);
-	if (mgmtFilled) saveState(paths, stateRec);
-	const identity = readNicIdentity(stateRec);
-	const wanPci = identity.wanPci;
-	const lanPci = identity.lanPci;
-	if ((scope === 'wan' && !wanPci) || (scope === 'lan' && !lanPci) || (scope === 'all' && !wanPci && !lanPci)) {
-		throw new Error('请先完成网卡初始化（写入 WAN/LAN 身份）后再设置网口IP');
-	}
-	const wanIf = wanPci ? pciToVbrasIfname(wanPci) : '';
-	const lanIf = lanPci ? pciToVbrasIfname(lanPci) : '';
-
-	const roles = Array.isArray((rolesConf as any)?.roles) ? ((rolesConf as any).roles as any[]) : [];
-	const findByPci = (pci: string) => roles.find((x) => x && typeof x === 'object' && String((x as any).pci ?? '').trim() === pci);
-	const roleWan = wanPci ? findByPci(wanPci) : undefined;
-	const roleLan = lanPci ? findByPci(lanPci) : undefined;
-	const oldWanIp = vbrasFamilyCidrs(roleWan?.vbras, 'v4');
-	const oldWanIpv6 = vbrasFamilyCidrs(roleWan?.vbras, 'v6');
-	const oldLanIp = vbrasFamilyCidrs(roleLan?.vbras, 'v4');
-	const oldLanIpv6 = vbrasFamilyCidrs(roleLan?.vbras, 'v6');
-	const oldWanGw = typeof roleWan?.vbras?.gateway === 'string' ? String(roleWan.vbras.gateway).trim() : '';
-
-	if ((scope === 'all' || scope === 'wan') && wanPci && wanIf) {
-		logs.push(`WAN 口：${wanIf}（clish）`);
-		if (public_ip) {
-			const wanRes = await applyPhysicalInterfaceIpv4(paths, {
-				ifname: wanIf,
-				cidr: public_ip,
-				oldCidr: oldWanIp || undefined,
-			});
-			if (wanRes.output?.trim()) logs.push(wanRes.output.trim());
-		} else if (oldWanIp) {
-			const cleared = await clearPhysicalInterfaceAddresses(paths, {
-				ifname: wanIf,
-				family: 'v4',
-				oldCidr: oldWanIp,
-			});
-			if (cleared.output?.trim()) logs.push(cleared.output.trim());
-			logs.push(`已清除 WAN IPv4：${oldWanIp}`);
-		}
-		if (public_ipv6) {
-			const wan6 = await applyPhysicalInterfaceIpv6(paths, {
-				ifname: wanIf,
-				cidr: public_ipv6,
-				oldCidr: oldWanIpv6 || undefined,
-			});
-			if (wan6.output?.trim()) logs.push(wan6.output.trim());
-		} else if (oldWanIpv6) {
-			const cleared = await clearPhysicalInterfaceAddresses(paths, {
-				ifname: wanIf,
-				family: 'v6',
-				oldCidr: oldWanIpv6,
-			});
-			if (cleared.output?.trim()) logs.push(cleared.output.trim());
-			logs.push(`已清除 WAN IPv6：${oldWanIpv6}`);
-		}
-		if (gatewayProvided && (public_gw || oldWanGw)) {
-			const routeRes = await applyDefaultRouteVia(paths, { gw: public_gw, oldGw: oldWanGw || undefined });
-			if (routeRes.output?.trim()) logs.push(routeRes.output.trim());
-		}
-	}
-
-	if ((scope === 'all' || scope === 'lan') && lanPci && lanIf) {
-		logs.push(`LAN 口：${lanIf}（clish）`);
-		if (private_ip) {
-			const lanRes = await applyPhysicalInterfaceIpv4(paths, {
-				ifname: lanIf,
-				cidr: private_ip,
-				oldCidr: oldLanIp || undefined,
-			});
-			if (lanRes.output?.trim()) logs.push(lanRes.output.trim());
-		} else if (oldLanIp) {
-			const cleared = await clearPhysicalInterfaceAddresses(paths, {
-				ifname: lanIf,
-				family: 'v4',
-				oldCidr: oldLanIp,
-			});
-			if (cleared.output?.trim()) logs.push(cleared.output.trim());
-			logs.push(`已清除 LAN IPv4：${oldLanIp}`);
-		}
-		if (private_ipv6) {
-			const lan6 = await applyPhysicalInterfaceIpv6(paths, {
-				ifname: lanIf,
-				cidr: private_ipv6,
-				oldCidr: oldLanIpv6 || undefined,
-			});
-			if (lan6.output?.trim()) logs.push(lan6.output.trim());
-		} else if (oldLanIpv6) {
-			const cleared = await clearPhysicalInterfaceAddresses(paths, {
-				ifname: lanIf,
-				family: 'v6',
-				oldCidr: oldLanIpv6,
-			});
-			if (cleared.output?.trim()) logs.push(cleared.output.trim());
-			logs.push(`已清除 LAN IPv6：${oldLanIpv6}`);
-		}
-	}
-
-	const nextState = loadState(paths);
-	const lastApply: Record<string, unknown> = (nextState.last_apply && typeof nextState.last_apply === 'object' ? { ...(nextState.last_apply as any) } : {}) as any;
-	if ((scope === 'all' || scope === 'wan') && wanPci) {
-		if (public_ip) lastApply.public_ip = public_ip;
-		else delete lastApply.public_ip;
-		if (public_ipv6) lastApply.public_ipv6 = public_ipv6;
-		else delete lastApply.public_ipv6;
-		if (gatewayProvided) lastApply.public_gw = public_gw || null;
-	}
-	if ((scope === 'all' || scope === 'lan') && lanPci) {
-		if (private_ip) lastApply.private_ip = private_ip;
-		else delete lastApply.private_ip;
-		if (private_ipv6) lastApply.private_ipv6 = private_ipv6;
-		else delete lastApply.private_ipv6;
-	}
-	nextState.last_apply = lastApply;
-	saveState(paths, nextState);
-
-	let nicRolesAfterApply: Record<string, unknown> | null = null;
-	try {
-		const rc = readNicRolesConf(paths);
-		if (rc && typeof rc === 'object') {
-			const arr = Array.isArray((rc as any)?.roles) ? ((rc as any).roles as any[]) : [];
-			const patchByPci = (pci: string, fn: (vbras: Record<string, unknown>) => void) => {
-				const item = arr.find((x) => x && typeof x === 'object' && String((x as any).pci ?? '').trim() === pci);
-				if (!item || typeof item !== 'object') return;
-				if (!(item as any).vbras || typeof (item as any).vbras !== 'object') (item as any).vbras = {};
-				fn((item as any).vbras as Record<string, unknown>);
-			};
-			if ((scope === 'all' || scope === 'wan') && wanPci) {
-				patchByPci(wanPci, (vbras) => {
-					vbras.ip = public_ip || '';
-					vbras.ipv6 = public_ipv6 || '';
-					if (gatewayProvided) vbras.gateway = public_gw || null;
-					vbras.name = wanIf;
-				});
-			}
-			if ((scope === 'all' || scope === 'lan') && lanPci) {
-				patchByPci(lanPci, (vbras) => {
-					vbras.ip = private_ip || '';
-					vbras.ipv6 = private_ipv6 || '';
-					vbras.name = lanIf;
-				});
-			}
-			nicRolesAfterApply = rc as Record<string, unknown>;
-		}
-	} catch {
-	}
-
-	await syncNicRolesSnapshot(paths, logs, nicRolesAfterApply);
-
-	return { ok: true, logs };
+function normIfKey(ifname: string): string {
+	return ifname.trim().replace(/\s+/g, '').toLowerCase();
 }
 
-export async function applyExtraLans(params: { items: unknown }): Promise<{ ok: boolean; logs: string[] }> {
-	const raw = params.items;
-	const items: Array<{ ifname: string; cidr: string; ipv6: string }> = Array.isArray(raw)
-		? raw
-				.map((x) => {
-					if (!x || typeof x !== 'object') return null;
-					const ifname = typeof (x as any).ifname === 'string' ? String((x as any).ifname).trim() : '';
-					const cidr = typeof (x as any).cidr === 'string' ? String((x as any).cidr).trim() : '';
-					const ipv6 = typeof (x as any).ipv6 === 'string' ? String((x as any).ipv6).trim() : '';
-					// 允许 cidr/ipv6 为空：表示清除该口对应族地址
-					if (!ifname) return null;
-					return { ifname, cidr, ipv6 };
-				})
-				.filter((x): x is { ifname: string; cidr: string; ipv6: string } => !!x)
-		: [];
+export type InterfaceIpOverviewRow = {
+	pci: string;
+	ifname: string;
+	mode: 'static' | 'dhcp';
+	ipv4: string;
+	ipv6: string;
+	state: string;
+	speed_grade: string;
+	speed_mbps: number | null;
+};
 
-	if (items.length === 0) {
-		throw new Error('请至少提交一条辅助 LAN 口（地址可留空以清除）');
-	}
+export type InterfacesIpOverview = {
+	ok: true;
+	nics_initialized: boolean;
+	interfaces: InterfaceIpOverviewRow[];
+	default_gateway: string;
+	controller_managed_bak: boolean;
+	controller_bak_files: string[];
+};
 
-	for (const it of items) {
-		if (it.cidr && !isCidr(it.cidr)) throw new Error(`辅助 LAN 口 IPv4 格式错误：${it.ifname}（请使用 CIDR，例如 192.168.10.1/24）`);
-		if (it.ipv6 && !isIpv6Cidr(it.ipv6)) throw new Error(`辅助 LAN 口 IPv6 格式错误：${it.ifname}（请使用 CIDR，例如 2100::10/64）`);
-	}
-
-	const paths = getPaths();
-	const state = loadState(paths);
-	const initMode = normalizeInitMode(state.init_mode);
-	if (initMode !== 'static') {
-		throw new Error('当前为 DHCP 模式，辅助 LAN 口仅在静态模式（三网卡基线）时可用');
-	}
-	if (!computeNicsInitialized(state)) {
-		throw new Error('请先完成网卡初始化向导');
-	}
-
+export async function getInterfacesIpOverview(paths: Paths = getPaths()): Promise<InterfacesIpOverview> {
+	const state = loadState(paths) as Record<string, unknown>;
 	const rolesConf = readNicRolesConf(paths);
-	const pciNicsDetailed = listPciNicsDetailed({ rolesConf });
-	const stateRec = state as Record<string, unknown>;
-	ensureMgmtPciInState(stateRec, pciNicsDetailed);
-	const identity = readNicIdentity(stateRec);
-	if (!identity.wanPci || !identity.lanPci) {
-		throw new Error('请先完成网卡初始化（写入 WAN/LAN 身份）后再设定辅助 LAN IP');
+	const attachPci = resolveOsNicAttachPci(state as JsonObject, rolesConf);
+	const bakFiles = detectControllerBakFiles(paths);
+
+	let dhcpIfKeys = new Set<string>();
+	let defaultGateway = '';
+	try {
+		const res = await runClishStdin('do show running-config', paths);
+		if (res.ok) {
+			const parsed = parseRunningInterfaceModesAndGateway(res.output);
+			dhcpIfKeys = parsed.dhcpIfKeys;
+			defaultGateway = parsed.defaultGateway;
+		}
+	} catch {
+		/* ignore */
 	}
 
-	const attachPci = resolveOsNicAttachPci(stateRec as JsonObject, rolesConf);
-	const extraPcis = resolveExtraAttachPcis(attachPci, identity).slice(0, 5);
-	if (extraPcis.length === 0) {
-		throw new Error('当前未挂载可用的辅助 LAN 网口（请先扩容辅助口）');
-	}
-
-	const allowed = new Map<string, string>();
-	for (const pci of extraPcis) {
-		const ifname = pciToVbrasIfname(pci);
-		if (ifname) allowed.set(ifname, pci);
-	}
-
-	const dedup = new Map<string, { cidr: string; ipv6: string }>();
-	for (const it of items) {
-		const n = normalizeVppCliIfname(it.ifname);
-		if (!allowed.has(n)) throw new Error(`辅助 LAN 口无效或未挂载：${it.ifname}`);
-		// 后写覆盖：显式空串表示清除，不得被「只填一侧」的旧合并逻辑吞掉
-		dedup.set(n, { cidr: it.cidr, ipv6: it.ipv6 });
-	}
-
-	const roles = Array.isArray((rolesConf as any)?.roles) ? ((rolesConf as any).roles as any[]) : [];
-	const byPci = new Map<string, any>();
+	const roles = Array.isArray((rolesConf as { roles?: unknown } | null)?.roles)
+		? ((rolesConf as { roles: Array<Record<string, unknown>> }).roles)
+		: [];
+	const byPci = new Map<string, Record<string, unknown>>();
 	for (const row of roles) {
 		if (!row || typeof row !== 'object') continue;
-		const pci = typeof (row as any).pci === 'string' ? String((row as any).pci).trim() : '';
-		if (pci) byPci.set(pci, row);
+		const p = typeof row.pci === 'string' ? row.pci.trim() : '';
+		if (p) byPci.set(p, row);
 	}
 
-	const logs: string[] = [];
-	const appliedItems: Array<{ ifname: string; cidr?: string; ipv6?: string }> = [];
-	for (const [ifname, addrs] of dedup.entries()) {
-		const pci = allowed.get(ifname)!;
-		const roleItem = byPci.get(pci);
-		const oldIp = vbrasFamilyCidrs(roleItem?.vbras, 'v4');
-		const oldIpv6 = vbrasFamilyCidrs(roleItem?.vbras, 'v6');
-		logs.push(`辅助 LAN 口：${ifname}（clish）`);
-		if (addrs.cidr) {
-			const extraRes = await applyPhysicalInterfaceIpv4(paths, {
-				ifname,
-				cidr: addrs.cidr,
-				oldCidr: oldIp || undefined,
-			});
-			if (extraRes.output?.trim()) logs.push(extraRes.output.trim());
-		} else if (oldIp) {
-			const cleared = await clearPhysicalInterfaceAddresses(paths, {
-				ifname,
-				family: 'v4',
-				oldCidr: oldIp,
-			});
-			if (cleared.output?.trim()) logs.push(cleared.output.trim());
-			logs.push(`已清除辅助口 IPv4：${oldIp}`);
+	const interfaces: InterfaceIpOverviewRow[] = [];
+	for (const pci of attachPci) {
+		const row = byPci.get(pci);
+		const vbras =
+			row && typeof row.vbras === 'object' && row.vbras !== null ? (row.vbras as Record<string, unknown>) : null;
+		let ifname = '';
+		try {
+			ifname = (typeof vbras?.name === 'string' ? vbras.name.trim() : '') || pciToVbrasIfname(pci);
+		} catch {
+			ifname = '';
 		}
-		if (addrs.ipv6) {
-			const extra6 = await applyPhysicalInterfaceIpv6(paths, {
-				ifname,
-				cidr: addrs.ipv6,
-				oldCidr: oldIpv6 || undefined,
-			});
-			if (extra6.output?.trim()) logs.push(extra6.output.trim());
-		} else if (oldIpv6) {
-			const cleared = await clearPhysicalInterfaceAddresses(paths, {
-				ifname,
-				family: 'v6',
-				oldCidr: oldIpv6,
-			});
-			if (cleared.output?.trim()) logs.push(cleared.output.trim());
-			logs.push(`已清除辅助口 IPv6：${oldIpv6}`);
-		}
-		appliedItems.push({
+		if (!ifname) continue;
+		const v4 = vbrasFamilyCidrs(vbras, 'v4').split(',')[0]?.trim() ?? '';
+		const v6 = vbrasFamilyCidrs(vbras, 'v6').split(',')[0]?.trim() ?? '';
+		const mode: 'static' | 'dhcp' = dhcpIfKeys.has(normIfKey(ifname)) ? 'dhcp' : 'static';
+		interfaces.push({
+			pci,
 			ifname,
-			...(addrs.cidr ? { cidr: addrs.cidr } : {}),
-			...(addrs.ipv6 ? { ipv6: addrs.ipv6 } : {}),
+			mode,
+			ipv4: mode === 'dhcp' ? '' : v4,
+			ipv6: v6,
+			state: typeof vbras?.state === 'string' && vbras.state.trim() ? vbras.state.trim() : '-',
+			speed_grade: typeof vbras?.speed_grade === 'string' ? vbras.speed_grade : 'unknown',
+			speed_mbps: typeof vbras?.speed_mbps === 'number' && Number.isFinite(vbras.speed_mbps) ? vbras.speed_mbps : null,
 		});
 	}
 
-	const nextState = loadState(paths);
-	(nextState as any).extra_lans = appliedItems;
-	saveState(paths, nextState);
+	return {
+		ok: true,
+		nics_initialized: computeNicsInitialized(state as JsonObject),
+		interfaces,
+		default_gateway: defaultGateway,
+		controller_managed_bak: bakFiles.length > 0,
+		controller_bak_files: bakFiles,
+	};
+}
 
-	let nicRolesAfterExtra: Record<string, unknown> | null = null;
-	try {
-		const rc = readNicRolesConf(paths);
-		if (rc && typeof rc === 'object') {
-			const arr = Array.isArray((rc as any)?.roles) ? ((rc as any).roles as any[]) : [];
-			for (const it of appliedItems) {
-				const pci = allowed.get(it.ifname);
-				if (!pci) continue;
-				const row = arr.find((x) => x && typeof x === 'object' && String((x as any).pci ?? '').trim() === pci);
-				if (!row || typeof row !== 'object') continue;
-				if (!(row as any).vbras || typeof (row as any).vbras !== 'object') (row as any).vbras = {};
-				(row as any).vbras.name = it.ifname;
-				(row as any).vbras.ip = it.cidr || '';
-				(row as any).vbras.ipv6 = it.ipv6 || '';
-			}
-			nicRolesAfterExtra = rc as Record<string, unknown>;
-		}
-	} catch {
+export type InterfaceIpApplyItem = {
+	pci: string;
+	mode?: 'static' | 'dhcp';
+	ipv4?: string;
+	ipv6?: string;
+};
+
+/** 统一按已接管业务口列表批量下发 IPv4 / IPv6 / 静态-DHCP 与默认路由（无数量上限）。 */
+export async function applyInterfacesIpConfig(params: {
+	interfaces: unknown;
+	default_gateway?: string | null;
+	paths?: Paths;
+}): Promise<{ ok: boolean; logs: string[] }> {
+	const paths = params.paths ?? getPaths();
+	const state = loadState(paths) as Record<string, unknown>;
+	if (!computeNicsInitialized(state as JsonObject)) {
+		throw new Error('请先在「业务网卡管理」中接管至少一块业务网卡');
 	}
 
-	await syncNicRolesSnapshot(paths, logs, nicRolesAfterExtra);
+	const rolesConf = readNicRolesConf(paths);
+	const attachPci = resolveOsNicAttachPci(state as JsonObject, rolesConf);
+	const attachSet = new Set(attachPci);
+
+	const rawItems = Array.isArray(params.interfaces) ? params.interfaces : [];
+	const items: Array<{ pci: string; mode: 'static' | 'dhcp'; ipv4: string; ipv6: string }> = [];
+	for (const raw of rawItems) {
+		if (!raw || typeof raw !== 'object') continue;
+		const o = raw as Record<string, unknown>;
+		const pci = typeof o.pci === 'string' ? o.pci.trim() : '';
+		if (!pci) continue;
+		if (!attachSet.has(pci)) {
+			throw new Error(`接口 ${pci} 不在已接管业务口池中`);
+		}
+		const mode: 'static' | 'dhcp' = o.mode === 'dhcp' ? 'dhcp' : 'static';
+		const ipv4 = typeof o.ipv4 === 'string' ? o.ipv4.trim() : '';
+		const ipv6 = typeof o.ipv6 === 'string' ? o.ipv6.trim() : '';
+		if (mode === 'static' && ipv4 && !isCidr(ipv4)) {
+			throw new Error(`接口 ${pci} IPv4 格式错误，请使用 CIDR（例如 10.0.0.2/24）`);
+		}
+		if (ipv6 && !isIpv6Cidr(ipv6)) {
+			throw new Error(`接口 ${pci} IPv6 格式错误，请使用 CIDR（例如 2100::100/64）`);
+		}
+		items.push({ pci, mode, ipv4, ipv6 });
+	}
+
+	const gatewayProvided = Object.prototype.hasOwnProperty.call(params, 'default_gateway');
+	const defaultGateway = gatewayProvided
+		? typeof params.default_gateway === 'string'
+			? params.default_gateway.trim()
+			: ''
+		: '';
+	if (gatewayProvided && defaultGateway && !isIpv4(defaultGateway)) {
+		throw new Error('默认路由网关格式错误（例如 10.0.0.1）');
+	}
+	if (items.length === 0 && !gatewayProvided) {
+		throw new Error('请至少提交一条业务口配置或默认路由网关');
+	}
+
+	let dhcpIfKeys = new Set<string>();
+	let oldGateway = '';
+	try {
+		const res = await runClishStdin('do show running-config', paths);
+		if (res.ok) {
+			const parsed = parseRunningInterfaceModesAndGateway(res.output);
+			dhcpIfKeys = parsed.dhcpIfKeys;
+			oldGateway = parsed.defaultGateway;
+		}
+	} catch {
+		/* ignore */
+	}
+
+	const roles = Array.isArray((rolesConf as { roles?: unknown } | null)?.roles)
+		? ((rolesConf as { roles: Array<Record<string, unknown>> }).roles)
+		: [];
+	const byPci = new Map<string, Record<string, unknown>>();
+	for (const row of roles) {
+		if (!row || typeof row !== 'object') continue;
+		const p = typeof row.pci === 'string' ? row.pci.trim() : '';
+		if (p) byPci.set(p, row);
+	}
+
+	const logs: string[] = [];
+	const patchedVbras = new Map<string, { ifname: string; ip: string; ipv6: string }>();
+	for (const item of items) {
+		const row = byPci.get(item.pci);
+		const vbras =
+			row && typeof row.vbras === 'object' && row.vbras !== null ? (row.vbras as Record<string, unknown>) : null;
+		const ifname = (typeof vbras?.name === 'string' ? vbras.name.trim() : '') || pciToVbrasIfname(item.pci);
+		if (!ifname) throw new Error(`无法解析 ${item.pci} 的 VPP 接口名`);
+
+		const oldV4 = vbrasFamilyCidrs(vbras, 'v4');
+		const oldV6 = vbrasFamilyCidrs(vbras, 'v6');
+		const wasDhcp = dhcpIfKeys.has(normIfKey(ifname));
+
+		logs.push(`业务口 ${ifname}（${item.pci}，mode=${item.mode}）`);
+		if (item.mode === 'dhcp') {
+			const res = await applyPhysicalInterfaceDhcp(paths, {
+				ifname,
+				oldV4Cidr: oldV4 || undefined,
+			});
+			if (res.output?.trim()) logs.push(res.output.trim());
+		} else {
+			if (item.ipv4) {
+				const res = await applyPhysicalInterfaceIpv4(paths, {
+					ifname,
+					cidr: item.ipv4,
+					oldCidr: oldV4 || undefined,
+					clearDhcp: wasDhcp,
+				});
+				if (res.output?.trim()) logs.push(res.output.trim());
+			} else {
+				if (wasDhcp) {
+					await clearPhysicalInterfaceDhcp(paths, { ifname });
+					logs.push(`已取消 DHCP：${ifname}`);
+				}
+				if (oldV4) {
+					await clearPhysicalInterfaceAddresses(paths, { ifname, family: 'v4', oldCidr: oldV4 });
+					logs.push(`已清除 IPv4：${oldV4}`);
+				}
+			}
+		}
+
+		if (item.ipv6) {
+			const res6 = await applyPhysicalInterfaceIpv6(paths, {
+				ifname,
+				cidr: item.ipv6,
+				oldCidr: oldV6 || undefined,
+			});
+			if (res6.output?.trim()) logs.push(res6.output.trim());
+		} else if (oldV6) {
+			await clearPhysicalInterfaceAddresses(paths, { ifname, family: 'v6', oldCidr: oldV6 });
+			logs.push(`已清除 IPv6：${oldV6}`);
+		}
+
+		patchedVbras.set(item.pci, {
+			ifname,
+			ip: item.mode === 'dhcp' ? '' : item.ipv4,
+			ipv6: item.ipv6,
+		});
+	}
+
+	if (gatewayProvided && (defaultGateway || oldGateway)) {
+		const routeRes = await applyDefaultRouteVia(paths, {
+			gw: defaultGateway,
+			oldGw: oldGateway || undefined,
+		});
+		if (routeRes.output?.trim()) logs.push(routeRes.output.trim());
+		logs.push(defaultGateway ? `已更新默认路由网关：${defaultGateway}` : `已清除默认路由网关：${oldGateway}`);
+	}
+
+	let nicRolesAfter: Record<string, unknown> | null = null;
+	if (rolesConf && typeof rolesConf === 'object') {
+		const arr = Array.isArray((rolesConf as { roles?: unknown }).roles)
+			? ((rolesConf as { roles: Array<Record<string, unknown>> }).roles)
+			: [];
+		for (const [pci, patch] of patchedVbras.entries()) {
+			const row = arr.find((x) => x && typeof x === 'object' && String(x.pci ?? '').trim() === pci);
+			if (!row) continue;
+			if (!row.vbras || typeof row.vbras !== 'object') row.vbras = {};
+			const vb = row.vbras as Record<string, unknown>;
+			vb.name = patch.ifname;
+			vb.ip = patch.ip;
+			vb.ipv6 = patch.ipv6;
+		}
+		nicRolesAfter = rolesConf as Record<string, unknown>;
+	}
+
+	await syncNicRolesSnapshot(paths, logs, nicRolesAfter);
+	pokeMonitoringAgent();
 
 	return { ok: true, logs };
 }

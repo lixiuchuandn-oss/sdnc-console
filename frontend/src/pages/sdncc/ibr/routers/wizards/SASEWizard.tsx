@@ -5,6 +5,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { getVRConfig, saveVRConfig, setVRRole } from '../../../../../services/virtualRouterApi';
 import { pickPrimaryIpv4Cidr } from '../vrIpv4Utils';
 import { filterLinkLocalIpv6 } from '../vrIpv6Utils';
+import { findVrPhysicalIfaceByName } from '../vrListDisplay';
 import { fetchSrv6VrReferences, proxyApiRequest } from '../../../../../services/api';
 import { renderIfaceWizardSelectLabel } from '../vrWizardIfaceSelect';
 import { isMemifIfaceName } from '../vrMergedHelpers';
@@ -42,6 +43,7 @@ const SASEWizard: React.FC = () => {
   const [current, setCurrent] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [deviceCfg, setDeviceCfg] = useState<any>(null);
+  const [existingCfg, setExistingCfg] = useState<any>(null);
   const [ifaceOptions, setIfaceOptions] = useState<string[]>([]);
   const [ifaceLoading, setIfaceLoading] = useState<boolean>(false);
   const [confirmOpen, setConfirmOpen] = useState<boolean>(false);
@@ -101,100 +103,85 @@ const SASEWizard: React.FC = () => {
 
   useEffect(() => {
     if (!deviceCfg) return;
-    
-    // 辅助函数：查找默认路由网关
+
     const findDefaultGateway = (dev: any) => {
       if (!dev || !Array.isArray(dev.ipv4_route)) return undefined;
       const route = dev.ipv4_route.find((r: any) => r.destination === '0.0.0.0/0');
       return route ? (route.via || route.dev) : undefined;
     };
 
-    // 重新界定 wan口和 lan口识别
-    // CSMCTL 扩展信息 (VR3)查询到的网卡名称，都是通过PCI号转换过来的
-    // 按照标准顺序：第一块是WAN口，第二块是LAN口
-    
-    let wanIfObj: any = null;
-    let lanIfObj: any = null;
-
-    // 辅助函数：解析网卡名称中的 PCI 编号并排序
-    // 格式如：GigabitEthernet 3/0/0
-    // 排序规则：先按物理类型（过滤虚拟卡），再按 PCI 号从小到大排序
-    const getSortedPhysicalInterfaces = (interfaces: any[]) => {
-      if (!Array.isArray(interfaces)) return [];
-      
-      return interfaces
-        .filter(iface => {
-          const name = String(iface?.name || '').toLowerCase();
-          // 排除非物理接口 (memif, loopback, tap, host-, etc.)
-          // 只保留明确的物理接口标识，如 GigabitEthernet, Ethernet, GE 等
-          return name.startsWith('gigabitethernet') || 
-                 name.startsWith('ethernet') || 
-                 name.startsWith('ge') ||
-                 name.startsWith('ten-gigabitethernet') ||
-                 name.startsWith('xe');
-        })
-        .sort((a, b) => {
-          // 提取 PCI 编号字符串，例如 "3/0/0"
-          const extractPci = (name: string) => {
-            const match = name.match(/[\d]+\/[\d]+\/[\d]+/);
-            return match ? match[0] : '';
-          };
-          
-          const pciA = extractPci(String(a.name || ''));
-          const pciB = extractPci(String(b.name || ''));
-          
-          // 如果都能提取到 PCI 号，按字符串（或拆分数字）排序
-          // "2/0/0" < "3/0/0"
-          if (pciA && pciB) {
-             return pciA.localeCompare(pciB, undefined, { numeric: true, sensitivity: 'base' });
+    // 仅从已保存的 ipsec_preset 读取 WAN/LAN 口名，再反查 VR3；未配置时留空让用户显式选择，禁止按 PCI 排序盲猜
+    const collectIfaces = (dev: any): Array<Record<string, unknown>> => {
+      const all: Array<Record<string, unknown>> = [];
+      if (Array.isArray(dev?.interfaces)) {
+        for (const item of dev.interfaces) {
+          if (item && typeof item === 'object') all.push(item as Record<string, unknown>);
+        }
+      }
+      Object.keys(dev || {}).forEach((k) => {
+        if ((k.startsWith('interfaces_') || k.startsWith('subinterfaces_')) && Array.isArray(dev[k])) {
+          for (const item of dev[k]) {
+            if (item && typeof item === 'object') all.push(item as Record<string, unknown>);
           }
-          // 如果提取不到，回退到按名称排序
-          return String(a.name).localeCompare(String(b.name), undefined, { numeric: true });
-        });
+        }
+      });
+      return all;
     };
 
-    // 1. 尝试从 deviceCfg.interfaces 中获取并排序
-    if (deviceCfg.interfaces && Array.isArray(deviceCfg.interfaces)) {
-      const sorted = getSortedPhysicalInterfaces(deviceCfg.interfaces);
-      if (sorted.length > 0) wanIfObj = sorted[0]; // 第一块是 WAN
-      if (sorted.length > 1) lanIfObj = sorted[1]; // 第二块是 LAN
-    } 
-    
-    // 如果 interfaces 为空，尝试从其他 keys 收集 (兜底)
-    if (!wanIfObj && !lanIfObj) {
-        const all: any[] = [];
-        Object.keys(deviceCfg).forEach(k => {
-            if ((k.startsWith('interfaces_') || k.startsWith('subinterfaces_')) && Array.isArray(deviceCfg[k])) {
-                all.push(...deviceCfg[k]);
-            }
-        });
-        const sorted = getSortedPhysicalInterfaces(all);
-        if (sorted.length > 0) wanIfObj = sorted[0];
-        if (sorted.length > 1) lanIfObj = sorted[1];
-    }
+    const allIfaces = collectIfaces(deviceCfg);
+    const preset = existingCfg?.ipsec_preset || {};
+    const savedWan = String(preset?.wan_interface || '').trim();
+    const savedLan = String(preset?.lan_interface || '').trim();
+    const wanIfObj: any = savedWan ? findVrPhysicalIfaceByName(allIfaces, savedWan) : null;
+    const lanIfObj: any = savedLan ? findVrPhysicalIfaceByName(allIfaces, savedLan) : null;
 
     const gateway = findDefaultGateway(deviceCfg);
     const wanNat = wanIfObj?.nat;
     const isNatEnabled = !!(wanNat && wanNat.type && wanNat.type !== '');
 
-    const initialValues = {
-      wanInterface: wanIfObj?.name,
+    const mirrorValues = {
+      wanInterface: savedWan || undefined,
       wanIpv4: pickPrimaryIpv4Cidr(wanIfObj?.ipv4_static) || undefined,
       wanIpv6: filterLinkLocalIpv6(wanIfObj?.ipv6_static) || undefined,
       ipsecPublicIp: gateway,
       enableNat: isNatEnabled,
-      lanInterface: lanIfObj?.name,
+      lanInterface: savedLan || undefined,
       lanIpv4: pickPrimaryIpv4Cidr(lanIfObj?.ipv4_static) || undefined,
       lanIpv6: filterLinkLocalIpv6(lanIfObj?.ipv6_static) || undefined,
     };
 
-    mirrorForm.setFieldsValue(initialValues);
-    if (!formSeededFromDeviceReadRef.current) {
+    mirrorForm.setFieldsValue(mirrorValues);
+    if (!formSeededFromDeviceReadRef.current && existingCfg !== null) {
       formSeededFromDeviceReadRef.current = true;
-      form.setFieldsValue(initialValues);
+      form.setFieldsValue({
+        wanInterface: savedWan || undefined,
+        wanIpv4: pickPrimaryIpv4Cidr(preset?.wan_ipv4 || wanIfObj?.ipv4_static) || undefined,
+        wanIpv6: filterLinkLocalIpv6(preset?.wan_ipv6 || wanIfObj?.ipv6_static) || undefined,
+        ipsecPublicIp: preset?.gateway || gateway,
+        enableNat: preset?.enable_nat ?? isNatEnabled,
+        lanInterface: savedLan || undefined,
+        lanIpv4: pickPrimaryIpv4Cidr(preset?.lan_ipv4 || lanIfObj?.ipv4_static) || undefined,
+        lanIpv6: filterLinkLocalIpv6(preset?.lan_ipv6 || lanIfObj?.ipv6_static) || undefined,
+      });
     }
+  }, [deviceCfg, existingCfg, mirrorForm, form]);
 
-  }, [deviceCfg, mirrorForm, form]);
+  useEffect(() => {
+    if (!uuid) return;
+    let alive = true;
+    (async () => {
+      try {
+        const cfg = await getVRConfig(uuid);
+        if (!alive) return;
+        setExistingCfg(cfg || {});
+      } catch {
+        if (alive) setExistingCfg({});
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [uuid]);
 
   const fetchInterfaces = useCallback(async (silent = false) => {
     if (!uuid) return;
@@ -220,12 +207,21 @@ const SASEWizard: React.FC = () => {
           if (key.startsWith('interfaces_') || key.startsWith('subinterfaces_')) collectFromArray((data as any)[key]);
         });
       }
-      const unique = Array.from(new Set(names)).filter((n) => !!n && !isMemifIfaceName(n));
+      const unique = Array.from(new Set(names))
+        .filter((n) => !!n && !isMemifIfaceName(n))
+        .sort((a, b) => {
+          const extractPci = (name: string) => {
+            const match = name.match(/[0-9a-fA-F]+\/[0-9a-fA-F]+\/[0-9a-fA-F]+/);
+            return match ? match[0] : '';
+          };
+          const pa = extractPci(a);
+          const pb = extractPci(b);
+          if (pa && pb) return pa.localeCompare(pb, undefined, { numeric: true, sensitivity: 'base' });
+          return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+        });
       if (unique.length) setIfaceOptions(unique);
 
       // 2. 使用 VR3 扩展信息作为设备配置 (用于回读显示)
-      // CSMCTL 扩展信息 (VR3)查询到的网卡名称，都是通过PCI号转换过来的
-      // 按照标准顺序：第一块是WAN口，第二块是LAN口
       setDeviceCfg(data || null);
       
       if (!silent) message.success('设备数据已刷新');

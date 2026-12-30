@@ -219,14 +219,63 @@ export const VrConsoleDashboardPanel: React.FC<Props> = ({
 		return n.toFixed(2);
 	};
 
-	const netItems = useMemo(() => {
-		const ov = status?.net_overview ?? {};
-		return [
-			{ key: 'mgmt', title: '管理口', v: ov.mgmt },
-			{ key: 'wan', title: 'WAN口', v: ov.wan },
-			{ key: 'lan', title: 'LAN口', v: ov.lan },
-		];
-	}, [status?.net_overview]);
+	const netMgmt = status?.net_overview?.mgmt;
+	const netControlPlane = status?.net_overview?.control_plane ?? null;
+	const netDataplane = useMemo(
+		() => (Array.isArray(status?.net_overview?.dataplane) ? status!.net_overview!.dataplane! : []),
+		[status],
+	);
+	const renderNicCard = (title: string, v: IbrDeviceNetEntry | undefined, key: string) => {
+		const isVpp = v?.source === 'vpp';
+		const ip = v?.ip || '—';
+		const rate = v?.rate || '—';
+		const name = v?.name || '—';
+		const gw = v?.gateway || '';
+		const link = v?.link;
+		const gradeShow =
+			(link?.speed_grade && link.speed_grade !== 'unknown' ? link.speed_grade : '') ||
+			(rate && rate !== '—' ? rate : '') ||
+			'unknown';
+		const driverLine = linkDriverOnly(link);
+		const snapText = formatNicSnapshotLine({
+			pci: v?.pci,
+			isVpp: Boolean(isVpp),
+			roles: status?.nic_roles?.roles,
+			link,
+			rate,
+		});
+		return (
+			<div key={key} className="ibr-console-dash-nic-item">
+				<div className="ibr-console-dash-nic-head">
+					<span className="ibr-console-dash-strong">{title}</span>
+					<Space size={6} wrap>
+						<Tag color={isVpp ? 'green' : 'default'}>{isVpp ? 'vBras' : 'OS'}</Tag>
+						<Tag color={linkGradeTagColor(gradeShow)}>
+							{gradeShow === 'unknown' ? '未知' : gradeShow}
+						</Tag>
+					</Space>
+				</div>
+				<div className="ibr-console-dash-nic-row">
+					<span className="ibr-console-dash-mono">{ip}</span>
+					<span className="ibr-console-dash-mono">
+						{typeof link?.speed_mbps === 'number' && link.speed_mbps > 0
+							? `${link.speed_mbps} Mb/s`
+							: rate !== '—'
+								? rate
+								: ''}
+					</span>
+				</div>
+				<div className="ibr-console-dash-nic-row">
+					<span className="ibr-console-dash-mono">{name}</span>
+					{gw ? <span className="ibr-console-dash-mono">GW {gw}</span> : <span />}
+				</div>
+				{snapText ? <p className="ibr-console-dash-mono ibr-console-dash-nic-meta">{snapText}</p> : null}
+				{driverLine ? (
+					<p className="ibr-console-dash-mono ibr-console-dash-nic-meta">{driverLine}</p>
+				) : null}
+			</div>
+		);
+	};
 
 	const healthItems = useMemo(() => {
 		const r = status?.service_reachability;
@@ -449,66 +498,39 @@ export const VrConsoleDashboardPanel: React.FC<Props> = ({
 							</Space>
 						</div>
 						<div className="ibr-console-ops-card">
+							<Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
+								管理面网卡（OS 受保护）
+							</Typography.Text>
 							<div
 								className="ibr-console-dash-nic-grid"
 								style={{ gridTemplateColumns: `repeat(${nicCols}, minmax(0, 1fr))` }}
 							>
-								{netItems.map((it) => {
-									const v = it.v;
-									const isVpp = v?.source === 'vpp';
-									const ip = v?.ip || '—';
-									const rate = v?.rate || '—';
-									const name = v?.name || '—';
-									const gw = v?.gateway || '';
-									const link = v?.link;
-									const gradeShow =
-										(link?.speed_grade && link.speed_grade !== 'unknown' ? link.speed_grade : '') ||
-										(rate && rate !== '—' ? rate : '') ||
-										'unknown';
-									const driverLine = linkDriverOnly(link);
-									const snapText = formatNicSnapshotLine({
-										pci: v?.pci,
-										isVpp: Boolean(isVpp),
-										roles: status?.nic_roles?.roles,
-										link,
-										rate,
-									});
-									return (
-										<div key={it.key} className="ibr-console-dash-nic-item">
-											<div className="ibr-console-dash-nic-head">
-												<span className="ibr-console-dash-strong">{it.title}</span>
-												<Space size={6} wrap>
-													<Tag color={isVpp ? 'green' : 'default'}>{isVpp ? 'vBras' : 'OS'}</Tag>
-													<Tag color={linkGradeTagColor(gradeShow)}>
-														{gradeShow === 'unknown' ? '未知' : gradeShow}
-													</Tag>
-												</Space>
-											</div>
-											<div className="ibr-console-dash-nic-row">
-												<span className="ibr-console-dash-mono">{ip}</span>
-												<span className="ibr-console-dash-mono">
-													{typeof link?.speed_mbps === 'number' && link.speed_mbps > 0
-														? `${link.speed_mbps} Mb/s`
-														: rate !== '—'
-															? rate
-															: ''}
-												</span>
-											</div>
-											<div className="ibr-console-dash-nic-row">
-												<span className="ibr-console-dash-mono">{name}</span>
-												{gw ? <span className="ibr-console-dash-mono">GW {gw}</span> : <span />}
-											</div>
-											{snapText ? <p className="ibr-console-dash-mono ibr-console-dash-nic-meta">{snapText}</p> : null}
-											{driverLine ? (
-												<p className="ibr-console-dash-mono ibr-console-dash-nic-meta">{driverLine}</p>
-											) : null}
-										</div>
-									);
-								})}
+								{renderNicCard('访问管理口', netMgmt, 'mgmt')}
+								{netControlPlane ? renderNicCard('控制面出口', netControlPlane, 'control_plane') : null}
 							</div>
+							<div className="ibr-console-dash-divider" />
+							<Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
+								数据面业务口（vBras · {netDataplane.length} 块）
+							</Typography.Text>
+							{netDataplane.length === 0 ? (
+								<Typography.Text type="secondary">当前业务口池为空</Typography.Text>
+							) : (
+								<div
+									className="ibr-console-dash-nic-grid"
+									style={{ gridTemplateColumns: `repeat(${nicCols}, minmax(0, 1fr))` }}
+								>
+									{netDataplane.map((entry, idx) =>
+										renderNicCard(
+											entry.name && entry.name !== '-' ? entry.name : `业务口 ${idx + 1}`,
+											entry,
+											entry.pci || `dp-${idx}`,
+										),
+									)}
+								</div>
+							)}
 							{status?.nics_initialized ? null : (
 								<Button type="link" size="small" style={{ padding: 0, marginTop: 12 }} onClick={() => onGoPanel('ops-nic-init')}>
-									去初始化网卡
+									去接管业务网卡
 								</Button>
 							)}
 						</div>

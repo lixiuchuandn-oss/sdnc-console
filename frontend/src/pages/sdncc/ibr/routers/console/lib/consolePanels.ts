@@ -68,15 +68,15 @@ export const VR_CONSOLE_PANELS: VrConsolePanelDef[] = [
 		label: '设定网卡',
 		group: 'ops',
 		ready: true,
-		description: '配置 WAN、LAN 及辅助网口的 IP 地址',
+		description: '统一配置已接管业务口的 IPv4 / IPv6、静态或 DHCP 模式及默认路由',
 		sourceLabel: '设备 · 代理',
 	},
 	{
 		id: 'ops-nic-init',
-		label: '初始化网卡',
+		label: '业务网卡管理',
 		group: 'ops',
 		ready: true,
-		description: '选定 WAN/LAN 并清理口级配置；管理口留 OS，全局业务保留',
+		description: '管理 OS ↔ VPP 业务网卡池（不区分 WAN/LAN，不设 6 口限制）',
 		sourceLabel: '设备 · 代理',
 	},
 	{

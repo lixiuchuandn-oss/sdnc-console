@@ -28,7 +28,6 @@ import {
   ibrVrRowId,
   ibrVrRowRole,
 } from '../lib/ibrVrCatalog';
-import { attachPaasNicIdentityToVrRows } from '../lib/paasNicIdentity';
 import {
   buildVrRolesMapFromRows,
   getVrHealthStatusKey,
@@ -191,27 +190,6 @@ const VRPage: React.FC<IbrSectionEmbedProps> = (props) => {
         if (gen === listLoadGenRef.current) setRolesLoading(false);
       }
     }
-
-    // 兼容未上报 nic_identity 的旧设备：后台异步按需补全，不阻塞列表与「同步完成」提示
-    void attachPaasNicIdentityToVrRows(mergedList, { skipCache: true, timeoutMs: 4000 })
-      .then((withNic) => {
-        if (gen !== listLoadGenRef.current) return;
-        setVrs((prev) => {
-          const byId = new Map(withNic.map((row) => [ibrVrRowId(row), row]));
-          let changed = false;
-          const nextRows = prev.map((row) => {
-            const next = byId.get(ibrVrRowId(row));
-            if (!next?.paasNicIdentity || row.paasNicIdentity) return row;
-            changed = true;
-            return { ...row, paasNicIdentity: next.paasNicIdentity };
-          });
-          return changed ? nextRows : prev;
-        });
-      })
-      .catch((error: unknown) => {
-        if (gen !== listLoadGenRef.current) return;
-        console.warn('[VR] PaaS 网卡身份回读失败', error);
-      });
   };
 
   // 页面加载时：先远端拉取并入库一次

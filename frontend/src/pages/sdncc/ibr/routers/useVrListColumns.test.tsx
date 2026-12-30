@@ -33,9 +33,10 @@ function makeSampleRow(overrides: Partial<VrListRow> = {}): VrListRow {
     health_status: 'ONLINE',
     role: 'CE',
     management_ip: '10.23.5.102',
-    paasNicIdentity: {
-      wan: { name: 'GigabitEthernet0/7/0', ipv4: '32.1.1.2/24', ipv6: '' },
-      lan: { name: 'GigabitEthernet0/8/0', ipv4: '12.1.1.2/24', ipv6: '' },
+    vr_tower_vrctl: {
+      config_json: JSON.stringify({
+        ce: { publicConfig: { wanName: 'GigabitEthernet 0/7/0' } },
+      }),
     },
     resourceIndicators: {
       cpuTotal: 2,
@@ -46,6 +47,7 @@ function makeSampleRow(overrides: Partial<VrListRow> = {}): VrListRow {
     interfaces: [
       {
         name: 'GigabitEthernet 0/7/0',
+        ipv4_static: '32.1.1.2/24',
         receivePacketsPerSecond: 120,
         receiveRateBps: 56000,
         transmitPacketsPerSecond: 80,
@@ -74,6 +76,49 @@ describe('useVrListColumns', () => {
     }
 
     expect(screen.queryByRole('progressbar')).toBeNull();
+  });
+
+  it('renders dash for WAN IP when device has interfaces but no role configuration', () => {
+    render(
+      <ColumnsProbe
+        row={makeSampleRow({
+          role: undefined,
+          vr_tower_vrctl: undefined,
+        })}
+      />,
+    );
+    expect(screen.getByTestId('col-wan_ip')).toHaveTextContent('—');
+    expect(screen.getByTestId('col-wan_ip').textContent).not.toContain('32.1.1.2');
+  });
+
+  it('renders multiple WAN IPs for HUB_PE with _towerHubInventory.wan', () => {
+    render(
+      <ColumnsProbe
+        row={makeSampleRow({
+          role: 'HUB_PE',
+          vr_tower_vrctl: {
+            config_json: JSON.stringify({
+              _towerHubInventory: {
+                wan: [
+                  { ifName: 'GigabitEthernet 0/7/0' },
+                  { ifName: 'GigabitEthernet 0/a/0' },
+                ],
+              },
+            }),
+          },
+          interfaces: [
+            { name: 'GigabitEthernet 0/7/0', ipv4_static: '32.1.1.2/24' },
+            { name: 'GigabitEthernet0/a/0', ipv4_static: '10.16.163.179/29', ipv6_static: '240e::a/64' },
+          ],
+        })}
+      />,
+    );
+    const wanCell = screen.getByTestId('col-wan_ip');
+    expect(wanCell).toHaveTextContent('GigabitEthernet 0/7/0');
+    expect(wanCell).toHaveTextContent('32.1.1.2/24');
+    expect(wanCell).toHaveTextContent('GigabitEthernet 0/a/0');
+    expect(wanCell).toHaveTextContent('10.16.163.179/29');
+    expect(wanCell).toHaveTextContent('240e::a/64');
   });
 
   it('renders WAN IP, CPU, memory and traffic rates normally when instance is running', () => {

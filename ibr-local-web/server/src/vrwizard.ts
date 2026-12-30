@@ -43,14 +43,7 @@ import * as startupConfigMerge from './services/network/startupConfigMerge.js';
 
 export type JsonObject = Record<string, unknown>;
 
-export type InitMode = 'static' | 'dhcp';
-
-export type NicRole = 'mgmt' | 'wan' | 'lan';
-
-export type InitNicSelection = {
-	pci: string;
-	role: NicRole;
-};
+export type NicRole = 'mgmt' | 'control_plane';
 
 export type Paths = {
 	base: string;
@@ -58,6 +51,7 @@ export type Paths = {
 	nicRolesConf: string;
 	registerVrConf: string;
 	vrcontrolConf: string;
+	mgmtRoutesConf?: string;
 	vbrasCliSock: string;
 	vbrasCliStartupConf: string;
 };
@@ -74,7 +68,7 @@ function ensureDir(dir: string) {
 	fs.mkdirSync(dir, { recursive: true });
 }
 
-function readJsonIfExists(p: string): JsonObject | null {
+export function readJsonIfExists(p: string): JsonObject | null {
 	try {
 		if (!exists(p)) return null;
 		const s = fs.readFileSync(p, 'utf-8');
@@ -86,9 +80,9 @@ function readJsonIfExists(p: string): JsonObject | null {
 	}
 }
 
-function writeJsonAtomic(p: string, data: unknown) {
+export function writeJsonAtomic(p: string, data: unknown) {
 	ensureDir(path.dirname(p));
-	const tmp = p + '.tmp';
+	const tmp = `${p}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
 	fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + os.EOL, 'utf-8');
 	fs.renameSync(tmp, p);
 }
@@ -123,9 +117,16 @@ function getDefaultPosixPaths() {
 		nicRolesConf: '/usr/local/src/vrconf/nic_roles.conf',
 		registerVrConf: '/usr/local/src/vrconf/registervr.conf',
 		vrcontrolConf: '/usr/local/src/vrconf/vrcontrol.conf',
+		mgmtRoutesConf: '/usr/local/src/vrconf/mgmt_routes.json',
 		vbrasCliSock: '/run/vbras/cli.sock',
 		vbrasCliStartupConf: '/rhos/etc/cli/startup-config',
 	};
+}
+
+export function resolveMgmtRoutesConfPath(paths: Paths): string {
+	const explicit = typeof paths.mgmtRoutesConf === 'string' ? paths.mgmtRoutesConf.trim() : '';
+	if (explicit) return explicit;
+	return path.join(path.dirname(paths.vrcontrolConf), 'mgmt_routes.json');
 }
 
 export function getPaths(): Paths {
@@ -166,6 +167,16 @@ export function getPaths(): Paths {
 				? getDefaultPosixPaths().vrcontrolConf
 				: path.resolve(getRepoRoot(), 'server', 'data', 'vrconf', 'vrcontrol.conf'));
 
+	// 与 nic_roles.conf 一致：Linux 上若尚不存在，必须直指 /usr/local/src/vrconf/mgmt_routes.json，禁止回退到仓库 server/data。
+	const mgmtRoutesConf = base
+		? resolveInBase('usr/local/src/vrconf/mgmt_routes.json')
+		: process.env.VRWIZARD_MGMT_ROUTES_CONF?.trim() ||
+			(process.platform === 'win32'
+				? exists(getDefaultPosixPaths().mgmtRoutesConf)
+					? getDefaultPosixPaths().mgmtRoutesConf
+					: path.resolve(getRepoRoot(), 'server', 'data', 'vrconf', 'mgmt_routes.json')
+				: getDefaultPosixPaths().mgmtRoutesConf);
+
 	const vbrasCliSock = base
 		? resolveInBase('run/vbras/cli.sock')
 		: process.env.VRWIZARD_CLI_SOCK?.trim() ||
@@ -178,7 +189,7 @@ export function getPaths(): Paths {
 				? getDefaultPosixPaths().vbrasCliStartupConf
 				: getDefaultPosixPaths().vbrasCliStartupConf);
 
-	return { base, stateFile, nicRolesConf, registerVrConf, vrcontrolConf, vbrasCliSock, vbrasCliStartupConf };
+	return { base, stateFile, nicRolesConf, registerVrConf, vrcontrolConf, mgmtRoutesConf, vbrasCliSock, vbrasCliStartupConf };
 }
 
 export function loadState(paths: Paths): JsonObject {
@@ -705,78 +716,33 @@ export function computeNicsInitialized(state: JsonObject): boolean {
 	return Array.isArray(attachPci) && attachPci.length > 0;
 }
 
-export function normalizeInitMode(v: unknown): InitMode {
-	return v === 'dhcp' ? 'dhcp' : 'static';
-}
-
-export function pickAttachPci(params: {
-	mode: InitMode;
-	pcis: string[];
-	selection?: InitNicSelection[] | undefined;
-}): string[] {
-	const { mode, pcis, selection } = params;
-	if (mode === 'dhcp') {
-		if (Array.isArray(selection) && selection.length > 0) {
-			const byRole = new Map<NicRole, string>();
-			for (const s of selection) {
-				if (!s?.pci || !s.role) continue;
-				byRole.set(s.role, s.pci);
-			}
-			const wan = byRole.get('wan');
-			const lan = byRole.get('lan');
-			const out = [wan, lan].filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
-			if (out.length > 0) return Array.from(new Set(out));
-		}
-		return pcis.slice(0);
-	}
-
-	const selectedWanLan = Array.isArray(selection)
-		? selection.filter((s) => s && (s.role === 'wan' || s.role === 'lan') && typeof s.pci === 'string').map((s) => s.pci)
-		: [];
-	const cleaned = selectedWanLan.map((p) => p.trim()).filter(Boolean);
-	if (cleaned.length > 0) return Array.from(new Set(cleaned));
-
-	return pcis.slice(1, 3).filter(Boolean);
-}
-
 export function pciToGigabitEthernet(pci: string): string {
 	return pciToClishInterfaceHeader(pci);
 }
 
 export function writeVbrasCliStartupConfig(params: {
 	paths: Paths;
-	mode: InitMode;
 	pciNics: PciNic[];
-	selection?: InitNicSelection[] | undefined;
 	attachPci?: string[] | undefined;
+	/** 受保护 OS 管理口 PCI 集合（访问口 + 控制面出口 + 当前会话口 + 管理路由口），严禁写入 VPP startup。 */
+	protectedMgmtPcis?: Iterable<string> | null | undefined;
 	/** 默认 true：按口合并，保留全局段。false 为旧行为整文件覆盖（不推荐）。 */
 	merge?: boolean;
 }): { content: string; preview?: string } {
-	const { paths, mode, pciNics, selection, attachPci } = params;
+	const { paths, pciNics, attachPci } = params;
 	const merge = params.merge !== false;
+	const protectedSet = new Set<string>();
+	for (const p of params.protectedMgmtPcis ?? []) {
+		const norm = typeof p === 'string' ? p.trim() : '';
+		if (norm) protectedSet.add(norm);
+	}
 
-	let ordered: string[] = [];
-	if (mode === 'dhcp') {
-		const mgmt =
-			pciNics.find((d) => Array.isArray(d.ifnames) && d.ifnames.some(Boolean))?.pci ?? null;
-		ordered = pciNics.map((d) => d.pci).filter((p) => p !== mgmt);
-	} else {
-		let selectedWan: string | null = null;
-		const selectedLans: string[] = [];
-		if (Array.isArray(selection)) {
-			for (const n of selection) {
-				if (!n?.pci || typeof n.pci !== 'string') continue;
-				if (n.role === 'wan') selectedWan = n.pci;
-				if (n.role === 'lan' && !selectedLans.includes(n.pci)) selectedLans.push(n.pci);
-			}
-		}
-		if (!selectedWan && selectedLans.length === 0 && Array.isArray(attachPci) && attachPci.length > 0) {
-			selectedWan = attachPci[0] ?? null;
-			for (const p of attachPci.slice(1, 6)) {
-				if (p && !selectedLans.includes(p)) selectedLans.push(p);
-			}
-		}
-		ordered = [selectedWan, ...selectedLans].filter((x): x is string => Boolean(x));
+	const validPcis = new Set(pciNics.map((d) => d.pci));
+	const ordered: string[] = [];
+	for (const raw of attachPci ?? []) {
+		const p = typeof raw === 'string' ? raw.trim() : '';
+		if (!p || protectedSet.has(p) || (validPcis.size > 0 && !validPcis.has(p))) continue;
+		if (!ordered.includes(p)) ordered.push(p);
 	}
 
 	if (merge) {
@@ -789,7 +755,7 @@ export function writeVbrasCliStartupConfig(params: {
 		const existing = readStartupConfigFile(paths.vbrasCliStartupConf);
 		const stanzasByPci = ordered.map((pci) => ({
 			pci,
-			stanza: buildCleanInterfaceStanza(pci, mode === 'dhcp' ? 'dhcp' : 'static'),
+			stanza: buildCleanInterfaceStanza(pci, 'static'),
 		}));
 		const merged = mergeStartupInterfaceStanzas({
 			existingContent: existing,
@@ -805,7 +771,6 @@ export function writeVbrasCliStartupConfig(params: {
 		try {
 			configLines.push('!');
 			configLines.push(pciToGigabitEthernet(pci));
-			if (mode === 'dhcp') configLines.push(' ip address dhcp');
 			configLines.push(' no shutdown');
 		} catch {
 			/* skip bad pci */
@@ -839,17 +804,204 @@ export function ipLinkSet(params: { ifname: string; state: 'up' | 'down' }) {
 	runHostCmd(['ip', 'link', 'set', ifname, params.state], 2000);
 }
 
-export function vbrasRunning(): boolean {
+export type VbrasCmdRunner = (cmd: string, args: string[], timeoutMs: number) => string;
+
+export type VbrasServiceState = {
+	known: boolean;
+	activeState: string;
+	subState: string;
+	mainPid: number;
+	error?: string;
+};
+
+export type VbrasStoppedCheck = {
+	stopped: boolean;
+	reason: string;
+	state: VbrasServiceState;
+	pids: number[] | null;
+};
+
+export type StopVbrasOptions = {
+	platform?: NodeJS.Platform;
+	runCmd?: VbrasCmdRunner;
+	procRoot?: string;
+	stopTimeoutMs?: number;
+	verifyTimeoutMs?: number;
+	pollIntervalMs?: number;
+	sleepMs?: (ms: number) => void;
+};
+
+const VBRAS_PROBE_TIMEOUT_MS = 8_000;
+const VBRAS_STOP_CMD_TIMEOUT_MS = 30_000;
+const VBRAS_STOP_VERIFY_TOTAL_MS = 15_000;
+const VBRAS_STOP_POLL_MS = 300;
+
+function defaultVbrasCmdRunner(cmd: string, args: string[], timeoutMs: number): string {
+	return execFileSync(cmd, args, {
+		encoding: 'utf8',
+		timeout: timeoutMs,
+		stdio: ['ignore', 'pipe', 'pipe'],
+	});
+}
+
+function formatCmdError(e: unknown): string {
+	const err = e as { stderr?: Buffer | string; stdout?: Buffer | string; message?: string };
+	const stderr =
+		typeof err?.stderr === 'string'
+			? err.stderr.trim()
+			: Buffer.isBuffer(err?.stderr)
+				? err.stderr.toString('utf8').trim()
+				: '';
+	if (stderr) return stderr;
+	const stdout =
+		typeof err?.stdout === 'string'
+			? err.stdout.trim()
+			: Buffer.isBuffer(err?.stdout)
+				? err.stdout.toString('utf8').trim()
+				: '';
+	if (stdout) return stdout;
+	return String(err?.message ?? e ?? 'unknown error').trim();
+}
+
+/** 通过 systemctl show 直接查询 unit 状态与 MainPID（不扫 journald，避免超时/卡顿）。 */
+export function probeVbrasService(runCmd: VbrasCmdRunner = defaultVbrasCmdRunner): VbrasServiceState {
 	try {
-		const out = execFileSync('systemctl', ['status', 'vbras'], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'pipe'] });
-		for (const line of out.split(/\r?\n/)) {
-			if (!line.includes('Active:')) continue;
-			return line.toLowerCase().includes('active (running)');
+		const out = runCmd(
+			'systemctl',
+			['show', '-p', 'ActiveState', '-p', 'SubState', '-p', 'MainPID', '--no-pager', 'vbras'],
+			VBRAS_PROBE_TIMEOUT_MS,
+		);
+		let activeState = '';
+		let subState = '';
+		let mainPid = -1;
+		for (const rawLine of String(out ?? '').split(/\r?\n/)) {
+			const idx = rawLine.indexOf('=');
+			if (idx <= 0) continue;
+			const key = rawLine.slice(0, idx).trim();
+			const val = rawLine.slice(idx + 1).trim();
+			if (key === 'ActiveState') activeState = val.toLowerCase();
+			else if (key === 'SubState') subState = val.toLowerCase();
+			else if (key === 'MainPID') mainPid = /^\d+$/.test(val) ? Number(val) : -1;
 		}
-		return false;
-	} catch {
-		return false;
+		if (!activeState || mainPid < 0) {
+			return {
+				known: false,
+				activeState: activeState || 'unknown',
+				subState: subState || 'unknown',
+				mainPid: -1,
+				error: 'systemctl show 输出缺少 ActiveState/MainPID',
+			};
+		}
+		return {
+			known: true,
+			activeState,
+			subState: subState || 'unknown',
+			mainPid,
+		};
+	} catch (e) {
+		const msg = formatCmdError(e);
+		console.warn('[vrwizard] probeVbrasService 失败:', msg);
+		return {
+			known: false,
+			activeState: 'unknown',
+			subState: 'unknown',
+			mainPid: -1,
+			error: msg,
+		};
 	}
+}
+
+/**
+ * 扫描 /proc 中存活的 /usr/bin/vbras 进程（按 cmdline argv0 basename 精确匹配，
+ * 排除僵尸态 Z/X 与无关进程如 vbras_prometheus_export）。/proc 不可读时返回 null。
+ */
+export function listLiveVbrasPids(procRoot = '/proc'): number[] | null {
+	let entries: string[];
+	try {
+		entries = fs.readdirSync(procRoot);
+	} catch {
+		return null;
+	}
+	const pids: number[] = [];
+	for (const entry of entries) {
+		if (!/^\d+$/.test(entry)) continue;
+		const pid = Number(entry);
+		let cmdline: string;
+		try {
+			cmdline = fs.readFileSync(path.join(procRoot, entry, 'cmdline'), 'utf8');
+		} catch (e) {
+			const code = (e as NodeJS.ErrnoException)?.code;
+			if (code === 'EACCES' || code === 'EPERM') return null;
+			continue;
+		}
+		const argv0 = cmdline.split('\0')[0] || '';
+		if (!argv0) continue;
+		const base = path.posix.basename(argv0.replace(/\\/g, '/'));
+		if (base !== 'vbras') continue;
+
+		try {
+			const stat = fs.readFileSync(path.join(procRoot, entry, 'stat'), 'utf8');
+			const rparen = stat.lastIndexOf(')');
+			if (rparen >= 0) {
+				const rest = stat.slice(rparen + 1).trimStart();
+				const st = rest[0];
+				if (st === 'Z' || st === 'X') continue;
+			}
+		} catch {
+			/* stat 不存在或进程刚退出时保留默认判定 */
+		}
+		pids.push(pid);
+	}
+	pids.sort((a, b) => a - b);
+	return pids;
+}
+
+/** 严格确认 vbras 服务与进程均已停止（fail-closed：任一探测失败都视为未确认停止）。 */
+export function checkVbrasStopped(opts?: {
+	runCmd?: VbrasCmdRunner;
+	procRoot?: string;
+}): VbrasStoppedCheck {
+	const state = probeVbrasService(opts?.runCmd ?? defaultVbrasCmdRunner);
+	if (!state.known) {
+		return {
+			stopped: false,
+			reason: `无法确认 vbras 服务状态: ${state.error || 'unknown'}`,
+			state,
+			pids: null,
+		};
+	}
+	if (!(state.activeState === 'inactive' || state.activeState === 'failed') || state.mainPid !== 0) {
+		return {
+			stopped: false,
+			reason: `vbras 尚未停止 (ActiveState=${state.activeState}, SubState=${state.subState}, MainPID=${state.mainPid})`,
+			state,
+			pids: null,
+		};
+	}
+	const pids = listLiveVbrasPids(opts?.procRoot ?? '/proc');
+	if (pids === null) {
+		return {
+			stopped: false,
+			reason: '无法扫描 /proc 确认 vbras 进程是否已退出',
+			state,
+			pids: null,
+		};
+	}
+	if (pids.length > 0) {
+		return {
+			stopped: false,
+			reason: `仍存在存活的 vbras 进程 (PID=${pids.join(',')})`,
+			state,
+			pids,
+		};
+	}
+	return { stopped: true, reason: '', state, pids };
+}
+
+export function vbrasRunning(runCmd?: VbrasCmdRunner): boolean {
+	if (process.platform === 'win32' && !runCmd) return false;
+	const s = probeVbrasService(runCmd ?? defaultVbrasCmdRunner);
+	return s.known && s.activeState === 'active' && s.subState === 'running';
 }
 
 /** systemctl start 会等 ExecStartPost（含 restart frr），冷启动常 >15s；命令超时后继续轮询 Active。 */
@@ -924,18 +1076,60 @@ export function startVbras(): { ok: boolean; changed: boolean; message: string }
 	}
 }
 
-export function stopVbras(): { ok: boolean; changed: boolean; message: string } {
+/** fail-closed 停止 vbras：仅当服务处于 inactive/failed、MainPID=0 且 /proc 无存活 vbras 进程才返回 ok: true。 */
+export function stopVbras(opts?: StopVbrasOptions): { ok: boolean; changed: boolean; message: string } {
+	const platform = opts?.platform ?? process.platform;
+	if (platform === 'win32') {
+		return { ok: true, changed: false, message: 'Windows 跳过停止 vbras' };
+	}
+	const runCmd = opts?.runCmd ?? defaultVbrasCmdRunner;
+	const procRoot = opts?.procRoot ?? '/proc';
+	const stopTimeoutMs = opts?.stopTimeoutMs ?? VBRAS_STOP_CMD_TIMEOUT_MS;
+	const verifyTimeoutMs = opts?.verifyTimeoutMs ?? VBRAS_STOP_VERIFY_TOTAL_MS;
+	const pollIntervalMs = opts?.pollIntervalMs ?? VBRAS_STOP_POLL_MS;
+	const sleepFn = opts?.sleepMs ?? sleepSyncMs;
+
 	try {
-		if (!vbrasRunning()) return { ok: true, changed: false, message: 'vbras 未运行' };
-		try {
-			execFileSync('systemctl', ['stop', 'vbras'], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
-			return { ok: true, changed: true, message: '已停止 vbras' };
-		} catch (e) {
-			if (!vbrasRunning()) return { ok: true, changed: true, message: '已停止 vbras（停止命令超时，但服务已停止）' };
-			throw e;
+		const before = checkVbrasStopped({ runCmd, procRoot });
+		if (before.stopped) {
+			return { ok: true, changed: false, message: 'vbras 未运行（已确认服务停止且无残留进程）' };
 		}
+
+		let stopErr = '';
+		try {
+			runCmd('systemctl', ['stop', 'vbras'], stopTimeoutMs);
+		} catch (e) {
+			stopErr = formatCmdError(e);
+		}
+
+		const deadline = Date.now() + verifyTimeoutMs;
+		let elapsed = 0;
+		let after = checkVbrasStopped({ runCmd, procRoot });
+		while (!after.stopped && elapsed < verifyTimeoutMs && Date.now() < deadline) {
+			const step = Math.min(pollIntervalMs, verifyTimeoutMs - elapsed);
+			if (step <= 0) break;
+			sleepFn(step);
+			elapsed += step;
+			after = checkVbrasStopped({ runCmd, procRoot });
+		}
+
+		if (after.stopped) {
+			return {
+				ok: true,
+				changed: true,
+				message: stopErr
+					? `已停止 vbras（停止命令异常，但已确认服务停止且无残留进程: ${stopErr}）`
+					: '已停止 vbras',
+			};
+		}
+
+		const detail = stopErr ? `${after.reason}；stop 命令错误: ${stopErr}` : after.reason;
+		console.warn('[vrwizard] stopVbras 失败:', detail);
+		return { ok: false, changed: false, message: detail };
 	} catch (e) {
-		return { ok: false, changed: false, message: (e as Error).message || '停止失败' };
+		const msg = formatCmdError(e) || '停止失败';
+		console.warn('[vrwizard] stopVbras 异常:', msg);
+		return { ok: false, changed: false, message: msg };
 	}
 }
 

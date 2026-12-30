@@ -547,16 +547,68 @@ export function buildFactoryFrrConf(hostname: string): string {
 	].join('\n');
 }
 
+export type FrrCmdRunner = (cmd: string, args: string[], timeoutMs: number) => string;
+
+export type ResetFrrOptions = {
+	startAfterReset?: boolean;
+	confPath?: string;
+	platform?: NodeJS.Platform;
+	runCmd?: FrrCmdRunner;
+	skipFlushVsw?: boolean;
+};
+
+export type EnsureFrrActiveOptions = {
+	waitTimeoutMs?: number;
+	pollIntervalMs?: number;
+	platform?: NodeJS.Platform;
+	runCmd?: FrrCmdRunner;
+	sleepMs?: (ms: number) => Promise<void>;
+};
+
+export type EnsureFrrActiveResult = {
+	ok: boolean;
+	recovered: boolean;
+	state?: string;
+	error?: string;
+};
+
+function defaultFrrCmdRunner(cmd: string, args: string[], timeoutMs: number): string {
+	return execFileSync(cmd, args, {
+		encoding: 'utf8',
+		timeout: timeoutMs,
+		stdio: ['ignore', 'pipe', 'pipe'],
+	}).trim();
+}
+
+function readSystemctlState(unit: string, runCmd: FrrCmdRunner): string {
+	try {
+		return runCmd('systemctl', ['is-active', unit], 5000).trim() || 'unknown';
+	} catch (e) {
+		const err = e as { stdout?: Buffer | string };
+		const out =
+			typeof err.stdout === 'string'
+				? err.stdout.trim()
+				: Buffer.isBuffer(err.stdout)
+					? err.stdout.toString('utf8').trim()
+					: '';
+		return out || 'unknown';
+	}
+}
+
 /**
  * 出厂必须清 FRR：`/rhos/etc/cli/startup-config` 只服务 clish/VPP；
  * BGP/SRv6 持久在 `/etc/frr/frr.conf`，仅 systemctl 重启 vbras 不会重放空 startup 到 FRR。
  * onekey_restart_ipoe 也只是 stop frr+vbras 再 start vbras，不会改写 frr.conf。
  */
-export function resetFrrFactoryBaseline(logs: string[]): { ok: boolean } {
-	if (process.platform === 'win32') {
+export function resetFrrFactoryBaseline(logs: string[], opts?: ResetFrrOptions): { ok: boolean } {
+	const platform = opts?.platform ?? process.platform;
+	if (platform === 'win32') {
 		logs.push('Windows 跳过 FRR 出厂清空');
 		return { ok: true };
 	}
+	const confPath = opts?.confPath ?? FRR_CONF_PATH;
+	const runCmd = opts?.runCmd ?? defaultFrrCmdRunner;
+	const startAfterReset = opts?.startAfterReset !== false;
 	const host = (() => {
 		try {
 			return os.hostname().split('.')[0] || 'localhost';
@@ -567,42 +619,37 @@ export function resetFrrFactoryBaseline(logs: string[]): { ok: boolean } {
 	const content = buildFactoryFrrConf(host);
 	try {
 		try {
-			execFileSync('systemctl', ['stop', 'frr'], {
-				encoding: 'utf8',
-				timeout: 60_000,
-				stdio: ['ignore', 'pipe', 'pipe'],
-			});
+			runCmd('systemctl', ['stop', 'frr'], 60_000);
 			logs.push('已停止 frr 服务');
 		} catch (e) {
 			logs.push(`停止 frr 警告: ${e instanceof Error ? e.message : String(e)}`);
 		}
-		fs.mkdirSync(path.dirname(FRR_CONF_PATH), { recursive: true });
-		fs.writeFileSync(FRR_CONF_PATH, content, 'utf8');
+		fs.mkdirSync(path.dirname(confPath), { recursive: true });
+		fs.writeFileSync(confPath, content, 'utf8');
 		try {
-			execFileSync('chown', ['frr:frr', FRR_CONF_PATH], {
-				encoding: 'utf8',
-				timeout: 5000,
-				stdio: ['ignore', 'pipe', 'pipe'],
-			});
+			runCmd('chown', ['frr:frr', confPath], 5000);
 		} catch {
 			/* 非 root / 无 frr 用户时忽略，仍尝试启动 */
 		}
 		try {
-			execFileSync('chmod', ['640', FRR_CONF_PATH], {
-				encoding: 'utf8',
-				timeout: 5000,
-				stdio: ['ignore', 'pipe', 'pipe'],
-			});
+			runCmd('chmod', ['640', confPath], 5000);
 		} catch {
 			/* ignore */
 		}
-		logs.push(`已写空 FRR 基线配置: ${FRR_CONF_PATH}`);
-		flushKernelVswAddresses(logs, null);
-		execFileSync('systemctl', ['start', 'frr'], {
-			encoding: 'utf8',
-			timeout: 60_000,
-			stdio: ['ignore', 'pipe', 'pipe'],
-		});
+		logs.push(`已写空 FRR 基线配置: ${confPath}`);
+		if (!opts?.skipFlushVsw) {
+			flushKernelVswAddresses(logs, null);
+		}
+		try {
+			runCmd('systemctl', ['reset-failed', 'frr'], 5000);
+		} catch {
+			/* 非致命错误忽略 */
+		}
+		if (!startAfterReset) {
+			logs.push('已写空 FRR 基线并清除失败计数，待后续启动 VBRAS 时统一拉起 frr');
+			return { ok: true };
+		}
+		runCmd('systemctl', ['start', 'frr'], 60_000);
 		logs.push('已启动 frr 服务（无 BGP/SRv6 业务段）');
 		return { ok: true };
 	} catch (e) {
@@ -610,4 +657,64 @@ export function resetFrrFactoryBaseline(logs: string[]): { ok: boolean } {
 		logs.push(`FRR 出厂清空失败: ${msg}`);
 		return { ok: false };
 	}
+}
+
+/**
+ * 等待 vbras.service/frr.service 完成过渡态后校验 FRR 是否存活；
+ * 若处于 failed/inactive（如 start-limit-hit），自动 reset-failed + start 兜底恢复。
+ */
+export async function ensureFrrActive(logs: string[], opts?: EnsureFrrActiveOptions): Promise<EnsureFrrActiveResult> {
+	const platform = opts?.platform ?? process.platform;
+	if (platform === 'win32') {
+		return { ok: true, recovered: false };
+	}
+	const runCmd = opts?.runCmd ?? defaultFrrCmdRunner;
+	const waitTimeoutMs = opts?.waitTimeoutMs ?? 15_000;
+	const pollIntervalMs = opts?.pollIntervalMs ?? 500;
+	const sleepMs = opts?.sleepMs ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+
+	const deadline = Date.now() + waitTimeoutMs;
+	let elapsed = 0;
+	let frrState = readSystemctlState('frr', runCmd);
+	let vbrasState = readSystemctlState('vbras', runCmd);
+
+	while (
+		(vbrasState === 'activating' || frrState === 'activating' || frrState === 'deactivating') &&
+		elapsed < waitTimeoutMs &&
+		Date.now() < deadline
+	) {
+		const step = Math.min(pollIntervalMs, waitTimeoutMs - elapsed);
+		if (step <= 0) break;
+		await sleepMs(step);
+		elapsed += step;
+		frrState = readSystemctlState('frr', runCmd);
+		vbrasState = readSystemctlState('vbras', runCmd);
+	}
+
+	if (frrState === 'active') {
+		logs.push('FRR 服务运行正常');
+		return { ok: true, recovered: false, state: 'active' };
+	}
+
+	logs.push(`警告: FRR 服务当前状态为 ${frrState}，尝试 reset-failed + start 自动恢复...`);
+	try {
+		runCmd('systemctl', ['reset-failed', 'frr'], 5000);
+	} catch {
+		/* ignore */
+	}
+	try {
+		runCmd('systemctl', ['start', 'frr'], 30_000);
+	} catch (e) {
+		logs.push(`警告: 拉起 FRR 命令异常: ${e instanceof Error ? e.message : String(e)}`);
+	}
+
+	const afterState = readSystemctlState('frr', runCmd);
+	if (afterState === 'active') {
+		logs.push('FRR 服务已通过 reset-failed + start 自动恢复');
+		return { ok: true, recovered: true, state: 'active' };
+	}
+
+	const error = 'FRR 服务未就绪（vtysh 不可用），请检查 systemctl status frr';
+	logs.push(`错误: ${error} (state=${afterState})`);
+	return { ok: false, recovered: false, state: afterState, error };
 }

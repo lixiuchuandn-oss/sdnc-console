@@ -1,9 +1,7 @@
 import { Router } from 'express';
 import { runHostCmd } from './helpers.js';
-import { shouldReapplyLastApplyIps } from '../../services/network/nicInitClean.js';
-import { applyNetConfig } from '../../services/network/netApply.js';
 import { isForwardingMock, runClishArgv } from '../../services/forwarding/clishCsm.js';
-import { getPaths, loadState, runVbrasCli, startVbras, stopVbras, waitForVbrasCliSock, type Paths } from '../../vrwizard.js';
+import { getPaths, runVbrasCli, startVbras, stopVbras, waitForVbrasCliSock, type Paths } from '../../vrwizard.js';
 
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 
@@ -187,32 +185,7 @@ export function createVbrasOpsRouter(): Router {
 			logs.push(cliReady ? 'CLI Socket 已就绪' : 'CLI Socket 未就绪（可能仍在启动中）');
 		}
 
-		let reapply: { ok: boolean; logs: string[] } | null = null;
-		if (cliReady) {
-			try {
-				const state = loadState(paths);
-				const lastApply = state.last_apply && typeof state.last_apply === 'object' ? (state.last_apply as any) : null;
-				if (shouldReapplyLastApplyIps(lastApply)) {
-					logs.push('尝试恢复上次网络配置...');
-					reapply = await applyNetConfig({
-						scope: 'all',
-						public_ip: lastApply.public_ip,
-						public_ipv6: lastApply.public_ipv6,
-						private_ip: lastApply.private_ip,
-						private_ipv6: lastApply.private_ipv6,
-						...(Object.prototype.hasOwnProperty.call(lastApply, 'public_gw')
-							? { public_gw: lastApply.public_gw ?? null }
-							: {}),
-					});
-				} else {
-					logs.push('跳过恢复 last_apply（无 WAN/LAN CIDR：初始化后不再灌回旧地址）');
-				}
-			} catch (e) {
-				logs.push(`恢复网络配置失败: ${e instanceof Error ? e.message : String(e)}`);
-			}
-		}
-
-		res.json({ ok: stopRes.ok && startRes.ok, stop: stopRes, start: startRes, cli_ready: cliReady, reapply, logs });
+		res.json({ ok: stopRes.ok && startRes.ok, stop: stopRes, start: startRes, cli_ready: cliReady, logs });
 	});
 
 	/**

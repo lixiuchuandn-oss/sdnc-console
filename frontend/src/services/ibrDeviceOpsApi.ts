@@ -22,10 +22,16 @@ export type IbrDeviceNicRoleRow = {
 	pci?: string;
 	role?: string;
 	attached?: boolean;
-	vbras?: { name?: string; ip?: string; state?: string; gateway?: string | null };
+	os?: { name?: string; ip?: string; state?: string; speed_grade?: string; speed_mbps?: number | null };
+	vbras?: {
+		name?: string;
+		ip?: string;
+		state?: string;
+		gateway?: string | null;
+		speed_grade?: string;
+		speed_mbps?: number | null;
+	};
 };
-
-export type IbrDeviceInitMode = 'static' | 'dhcp';
 
 export type IbrDeviceNetLink = {
 	speed_mbps?: number | null;
@@ -37,7 +43,7 @@ export type IbrDeviceNetLink = {
 };
 
 export type IbrDeviceNetEntry = {
-	role?: 'mgmt' | 'wan' | 'lan';
+	role?: 'mgmt' | 'control_plane' | 'dataplane';
 	attached?: boolean;
 	source?: 'os' | 'vpp';
 	name?: string;
@@ -48,24 +54,37 @@ export type IbrDeviceNetEntry = {
 	link?: IbrDeviceNetLink;
 	pci?: string;
 	os_ifname?: string | null;
+	identity_missing?: boolean;
+};
+
+export type IbrDevicePciNicBrief = {
+	pci?: string;
+	ifnames?: string[];
+	macs?: string[];
+	driver?: string;
+	vpp_bound?: boolean;
+	os_resident?: boolean;
 };
 
 export type IbrDeviceStatusResp = {
-	init_mode?: IbrDeviceInitMode;
-	pci_nics?: Array<{ pci?: string; ifnames?: string[]; macs?: string[] }>;
+	pci_nics?: IbrDevicePciNicBrief[];
 	mgmt_pci?: string | null;
-	wan_pci?: string | null;
-	lan_pci?: string | null;
+	mgmt_pci_locked?: boolean;
+	control_plane_pci?: string | null;
+	mgmt_route_pcis?: string[] | null;
+	protected_mgmt_pcis?: string[] | null;
+	mgmt_separated?: boolean;
+	reported_management_ip?: string | null;
 	nics_initialized?: boolean;
 	os_nic_attach_pci?: string[] | null;
 	net_overview?: {
 		mgmt?: IbrDeviceNetEntry;
-		wan?: IbrDeviceNetEntry;
-		lan?: IbrDeviceNetEntry;
+		control_plane?: IbrDeviceNetEntry | null;
+		dataplane?: IbrDeviceNetEntry[];
 	};
 	net_init_ok?: boolean;
-	last_apply?: { public_ip?: string; public_gw?: string | null; private_ip?: string } | null;
-	extra_lans?: Array<{ ifname: string; cidr: string }> | null;
+	controller_managed_bak?: boolean;
+	controller_bak_files?: string[];
 	nic_roles?: { roles?: IbrDeviceNicRoleRow[] } | null;
 	vbras_running?: boolean;
 	vr_name?: string;
@@ -115,28 +134,65 @@ export type IbrDeviceStatusResp = {
 	};
 };
 
-export type IbrDeviceNicInitPayload = {
-	mode: IbrDeviceInitMode;
-	nics: Array<{ pci: string; role: 'wan' | 'lan' }>;
-	attach_pci?: string[];
+export type IbrDeviceInterfaceIpRow = {
+	pci: string;
+	ifname: string;
+	mode: 'static' | 'dhcp';
+	ipv4: string;
+	ipv6: string;
+	state: string;
+	speed_grade: string;
+	speed_mbps: number | null;
 };
 
-export type IbrDeviceNicPreviewResult = {
+export type IbrDeviceInterfacesIpResp = {
 	ok: boolean;
-	config_content?: string;
-	preview_note?: string;
-	message?: string;
-	requires_vbras_restart?: boolean;
+	nics_initialized: boolean;
+	interfaces: IbrDeviceInterfaceIpRow[];
+	default_gateway: string;
+	controller_managed_bak: boolean;
+	controller_bak_files: string[];
 	error?: string;
 };
 
-export type IbrDeviceNicApplyRestartResult = {
+export type IbrDeviceRemoveNicOccupation = {
+	pci: string;
+	ifname: string;
+	in_use: boolean;
+	managed_by_controller: boolean;
+	subinterfaces: string[];
+	reasons: string[];
+};
+
+export type IbrDeviceNicPoolPreviewResult = {
+	ok: boolean;
+	error?: string;
+	current_attach_pci: string[];
+	target_attach_pci: string[];
+	add_pcis: string[];
+	keep_pcis: string[];
+	remove_pcis: string[];
+	protected_mgmt_pcis: string[];
+	requires_vbras_restart: boolean;
+	add_requires_restart: boolean;
+	remove_requires_restart: boolean;
+	occupations: IbrDeviceRemoveNicOccupation[];
+	has_in_use_removals: boolean;
+	config_content: string;
+	preview_note: string;
+	warnings: string[];
+};
+
+export type IbrDeviceNicPoolApplyResult = {
 	ok: boolean;
 	logs?: string[];
 	attach_pci?: string[];
-	mode?: string;
-	requires_vbras_restart?: boolean;
+	add_pcis?: string[];
+	remove_pcis?: string[];
+	in_use_blocked?: boolean;
+	occupations?: IbrDeviceRemoveNicOccupation[];
 	vbras_restarted?: boolean;
+	requires_vbras_restart?: boolean;
 	error?: string;
 };
 
@@ -203,60 +259,52 @@ export async function fetchIbrDeviceStatus(
 	return unwrapData<IbrDeviceStatusResp>(res);
 }
 
-export async function applyIbrDeviceNicIp(
+export async function fetchIbrDeviceInterfacesIp(
 	vrUuid: string,
-	body: { scope?: string; public_ip?: string; public_gw?: string | null; private_ip?: string },
+	options?: { skipCache?: boolean },
+): Promise<IbrDeviceInterfacesIpResp> {
+	const res = await apiRequest(
+		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/interfaces/ip`,
+		{ skipCache: options?.skipCache ?? true },
+	);
+	return unwrapData<IbrDeviceInterfacesIpResp>(res);
+}
+
+export async function applyIbrDeviceInterfacesIp(
+	vrUuid: string,
+	body: {
+		interfaces: Array<{ pci: string; mode: 'static' | 'dhcp'; ipv4?: string; ipv6?: string }>;
+		default_gateway?: string | null;
+	},
 ): Promise<IbrDeviceApplyResult> {
 	const res = await apiPost(
-		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/nics/apply`,
+		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/interfaces/ip/apply`,
 		body,
 	);
 	return unwrapData<IbrDeviceApplyResult>(res);
 }
 
-export async function applyIbrDeviceExtraLans(
+export async function previewIbrDeviceNicPool(
 	vrUuid: string,
-	body: { items?: Array<{ ifname: string; cidr: string }> },
-): Promise<IbrDeviceApplyResult> {
+	body: { target_pcis: string[] },
+): Promise<IbrDeviceNicPoolPreviewResult> {
 	const res = await apiPost(
-		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/nics/extra-lans/apply`,
+		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/nics/pool/preview`,
 		body,
 	);
-	return unwrapData<IbrDeviceApplyResult>(res);
+	return unwrapData<IbrDeviceNicPoolPreviewResult>(res);
 }
 
-export async function setIbrDeviceNicMode(
+export async function applyIbrDeviceNicPool(
 	vrUuid: string,
-	body: { mode: IbrDeviceInitMode },
-): Promise<{ ok: boolean; mode?: string; error?: string }> {
+	body: { target_pcis: string[]; force_clean_in_use?: boolean },
+): Promise<IbrDeviceNicPoolApplyResult> {
 	const res = await apiPost(
-		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/nics/mode`,
-		body,
-	);
-	return unwrapData(res);
-}
-
-export async function previewIbrDeviceNicInit(
-	vrUuid: string,
-	body: IbrDeviceNicInitPayload,
-): Promise<IbrDeviceNicPreviewResult> {
-	const res = await apiPost(
-		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/nics/preview-config`,
-		body,
-	);
-	return unwrapData<IbrDeviceNicPreviewResult>(res);
-}
-
-export async function applyIbrDeviceNicInitRestart(
-	vrUuid: string,
-	body: IbrDeviceNicInitPayload,
-): Promise<IbrDeviceNicApplyRestartResult> {
-	const res = await apiPost(
-		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/nics/apply-restart`,
+		`/api/vr-instances/${encodeURIComponent(vrUuid)}/device/nics/pool/apply`,
 		body,
 		{ enableRetry: false },
 	);
-	return unwrapData<IbrDeviceNicApplyRestartResult>(res);
+	return unwrapData<IbrDeviceNicPoolApplyResult>(res);
 }
 
 export type IbrDeviceAgentStatus = {
@@ -639,6 +687,7 @@ export type IbrForwardingNatGlobal = {
 	group_id: number;
 	use_wan_ip_as_pool: boolean;
 	group_exists: boolean;
+	available_interfaces?: string[];
 };
 
 export type IbrForwardingNatStatusResult = {

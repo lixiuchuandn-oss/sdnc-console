@@ -20,7 +20,7 @@ type NetLink = {
 };
 
 type NetEntry = {
-	role: 'mgmt' | 'wan' | 'lan';
+	role: 'mgmt' | 'control_plane' | 'dataplane';
 	attached: boolean;
 	source: 'os' | 'vpp';
 	name: string;
@@ -29,24 +29,29 @@ type NetEntry = {
 	rate?: string;
 	display?: string;
 	link?: NetLink;
+	identity_missing?: boolean;
 	/** 与 nic_roles 快照一致 */
 	pci?: string;
 	os_ifname?: string | null;
 };
 
 type StatusResp = {
-	init_mode?: 'static' | 'dhcp';
 	vr_name?: string;
 	vbras_running?: boolean;
 	vbras_process?: { service?: string; active_state?: string; main_pid?: string; tasks?: string; memory?: string } | null;
 	system_info?: { hostname: string; platform: string; arch: string; kernel: string; node: string };
 	os_name?: string;
 	stats?: { cpu: number; cpu_count?: number; mem: number; disk: number; uptime: string; load_1: number; load_5: number; load_15: number };
-	net_overview?: { mgmt?: NetEntry; wan?: NetEntry; lan?: NetEntry };
+	net_overview?: { mgmt?: NetEntry; control_plane?: NetEntry | null; dataplane?: NetEntry[] };
 	net_init_ok?: boolean;
 	mgmt_pci?: string | null;
-	wan_pci?: string | null;
-	lan_pci?: string | null;
+	mgmt_pci_locked?: boolean;
+	control_plane_pci?: string | null;
+	protected_mgmt_pcis?: string[] | null;
+	mgmt_separated?: boolean;
+	reported_management_ip?: string | null;
+	reported_management_ip_source?: string | null;
+	os_nic_attach_pci?: string[] | null;
 	nics_initialized?: boolean;
 	nic_roles?: { roles?: Array<{ pci?: string; os?: { speed_grade?: string; speed_mbps?: number | null }; vbras?: { speed_grade?: string; speed_mbps?: number | null } }> } | null;
 	version?: string;
@@ -155,9 +160,10 @@ export function HomePage() {
 				if (!mountedRef.current) return;
 				setError(e instanceof Error ? e.message : '请求失败');
 			} finally {
-				if (!mountedRef.current) return;
-				if (!silent) setLoading(false);
-				setRefreshing(false);
+				if (mountedRef.current) {
+					if (!silent) setLoading(false);
+					setRefreshing(false);
+				}
 			}
 		},
 		[],
@@ -321,15 +327,110 @@ export function HomePage() {
 		);
 	};
 
-	const netItems = useMemo(() => {
+	const mgmtNetItems = useMemo(() => {
 		const ov = status?.net_overview ?? {};
-		const rows: { key: string; title: string; v?: NetEntry }[] = [
-			{ key: 'mgmt', title: '管理口', v: ov.mgmt },
-			{ key: 'wan', title: 'WAN口', v: ov.wan },
-			{ key: 'lan', title: 'LAN口', v: ov.lan },
+		const unlockedPreview = status?.mgmt_pci_locked === false && !ov.mgmt?.identity_missing;
+		const hasSeparatedCp = Boolean(ov.control_plane?.pci && ov.control_plane.pci !== ov.mgmt?.pci);
+		if (hasSeparatedCp) {
+			return [
+				{
+					key: 'mgmt',
+					title: 'PaaS 访问管理口',
+					hint: ov.mgmt?.identity_missing
+						? '请使用管理地址打开本页自动标定'
+						: unlockedPreview
+							? '当前会话预览（首次应用后锁定）· 已受保护不进数据面'
+							: '当前浏览器访问口 · 已受保护不进数据面',
+					v: ov.mgmt,
+				},
+				{
+					key: 'control_plane',
+					title: '控制器互通管理口',
+					hint: `路由至控制器出口${status?.reported_management_ip ? ` · 上报 IP ${status.reported_management_ip}` : ''} · 已受保护`,
+					v: ov.control_plane ?? undefined,
+				},
+			];
+		}
+		return [
+			{
+				key: 'mgmt',
+				title: '管理口',
+				hint: ov.mgmt?.identity_missing
+					? '请使用管理地址打开本页自动标定'
+					: unlockedPreview
+						? '当前会话预览（首次应用后锁定）· 如需更换请改用目标管理 IP 打开'
+						: null,
+				v: ov.mgmt,
+			},
 		];
-		return rows;
-	}, [status?.net_overview]);
+	}, [status?.net_overview, status?.reported_management_ip, status?.mgmt_pci_locked]);
+
+	const dataplaneNetItems = useMemo(() => {
+		const list = Array.isArray(status?.net_overview?.dataplane) ? status!.net_overview!.dataplane! : [];
+		return list.map((v, idx) => ({
+			key: v.pci || `${v.name}-${idx}`,
+			title: v.name && v.name !== '-' ? v.name : `业务口 #${idx + 1}`,
+			hint: null as string | null,
+			v,
+		}));
+	}, [status?.net_overview?.dataplane]);
+
+	const renderNicCard = (it: { key: string; title: string; hint: string | null; v?: NetEntry }) => {
+		const v = it.v;
+		const isVpp = v?.source === 'vpp';
+		const ip = v?.ip || '-';
+		const rate = v?.rate || '-';
+		const name = v?.name || '-';
+		const gw = v?.gateway || '';
+		const link = v?.link;
+		const gradeShow =
+			(link?.speed_grade && link.speed_grade !== 'unknown' ? link.speed_grade : '') ||
+			(rate && rate !== '-' ? rate : '') ||
+			'unknown';
+		const driverLine = linkDriverOnly(link);
+		const snapText = formatNicSnapshotLine({
+			pci: v?.pci,
+			isVpp,
+			roles: status?.nic_roles?.roles,
+			link,
+			rate,
+		});
+		return (
+			<div key={it.key} className="app-dash-nic-item">
+				<div className="app-dash-nic-head">
+					<span className="app-ui-strong">{it.title}</span>
+					<Space size={6} wrap>
+						<Tag color={isVpp ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
+							{isVpp ? 'vBras' : 'OS'}
+						</Tag>
+						<Tag color={linkGradeTagColor(gradeShow)} style={{ marginInlineEnd: 0 }}>
+							{gradeShow === 'unknown' ? '未知' : gradeShow}
+						</Tag>
+					</Space>
+				</div>
+				<div className="app-dash-nic-row">
+					<span className="app-ui-sm-strong app-ui-mono">{ip}</span>
+					<span className="app-ui-sm app-ui-mono">
+						{typeof link?.speed_mbps === 'number' && link.speed_mbps > 0
+							? `${link.speed_mbps} Mb/s`
+							: rate !== '-'
+								? rate
+								: ''}
+					</span>
+				</div>
+				<div className="app-dash-nic-row">
+					<span className="app-ui-sm app-ui-mono">{name}</span>
+					{gw ? <span className="app-ui-sm app-ui-mono">GW {gw}</span> : <span />}
+				</div>
+				{snapText ? <p className="app-ui-sm app-ui-mono" style={{ margin: 0 }}>{snapText}</p> : null}
+				{it.hint ? <p className="app-ui-sm app-ui-muted" style={{ margin: 0 }}>{it.hint}</p> : null}
+				{driverLine ? <p className="app-ui-sm app-ui-mono" style={{ margin: 0 }}>{driverLine}</p> : null}
+			</div>
+		);
+	};
+
+	const mgmtCols = mgmtNetItems.length > 1 ? (screens.sm ? 2 : 1) : 1;
+	const dpCols = dataplaneNetItems.length > 3 ? (screens.xl ? 4 : screens.sm ? 2 : 1) : nicCols;
 
 	const healthItems = useMemo(() => {
 		const r = status?.service_reachability;
@@ -527,7 +628,13 @@ export function HomePage() {
 										<div>
 											<span className="app-ui-muted">初始化状态</span>
 										</div>
-										<div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+										<div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+											{status?.reported_management_ip ? (
+												<span className="app-ui-muted app-ui-mono">
+													上报管理 IP：{status.reported_management_ip}
+													{status.reported_management_ip_source === 'override' ? '（配置覆盖）' : ''}
+												</span>
+											) : null}
 											<Tag color={status?.nics_initialized ? 'green' : 'orange'} style={{ marginInlineEnd: 0 }}>
 												{status?.nics_initialized ? '已完成' : '未完成'}
 											</Tag>
@@ -538,68 +645,43 @@ export function HomePage() {
 									</div>
 								}
 							>
-							<div
-								className="app-dash-nic-grid"
-								style={{ gridTemplateColumns: `repeat(${nicCols}, minmax(0, 1fr))` }}
-							>
-									{netItems.map((it) => {
-										const v = it.v;
-										const isVpp = v?.source === 'vpp';
-										const title = it.title;
-										const ip = v?.ip || '-';
-										const rate = v?.rate || '-';
-										const name = v?.name || '-';
-										const gw = v?.gateway || '';
-										const link = v?.link;
-										const gradeShow =
-											(link?.speed_grade && link.speed_grade !== 'unknown' ? link.speed_grade : '') ||
-											(rate && rate !== '-' ? rate : '') ||
-											'unknown';
-										const driverLine = linkDriverOnly(link);
-										const snapText = formatNicSnapshotLine({
-											pci: v?.pci,
-											isVpp,
-											roles: status?.nic_roles?.roles,
-											link,
-											rate,
-										});
-										return (
-											<div key={it.key} className="app-dash-nic-item">
-												<div className="app-dash-nic-head">
-													<span className="app-ui-strong">{title}</span>
-													<Space size={6} wrap>
-														<Tag color={isVpp ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
-															{isVpp ? 'vBras' : 'OS'}
-														</Tag>
-														<Tag color={linkGradeTagColor(gradeShow)} style={{ marginInlineEnd: 0 }}>
-															{gradeShow === 'unknown' ? '未知' : gradeShow}
-														</Tag>
-													</Space>
-												</div>
-
-												<div className="app-dash-nic-row">
-													<span className="app-ui-sm-strong app-ui-mono">{ip}</span>
-													<span className="app-ui-sm app-ui-mono">
-														{typeof link?.speed_mbps === 'number' && link.speed_mbps > 0
-															? `${link.speed_mbps} Mb/s`
-															: rate !== '-'
-																? rate
-																: ''}
-													</span>
-												</div>
-
-												<div className="app-dash-nic-row">
-													<span className="app-ui-sm app-ui-mono">{name}</span>
-													{gw ? <span className="app-ui-sm app-ui-mono">GW {gw}</span> : <span />}
-												</div>
-
-												{snapText ? <p className="app-ui-sm app-ui-mono" style={{ margin: 0 }}>{snapText}</p> : null}
-
-												{driverLine ? <p className="app-ui-sm app-ui-mono" style={{ margin: 0 }}>{driverLine}</p> : null}
-											</div>
-										);
-									})}
-							</div>
+							<Space direction="vertical" size={16} style={{ width: '100%' }}>
+								<div>
+									<Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
+										管理面网卡（OS 受保护）
+									</Typography.Text>
+									<div
+										className="app-dash-nic-grid"
+										style={{ gridTemplateColumns: `repeat(${mgmtCols}, minmax(0, 1fr))` }}
+									>
+										{mgmtNetItems.map(renderNicCard)}
+									</div>
+								</div>
+								<div>
+									<Typography.Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
+										数据面业务口（vBras · 共 {dataplaneNetItems.length} 块）
+									</Typography.Text>
+									{dataplaneNetItems.length === 0 ? (
+										<Alert
+											type="info"
+											showIcon
+											message="当前无已接管业务口"
+											action={
+												<Button size="small" type="primary" onClick={() => navigate('/device/nics')}>
+													前往业务网卡管理
+												</Button>
+											}
+										/>
+									) : (
+										<div
+											className="app-dash-nic-grid"
+											style={{ gridTemplateColumns: `repeat(${dpCols}, minmax(0, 1fr))` }}
+										>
+											{dataplaneNetItems.map(renderNicCard)}
+										</div>
+									)}
+								</div>
+							</Space>
 							</Card>
 						</ContentBlock>
 

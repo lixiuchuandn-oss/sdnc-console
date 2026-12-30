@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Col, Descriptions, Form, Input, Radio, Row, Select, Space, Steps, Switch, message, Checkbox } from 'antd';
 import { useNavigate, useParams } from 'react-router-dom';
 import { fetchVrCachePageList } from '../../../../services/virtualRouterApi';
-import { attachPaasNicIdentityToVrRows, findPhysicalIfaceByName } from '../lib/paasNicIdentity';
+import { findVrPhysicalIfaceByName } from '../routers/vrListDisplay';
 import { buildIbrVrSelectOptions } from '../lib/ibrVrSelector';
 import { apiPost, apiRequest, createIPsecVPN, getApiErrorMessage, updateIPsecVPN } from '../../../../services/api';
 import { useAuth } from '../../../../contexts/AuthContext';
@@ -228,8 +228,7 @@ const IPsecVPNWizard: React.FC = () => {
         : Array.isArray(data?.items)
         ? data.items
         : [];
-      const withNic = await attachPaasNicIdentityToVrRows(list, { skipCache: true });
-      setVrs(withNic);
+      setVrs(list);
       if (opts?.sync) message.success('IBR 列表已刷新');
     } catch (e) {
       console.error('Failed to fetch VR list from cache', e);
@@ -237,36 +236,6 @@ const IPsecVPNWizard: React.FC = () => {
     } finally {
       setVrLoading(false);
     }
-  };
-
-  // 辅助函数：解析网卡名称中的 PCI 编号并排序
-  const getSortedPhysicalInterfaces = (interfaces: any[]) => {
-    if (!Array.isArray(interfaces)) return [];
-    
-    return interfaces
-      .filter(iface => {
-        const name = String(iface?.name || '').toLowerCase();
-        // 排除非物理接口
-        return name.startsWith('gigabitethernet') || 
-               name.startsWith('ethernet') || 
-               name.startsWith('ge') ||
-               name.startsWith('ten-gigabitethernet') ||
-               name.startsWith('xe') ||
-               name.startsWith('eth') ||
-               name.startsWith('ens');
-      })
-      .sort((a, b) => {
-        const extractPci = (name: string) => {
-          const match = name.match(/[\d]+\/[\d]+\/[\d]+/);
-          return match ? match[0] : '';
-        };
-        const pciA = extractPci(String(a.name || ''));
-        const pciB = extractPci(String(b.name || ''));
-        if (pciA && pciB) {
-           return pciA.localeCompare(pciB, undefined, { numeric: true, sensitivity: 'base' });
-        }
-        return String(a.name).localeCompare(String(b.name), undefined, { numeric: true });
-      });
   };
 
   const parseVrInterfaces = (data: any) => {
@@ -286,39 +255,43 @@ const IPsecVPNWizard: React.FC = () => {
       return all;
     };
     const ifaces = collectIfaces();
-    const identity = data?.paasNicIdentity as
-      | { wan?: { name?: string; ipv4?: string }; lan?: { name?: string; ipv4?: string } }
-      | undefined;
-    if (identity?.wan?.name || identity?.lan?.name) {
-      wanIfObj = identity.wan?.name ? findPhysicalIfaceByName(ifaces, identity.wan.name) : null;
-      lanIfObj = identity.lan?.name ? findPhysicalIfaceByName(ifaces, identity.lan.name) : null;
-      if (!wanIfObj && identity.wan?.ipv4) {
-        wanIfObj = { name: identity.wan.name, ipv4_static: identity.wan.ipv4 };
-      }
-      if (!lanIfObj && identity.lan?.ipv4) {
-        lanIfObj = { name: identity.lan.name, ipv4_static: identity.lan.ipv4 };
-      }
-    }
 
-    // 无 PaaS 身份时才按口名排序兜底（可能与初始化 WAN/LAN 不一致）
-    if (!wanIfObj && !lanIfObj && data?.interfaces && Array.isArray(data.interfaces)) {
-      const sorted = getSortedPhysicalInterfaces(data.interfaces);
-      if (sorted.length > 0) wanIfObj = sorted[0];
-      if (sorted.length > 1) lanIfObj = sorted[1];
-    } 
-    
-    // 如果 interfaces 为空，尝试从其他 keys 收集 (兜底)
-    if (!wanIfObj && !lanIfObj && data) {
-        const all: any[] = [];
-        Object.keys(data).forEach(k => {
-            if ((k.startsWith('interfaces_') || k.startsWith('subinterfaces_')) && Array.isArray(data[k])) {
-                all.push(...data[k]);
-            }
-        });
-        const sorted = getSortedPhysicalInterfaces(all);
-        if (sorted.length > 0) wanIfObj = sorted[0];
-        if (sorted.length > 1) lanIfObj = sorted[1];
-    }
+    // 仅从平台已保存的角色配置（ipsec_preset / pe / ce）提取 WAN/LAN 口名，再反查 VR3 接口；不做口名排序盲猜
+    const parseSavedCfg = (): Record<string, any> | null => {
+      const raw = data?.vr_tower_vrctl?.config_json ?? data?.vr_tower_vrctl?.configJson;
+      if (typeof raw === 'string' && raw.trim()) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') return parsed;
+        } catch {
+          /* ignore */
+        }
+      } else if (raw && typeof raw === 'object') {
+        return raw;
+      }
+      if (data?.ipsec_preset && typeof data.ipsec_preset === 'object') return data;
+      return null;
+    };
+    const savedCfg = parseSavedCfg();
+    const preset = savedCfg?.ipsec_preset || data?.ipsec_preset || null;
+    const wanCandidate = String(
+      preset?.wan_interface ||
+        savedCfg?.pe?.publicConfig?.wanName ||
+        savedCfg?.pe?.publicConfig?.wanDev ||
+        savedCfg?.ce?.publicConfig?.wanName ||
+        savedCfg?.ce?.publicConfig?.wanDev ||
+        '',
+    ).trim();
+    const lanCandidate = String(
+      preset?.lan_interface ||
+        savedCfg?.ce?.lanConfig?.lanName ||
+        savedCfg?.ce?.lanConfig?.lanDev ||
+        savedCfg?.pe?.lanConfig?.lanName ||
+        savedCfg?.pe?.lanConfig?.lanDev ||
+        '',
+    ).trim();
+    if (wanCandidate) wanIfObj = findVrPhysicalIfaceByName(ifaces, wanCandidate);
+    if (lanCandidate) lanIfObj = findVrPhysicalIfaceByName(ifaces, lanCandidate);
 
     const ipv4CidrPattern = /^(?:(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\/([0-9]|[1-2]\d|3[0-2])$/;
     const getIp = (iface: any) => {

@@ -7,7 +7,7 @@ import {
   normalizeVrRoleLabel,
 } from '../lib/ibrVrCatalog';
 import { pickPrimaryIpv4Cidr } from './vrIpv4Utils';
-import { filterLinkLocalIpv6 } from './vrIpv6Utils';
+import { filterLinkLocalIpv6, pickIfaceIpv6FromDevice } from './vrIpv6Utils';
 
 export { getVrHealthStatusKey, normalizeVrRoleLabel };
 
@@ -151,20 +151,121 @@ function familiesFromTelemetry(raw: string): { ipv4: string; ipv6: string } {
   return { ipv4: v4.join(', '), ipv6: v6.join(', ') };
 }
 
+/** 按归一化口名查找物理口（GigabitEthernet 0/a/0 === GigabitEthernet0/a/0）。 */
+export function findVrPhysicalIfaceByName(
+  ifaces: Array<Record<string, unknown>>,
+  name: string,
+): Record<string, unknown> | null {
+  const target = physicalIfaceKey(name);
+  if (!target) return null;
+  for (const iface of ifaces) {
+    if (physicalIfaceKey(String(iface?.name || '')) === target) return iface;
+  }
+  return null;
+}
+
+function parseRoleConfigFromRow(row: Record<string, unknown>): Record<string, unknown> | null {
+  const vrctl = row.vr_tower_vrctl as Record<string, unknown> | undefined;
+  const raw = vrctl?.config_json ?? vrctl?.configJson;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* ignore malformed config_json */
+    }
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  const vr2 = row.vr2_info;
+  if (vr2 && typeof vr2 === 'object' && !Array.isArray(vr2)) {
+    return vr2 as Record<string, unknown>;
+  }
+  return null;
+}
+
+function extractRoleWanIfNames(row: Record<string, unknown>): string[] {
+  const cfg = parseRoleConfigFromRow(row);
+  if (!cfg) return [];
+  const role = ibrVrRowRole(row).trim().toUpperCase();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: unknown) => {
+    const name = String(raw ?? '').trim();
+    if (!name) return;
+    const key = physicalIfaceKey(name);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push(name);
+  };
+
+  const inv = cfg._towerHubInventory as { wan?: Array<{ ifName?: unknown }> } | undefined;
+  const invWans = Array.isArray(inv?.wan) ? inv!.wan! : [];
+  if (role === 'HUB_PE' || (!role && invWans.length > 0)) {
+    for (const item of invWans) push(item?.ifName);
+    if (out.length > 0) return out;
+  }
+
+  const pe = cfg.pe as Record<string, unknown> | undefined;
+  const pePub = pe?.publicConfig as Record<string, unknown> | undefined;
+  if (role === 'HUB_PE' || role === 'SPOKE_PE' || role === 'PE') {
+    push(pePub?.wanName ?? pePub?.wanDev ?? pe?.wanName ?? pe?.wanDev);
+    return out;
+  }
+
+  const ce = cfg.ce as Record<string, unknown> | undefined;
+  const cePub = ce?.publicConfig as Record<string, unknown> | undefined;
+  if (role === 'CE') {
+    push(cePub?.wanName ?? cePub?.wanDev ?? ce?.wanName ?? ce?.wanDev);
+    return out;
+  }
+
+  const preset = cfg.ipsec_preset as Record<string, unknown> | undefined;
+  if (role === '标准' || role === 'SASE') {
+    push(preset?.wan_interface);
+    return out;
+  }
+
+  // 若未显式标 role 但平台已保存角色元数据，仍严格按元数据字段取，禁止回退到 interfaces[0]
+  if (pePub?.wanName || pePub?.wanDev || pe?.wanName || pe?.wanDev) {
+    push(pePub?.wanName ?? pePub?.wanDev ?? pe?.wanName ?? pe?.wanDev);
+  } else if (cePub?.wanName || cePub?.wanDev || ce?.wanName || ce?.wanDev) {
+    push(cePub?.wanName ?? cePub?.wanDev ?? ce?.wanName ?? ce?.wanDev);
+  } else if (preset?.wan_interface) {
+    push(preset.wan_interface);
+  }
+  return out;
+}
+
+export type VrWanEndpoint = {
+  ifName: string;
+  ipv4: string;
+  ipv6: string;
+};
+
 /**
- * WAN 地址以设备 PaaS 身份为准（net_overview / wan_pci），不要用口名排序猜第一块 GE。
- * 身份尚未拉到或未初始化时返回 null，列表显示「—」，避免把 LAN 画成 WAN。
+ * 列表 WAN IP 列：严格按平台已保存的角色配置提取 WAN 口名（原生支持 Hub 多 WAN），
+ * 再反查 VR3（vr3_info / interfaces）实时地址。未配置角色时返回 []（列表展示「—」）。
  */
-export function resolveVrWanEndpoint(row: Record<string, unknown>): { ipv4: string; ipv6: string } | null {
-  const identity = (row.paasNicIdentity || null) as
-    | { wan?: { name?: string; ipv4?: string; ipv6?: string } }
-    | null;
-  const ov = (row.net_overview || null) as { wan?: { name?: string; ip?: string } } | null;
-  if (!identity?.wan && !ov?.wan) return null;
-  const tele = familiesFromTelemetry(cleanEndpointAddr(identity?.wan?.ipv4 || ov?.wan?.ip));
-  const ipv6Extra = familiesFromTelemetry(cleanEndpointAddr(identity?.wan?.ipv6)).ipv6;
-  // 遥测为 '-' 时保持空，不用 VR2/VR3 或已保存角色地址回填。
-  return { ipv4: tele.ipv4 || '-', ipv6: tele.ipv6 || ipv6Extra || '-' };
+export function resolveVrWanEndpoints(row: Record<string, unknown>): VrWanEndpoint[] {
+  const wanNames = extractRoleWanIfNames(row);
+  if (wanNames.length === 0) return [];
+  const ifaces = collectVrPhysicalInterfaces(row);
+  return wanNames.map((ifName) => {
+    const iface = findVrPhysicalIfaceByName(ifaces, ifName);
+    if (!iface) return { ifName, ipv4: '-', ipv6: '-' };
+    const rawV4 = cleanEndpointAddr(iface.ipv4_static ?? iface.ip);
+    const teleV4 = familiesFromTelemetry(rawV4);
+    const v6FromDevice = cleanEndpointAddr(pickIfaceIpv6FromDevice(iface));
+    const v6 = v6FromDevice ? filterLinkLocalIpv6(v6FromDevice) || '-' : teleV4.ipv6 || '-';
+    return {
+      ifName,
+      ipv4: teleV4.ipv4 || '-',
+      ipv6: v6 || '-',
+    };
+  });
 }
 
 export function vrRowMatchesKeyword(row: Record<string, unknown>, keyword: string): boolean {

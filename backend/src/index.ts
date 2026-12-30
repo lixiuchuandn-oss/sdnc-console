@@ -292,13 +292,11 @@ export function startServer(): void {
         const {
           ensureUsersPasswordChangedAtColumn,
           ensureVrConfigRolePreSnapshotColumn,
-          ensureVrConfigPaasNicIdentityColumns,
           ensureIbrHaGroupLastLiveColumns,
           ensureSrv6TunnelRuntimeSnapshotColumns,
         } = await import('./config/database');
         await ensureUsersPasswordChangedAtColumn();
         await ensureVrConfigRolePreSnapshotColumn();
-        await ensureVrConfigPaasNicIdentityColumns();
         await ensureIbrHaGroupLastLiveColumns();
         await ensureSrv6TunnelRuntimeSnapshotColumns();
       } catch (e) {

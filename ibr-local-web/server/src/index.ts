@@ -11,7 +11,9 @@ import { northApiAuthMiddleware } from './middleware/northAuth.js';
 import { requestIdMiddleware } from './middleware/requestId.js';
 import { ssoAuthMiddleware } from './middleware/sso.js';
 import { apiRouter } from './routes/api.js';
-import { scheduleManagementIpReporting } from './lib/managementIpReporter.js';
+import { kickManagementIpReport, scheduleManagementIpReporting } from './lib/managementIpReporter.js';
+import { triggerServiceReachabilityProbeNow } from './lib/serviceReachability.js';
+import { scheduleMgmtRoutesReconcile } from './services/network/mgmtRoutes.js';
 import { createPublicAccountRouter } from './routes/publicAccountRoutes.js';
 import { createPublicRegistrationRouter } from './routes/publicRegistrationRoutes.js';
 
@@ -80,6 +82,12 @@ async function main() {
 		if (!fs.existsSync(webDist)) {
 			console.warn('未找到 WEB_DIST，仅 API 模式。请先构建 web 或设置 WEB_DIST。');
 		}
+		scheduleMgmtRoutesReconcile({
+			onRestored: () => {
+				triggerServiceReachabilityProbeNow();
+				kickManagementIpReport('mgmt-route-change');
+			},
+		});
 		scheduleManagementIpReporting();
 	});
 }

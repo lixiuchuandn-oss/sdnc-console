@@ -4,7 +4,6 @@ import {
   ibrLocalWebClient,
   getManagementIpForVr,
 } from '../../services/vrouter/ibrLocalWebClient';
-import { savePaasNicIdentityForVr } from '../../services/vrouter/vrManagementService';
 import { logger } from '../../utils/logger';
 
 const deviceOpsLog = logger.child('VR-DeviceOps');
@@ -74,62 +73,50 @@ export function registerVrDeviceOpsRoutes(router: Router): void {
           : undefined;
       const managementIp = await getManagementIpForVr(uuid);
       const data = await ibrLocalWebClient.status(managementIp, { timeoutMs });
-      void savePaasNicIdentityForVr(uuid, data).catch(() => undefined);
       return res.json({ code: 200, msg: 'ok', data });
     } catch (err) {
       return mapDeviceOpsError(res, err);
     }
   });
 
-  router.post('/:uuid/device/nics/apply', async (req, res) => {
+  router.get('/:uuid/device/interfaces/ip', async (req, res) => {
     try {
       const uuid = String(req.params.uuid || '').trim();
       const managementIp = await getManagementIpForVr(uuid);
-      const data = await ibrLocalWebClient.applyNetConfig(managementIp, req.body ?? {});
+      const data = await ibrLocalWebClient.getInterfacesIp(managementIp);
       return res.json({ code: 200, msg: 'ok', data });
     } catch (err) {
       return mapDeviceOpsError(res, err);
     }
   });
 
-  router.post('/:uuid/device/nics/extra-lans/apply', async (req, res) => {
+  router.post('/:uuid/device/interfaces/ip/apply', async (req, res) => {
     try {
       const uuid = String(req.params.uuid || '').trim();
       const managementIp = await getManagementIpForVr(uuid);
-      const data = await ibrLocalWebClient.applyExtraLans(managementIp, req.body ?? {});
+      const data = await ibrLocalWebClient.applyInterfacesIp(managementIp, req.body ?? {});
       return res.json({ code: 200, msg: 'ok', data });
     } catch (err) {
       return mapDeviceOpsError(res, err);
     }
   });
 
-  router.post('/:uuid/device/nics/mode', async (req, res) => {
+  router.post('/:uuid/device/nics/pool/preview', async (req, res) => {
     try {
       const uuid = String(req.params.uuid || '').trim();
       const managementIp = await getManagementIpForVr(uuid);
-      const data = await ibrLocalWebClient.setNicInitMode(managementIp, req.body ?? {});
+      const data = await ibrLocalWebClient.previewNicPool(managementIp, req.body ?? {});
       return res.json({ code: 200, msg: 'ok', data });
     } catch (err) {
       return mapDeviceOpsError(res, err);
     }
   });
 
-  router.post('/:uuid/device/nics/preview-config', async (req, res) => {
+  router.post('/:uuid/device/nics/pool/apply', async (req, res) => {
     try {
       const uuid = String(req.params.uuid || '').trim();
       const managementIp = await getManagementIpForVr(uuid);
-      const data = await ibrLocalWebClient.previewNicInitConfig(managementIp, req.body ?? {});
-      return res.json({ code: 200, msg: 'ok', data });
-    } catch (err) {
-      return mapDeviceOpsError(res, err);
-    }
-  });
-
-  router.post('/:uuid/device/nics/apply-restart', async (req, res) => {
-    try {
-      const uuid = String(req.params.uuid || '').trim();
-      const managementIp = await getManagementIpForVr(uuid);
-      const data = await ibrLocalWebClient.applyNicInitRestart(managementIp, req.body ?? {});
+      const data = await ibrLocalWebClient.applyNicPool(managementIp, req.body ?? {});
       return res.json({ code: 200, msg: 'ok', data });
     } catch (err) {
       return mapDeviceOpsError(res, err);

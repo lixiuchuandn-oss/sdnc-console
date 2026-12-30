@@ -320,6 +320,7 @@ export type IbrForwardingNatGlobal = {
   group_id: number;
   use_wan_ip_as_pool: boolean;
   group_exists: boolean;
+  available_interfaces?: string[];
 };
 
 export type IbrForwardingNatStatusResult = {
@@ -561,86 +562,52 @@ export const ibrLocalWebClient = {
     });
   },
 
-  async applyNetConfig(
-    managementIp: string,
-    body: { scope?: string; public_ip?: string; public_gw?: string | null; private_ip?: string },
-  ): Promise<{ ok: boolean; logs?: string[]; error?: string }> {
-    return ibrLocalWebNorthRequest({
+  async getInterfacesIp(managementIp: string): Promise<Record<string, unknown>> {
+    return ibrLocalWebNorthRequest<Record<string, unknown>>({
       managementIp,
-      method: 'POST',
-      path: '/apply',
-      body,
-      timeoutMs: 90_000,
-    });
-  },
-
-  async applyExtraLans(
-    managementIp: string,
-    body: { items?: Array<{ ifname: string; cidr: string }> },
-  ): Promise<{ ok: boolean; logs?: string[]; error?: string }> {
-    return ibrLocalWebNorthRequest({
-      managementIp,
-      method: 'POST',
-      path: '/extra_lans/apply',
-      body,
-      timeoutMs: 90_000,
-    });
-  },
-
-  async setNicInitMode(managementIp: string, body: { mode?: string }) {
-    return ibrLocalWebNorthRequest<{ ok: boolean; mode?: string; error?: string }>({
-      managementIp,
-      method: 'POST',
-      path: '/nics/mode',
-      body,
+      method: 'GET',
+      path: '/interfaces/ip',
       timeoutMs: 30_000,
     });
   },
 
-  async previewNicInitConfig(
+  async applyInterfacesIp(
     managementIp: string,
     body: {
-      mode?: string;
-      nics?: Array<{ pci: string; role: 'wan' | 'lan' }>;
-      attach_pci?: string[];
+      interfaces?: Array<{ pci: string; mode: 'static' | 'dhcp'; ipv4?: string; ipv6?: string }>;
+      default_gateway?: string | null;
     },
-  ) {
-    return ibrLocalWebNorthRequest<{
-      ok: boolean;
-      config_content?: string;
-      preview_note?: string;
-      message?: string;
-      requires_vbras_restart?: boolean;
-      error?: string;
-    }>({
+  ): Promise<{ ok: boolean; logs?: string[]; error?: string }> {
+    return ibrLocalWebNorthRequest({
       managementIp,
       method: 'POST',
-      path: '/nics/preview_config',
+      path: '/interfaces/ip/apply',
+      body,
+      timeoutMs: 90_000,
+    });
+  },
+
+  async previewNicPool(
+    managementIp: string,
+    body: { target_pcis?: string[] },
+  ): Promise<Record<string, unknown>> {
+    return ibrLocalWebNorthRequest<Record<string, unknown>>({
+      managementIp,
+      method: 'POST',
+      path: '/nics/pool/preview',
       body,
       timeoutMs: 60_000,
     });
   },
 
-  async applyNicInitRestart(
+  async applyNicPool(
     managementIp: string,
-    body: {
-      mode?: string;
-      nics?: Array<{ pci: string; role: 'wan' | 'lan' }>;
-      attach_pci?: string[];
-    },
-  ) {
-    return ibrLocalWebNorthRequest<{
-      ok: boolean;
-      logs?: string[];
-      attach_pci?: string[];
-      mode?: string;
-      requires_vbras_restart?: boolean;
-      vbras_restarted?: boolean;
-      error?: string;
-    }>({
+    body: { target_pcis?: string[]; force_clean_in_use?: boolean },
+  ): Promise<Record<string, unknown>> {
+    return ibrLocalWebNorthRequest<Record<string, unknown>>({
       managementIp,
       method: 'POST',
-      path: '/nics/apply_restart',
+      path: '/nics/pool/apply',
       body,
       timeoutMs: 120_000,
     });
