@@ -4,6 +4,7 @@ import {
   hasSrv6NameConflict,
   normalizeSrv6TunnelPayload,
   validateSrv6SidPrefixPhase1,
+  validateSrv6TunnelName,
   validateSrv6VrEndpointsForCreate,
   validateSrv6TunnelTopology,
   type VrConfigRow,
@@ -29,6 +30,39 @@ describe('srv6.validation', () => {
   it('normalizeSrv6TunnelPayload rejects missing fields', () => {
     const r = normalizeSrv6TunnelPayload({ name: 't1' });
     expect(r.ok).toBe(false);
+  });
+
+  it('validateSrv6TunnelName and normalizeSrv6TunnelPayload enforce charset and length rules', () => {
+    expect(validateSrv6TunnelName('ce1-pe1_pe2.ce3').ok).toBe(true);
+    expect(validateSrv6TunnelName('北京-上海_01.隧道').ok).toBe(true);
+    expect(validateSrv6TunnelName('a'.repeat(64)).ok).toBe(true);
+
+    expect(validateSrv6TunnelName('').ok).toBe(false);
+    expect(validateSrv6TunnelName('   ').ok).toBe(false);
+    expect(validateSrv6TunnelName('a'.repeat(80)).ok).toBe(false);
+    expect(validateSrv6TunnelName('测试/隧道#1').ok).toBe(false);
+    expect(validateSrv6TunnelName('tunnel 1').ok).toBe(false);
+    expect(validateSrv6TunnelName('t@1').ok).toBe(false);
+
+    const badPayload = normalizeSrv6TunnelPayload({
+      name: '测试/隧道#1',
+      peA: 'a',
+      peB: 'b',
+      ceA: 'c',
+      ceB: 'd',
+    });
+    expect(badPayload.ok).toBe(false);
+    if (!badPayload.ok) expect(badPayload.message).toContain('仅支持中文');
+
+    const longPayload = normalizeSrv6TunnelPayload({
+      name: 'x'.repeat(65),
+      peA: 'a',
+      peB: 'b',
+      ceA: 'c',
+      ceB: 'd',
+    });
+    expect(longPayload.ok).toBe(false);
+    if (!longPayload.ok) expect(longPayload.message).toContain('64');
   });
 
   it('normalizeSrv6TunnelPayload preserves tunnelTopology for create validation', () => {

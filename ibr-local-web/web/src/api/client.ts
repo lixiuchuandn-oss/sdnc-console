@@ -5,10 +5,23 @@ const TOKEN_KEY = 'paas_vr_console_token';
 
 function rejectApiError(err: unknown, fallback: string): Promise<never> {
 	const ax = axios.isAxiosError(err) ? err : null;
-	const data = ax?.response?.data as { error?: string; trace_id?: string } | undefined;
+	const data = ax?.response?.data as
+		| {
+				error?: string;
+				trace_id?: string;
+				conflict_uuid?: string;
+				conflict_health_status?: string;
+			}
+		| undefined;
 	const msg = data?.error ?? (err instanceof Error ? err.message : fallback);
 	const wrapped = new Error(msg) as ApiError;
 	if (ax?.response?.status != null) wrapped.httpStatus = ax.response.status;
+	if (typeof data?.conflict_uuid === 'string' && data.conflict_uuid.trim()) {
+		wrapped.conflictUuid = data.conflict_uuid.trim();
+	}
+	if (typeof data?.conflict_health_status === 'string' && data.conflict_health_status.trim()) {
+		wrapped.conflictHealthStatus = data.conflict_health_status.trim();
+	}
 	return Promise.reject(wrapped);
 }
 

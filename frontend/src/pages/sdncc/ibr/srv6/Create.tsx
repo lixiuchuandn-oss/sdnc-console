@@ -1,11 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react';
-import { Alert, Button, Descriptions, Form, Input, Radio, Select, Space, Steps, message, Row, Col } from 'antd';
-import { ExportOutlined, CheckCircleOutlined } from '@ant-design/icons';
+import { Alert, Button, Descriptions, Form, Input, Radio, Select, Space, Steps, Tag, message, Row, Col } from 'antd';
+import { ExportOutlined, CheckCircleOutlined, CopyOutlined } from '@ant-design/icons';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../../../contexts/AuthContext';
 import { hasPermissionForAction } from '../../../../utils/accessMapping';
 import { getVRRoles, getVRConfig, fetchVrCachePageList, getVR2Config } from '../../../../services/virtualRouterApi';
-import { fetchSrv6HubStatus, fetchSrv6Tunnel, type Srv6HubVrStatus } from '../../../../services/api';
+import { fetchSrv6HubStatus, fetchSrv6Tunnel, fetchSrv6Tunnels, type Srv6HubVrStatus } from '../../../../services/api';
+import { warnFormValidationFailure } from '../routers/vrWizardFormUtils';
+import {
+  formatSrv6ConflictsForCopy,
+  groupSrv6ConflictsBySlot,
+  validateSrv6TunnelNameValue,
+  type Srv6ConflictItem,
+} from './srv6TunnelFormUtils';
 import IbrDeployWizardPanel from '../lib/IbrDeployWizardPanel';
 import IbrWizardCard, { ibrWizardStepCardTitle } from '../lib/IbrWizardCard';
 import IbrWizardPage from '../lib/IbrWizardPage';
@@ -132,6 +139,9 @@ const SRv6CreatePage: React.FC = () => {
   /** 编辑态：本轮是否改过表单（保存后仍为 true，用于允许进入下发向导） */
   const [tunnelFormTouched, setTunnelFormTouched] = useState(false);
   const [platformSaveLoading, setPlatformSaveLoading] = useState(false);
+  const [saveConflicts, setSaveConflicts] = useState<Srv6ConflictItem[]>([]);
+  const [existingTunnelNames, setExistingTunnelNames] = useState<string[]>([]);
+  const existingTunnelNamesRef = useRef<string[]>([]);
   const deployAutoStartedRef = React.useRef(false);
   const [peHubStatus, setPeHubStatus] = useState<{ peA?: Srv6HubVrStatus; peB?: Srv6HubVrStatus }>({});
   const [previewTabKey, setPreviewTabKey] = useState<string>('peA');
@@ -201,6 +211,33 @@ const SRv6CreatePage: React.FC = () => {
       return undefined;
     }
   }, [location.search]);
+
+  useEffect(() => {
+    existingTunnelNamesRef.current = existingTunnelNames;
+    if (form.isFieldTouched('tunnelName')) {
+      void form.validateFields(['tunnelName']).catch(() => undefined);
+    }
+  }, [existingTunnelNames, form]);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchSrv6Tunnels({ skipCache: true, includeHealth: false })
+      .then((rows) => {
+        if (!alive) return;
+        const list = Array.isArray(rows) ? rows : [];
+        const names = list
+          .filter((it: any) => !editId || String(it?.id ?? '') !== String(editId))
+          .map((it: any) => String(it?.name ?? '').trim())
+          .filter(Boolean);
+        setExistingTunnelNames(names);
+      })
+      .catch(() => {
+        if (alive) setExistingTunnelNames([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [editId]);
 
   const prefillGenRef = useRef(0);
   useEffect(() => {
@@ -2067,12 +2104,18 @@ const SRv6CreatePage: React.FC = () => {
     const peBInnerIf = values?.peBInnerIf;
 
     if (peA && peB && String(peA) === String(peB)) {
-      message.error('PE-A 与 PE-B 不能相同');
+      message.error('PE-A 与 PE-B 不能是同一台设备');
       return false;
     }
 
-    if (!tunnelName || !peA || !peB) {
-      message.error('请完整填写隧道名称与 PE');
+    const nameErr = validateSrv6TunnelNameValue(tunnelName, existingTunnelNamesRef.current);
+    if (nameErr) {
+      message.error(nameErr);
+      return false;
+    }
+
+    if (!peA || !peB) {
+      message.error('请选择 PE-A 与 PE-B');
       return false;
     }
 
@@ -2086,7 +2129,7 @@ const SRv6CreatePage: React.FC = () => {
     }
 
     if (String(ceA) === String(ceB)) {
-      message.error('CE-A 与 CE-B 不能相同');
+      message.error('CE-A 与 CE-B 不能是同一台设备');
       return false;
     }
     if (!haGroupsReady) {
@@ -2201,6 +2244,7 @@ const SRv6CreatePage: React.FC = () => {
 
   /** 第 3 步：创建隧道记录 + 仅保存平台库（不下发设备）；下发在下一步向导中分步执行 */
   const saveTunnelPlatformOnly = async () => {
+    setSaveConflicts([]);
     if (!validateTunnelForm()) return;
     if (sid64BlockError) {
       message.error(sid64BlockError, 8);
@@ -2299,6 +2343,7 @@ const SRv6CreatePage: React.FC = () => {
         await createSrv6Tunnel(payload);
       }
       // P2：四端 config_json 由服务端 baseline+Σcontrib 重算落库，不再前端直写注入预览态
+      setSaveConflicts([]);
       setPlatformSaved(true);
       setTunnelFormDirty(false);
       message.success(
@@ -2306,17 +2351,67 @@ const SRv6CreatePage: React.FC = () => {
       );
     } catch (err: any) {
       const conflictList = err?.conflicts ?? err?.responseData?.conflicts;
-      const detail =
-        Array.isArray(conflictList) && conflictList.length
-          ? conflictList.map((c: { message?: string }) => c.message).filter(Boolean).join('；')
-          : '';
-      const baseMsg = err?.message || '请稍后重试';
-      const showMsg =
-        detail || (baseMsg.startsWith('无法保存隧道') ? baseMsg : `保存失败：${baseMsg}`);
-      message.error(showMsg, 8);
+      const structuredConflicts: Srv6ConflictItem[] = Array.isArray(conflictList)
+        ? conflictList
+            .map((c: any) => ({
+              code: typeof c?.code === 'string' ? c.code : undefined,
+              message: String(c?.message ?? '').trim(),
+              slot:
+                c?.slot === 'peA' || c?.slot === 'peB' || c?.slot === 'ceA' || c?.slot === 'ceB'
+                  ? c.slot
+                  : undefined,
+              tunnelId: typeof c?.tunnelId === 'string' ? c.tunnelId : undefined,
+              tunnelName: typeof c?.tunnelName === 'string' ? c.tunnelName : undefined,
+            }))
+            .filter((c: Srv6ConflictItem) => Boolean(c.message))
+        : [];
+      if (structuredConflicts.length > 0) {
+        setSaveConflicts(structuredConflicts);
+        message.error(
+          `无法保存隧道：检测到 ${structuredConflicts.length} 项配置冲突，请查看下方冲突详情`,
+          5,
+        );
+      } else {
+        setSaveConflicts([]);
+        const baseMsg = err?.message || '请稍后重试';
+        const showMsg = baseMsg.startsWith('无法保存隧道') ? baseMsg : `保存失败：${baseMsg}`;
+        message.error(showMsg, 8);
+      }
     } finally {
       setPlatformSaveLoading(false);
     }
+  };
+
+  const copySaveConflicts = async () => {
+    const text = formatSrv6ConflictsForCopy(saveConflicts, form.getFieldValue('tunnelName'));
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', 'true');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      message.success('已复制冲突详情');
+    } catch {
+      message.error('复制失败，请手动选中复制');
+    }
+  };
+
+  const getStep1FieldNames = (): string[] => {
+    const fields: string[] = ['peA', 'peB', 'ceA', 'ceB'];
+    if (inferredHubPeSlot !== 'peA') fields.push('peAInnerIf');
+    if (inferredHubPeSlot !== 'peB') fields.push('peBInnerIf');
+    if (inferredHubPeSlot) fields.push('hubWanInventoryId', 'hubLanInventoryId');
+    if (form.getFieldValue('peANeighborMode') === 'rr_domain') fields.push('peARrDomainId');
+    if (form.getFieldValue('peBNeighborMode') === 'rr_domain') fields.push('peBRrDomainId');
+    return fields;
   };
 
   useEffect(() => {
@@ -2335,15 +2430,27 @@ const SRv6CreatePage: React.FC = () => {
     if (current === 0) {
       try {
         await form.validateFields(['tunnelName']);
-      } catch {
+      } catch (err) {
+        warnFormValidationFailure(err, '请输入合法的隧道名称');
         return false;
       }
     }
-    if (current === 1 && !validateTunnelForm()) return false;
+    if (current === 1) {
+      try {
+        await form.validateFields(getStep1FieldNames());
+      } catch (err) {
+        warnFormValidationFailure(err, '请先完善本端与对端设备必填项');
+        return false;
+      }
+      if (!validateTunnelForm()) return false;
+    }
     setCurrent((c) => Math.min(c + 1, 3));
     return true;
   };
-  const prev = () => setCurrent((c) => Math.max(c - 1, 0));
+  const prev = () => {
+    setSaveConflicts([]);
+    setCurrent((c) => Math.max(c - 1, 0));
+  };
 
   const peRoleWizardExtra = (target: 'peA' | 'peB') => (
     <Button
@@ -2450,7 +2557,7 @@ const SRv6CreatePage: React.FC = () => {
                     const a = getFieldValue('ceA');
                     if (!v) return Promise.resolve();
                     if (String(v) === String(a)) {
-                      return Promise.reject(new Error('CE-A 与 CE-B 不能相同'));
+                      return Promise.reject(new Error('CE-A 与 CE-B 不能是同一台设备'));
                     }
                     const sharedHa = findSharedHaGroupForCes(haGroups, String(a || ''), String(v));
                     if (sharedHa) {
@@ -2516,7 +2623,7 @@ const SRv6CreatePage: React.FC = () => {
                       const a = getFieldValue('peA');
                       if (!v) return Promise.resolve();
                       if (String(v) !== String(a)) return Promise.resolve();
-                      return Promise.reject(new Error('PE-A 与 PE-B 不能相同'));
+                      return Promise.reject(new Error('PE-A 与 PE-B 不能是同一台设备'));
                     },
                   }),
                 ]
@@ -2545,213 +2652,274 @@ const SRv6CreatePage: React.FC = () => {
     </Space>
   );
 
-  const CoreContent: React.FC = () => {
-    if (current === 0) {
-      return (
-        <Form
-          layout="vertical"
-          form={form}
-          onKeyDown={handleFormKeyDown}
-          onBlur={handleFormBlur}
-          onValuesChange={markTunnelFormDirty}
-        >
-          <Form.Item
-            name="tunnelName"
-            label="隧道名称"
-            rules={[{ required: true, message: '请输入隧道名称' }]}
-          >
-            <Input placeholder="例如：beijing-to-shanghai" />
-          </Form.Item>
-          <Form.Item label="隧道类型" required>
-            <Radio.Group
-              value={tunnelLinkType}
-              onChange={(e) => {
-                const next = e.target.value as Srv6TunnelLinkType;
-                if (next === tunnelLinkType) return;
-                markTunnelFormDirty();
-                setTunnelLinkType(next);
-                clearPeSelectionsForLinkTypeChange();
-              }}
-            >
-              <Radio value="spoke_spoke">Spoke – Spoke</Radio>
-              <Radio value="spoke_hub">Spoke – Hub</Radio>
-              <Radio value="hub_hub">Hub – Hub</Radio>
-            </Radio.Group>
-          </Form.Item>
-        </Form>
-      );
-    }
-    if (current === 1) {
-      return (
-        <Form
-          layout="vertical"
-          form={form}
-          onKeyDown={handleFormKeyDown}
-          onBlur={handleFormBlur}
-          onValuesChange={handleValuesChange}
-        >
-          {wizardStepShell(
-            <>
-              <Row gutter={24}>
-                <Col xs={24} lg={12}>
-                  {renderEndpointColumn('local')}
-                </Col>
-                <Col xs={24} lg={12}>
-                  {renderEndpointColumn('remote')}
-                </Col>
-              </Row>
-            </>,
-          )}
-        </Form>
-      );
-    }
-    if (current === 2) {
-      const neighborLabel = (side: 'peA' | 'peB') => {
-        const modeField = side === 'peA' ? 'peANeighborMode' : 'peBNeighborMode';
-        const domainField = side === 'peA' ? 'peARrDomainId' : 'peBRrDomainId';
-        const m = form.getFieldValue(modeField) || 'static';
-        if (m !== 'rr_domain') return '静态（PE–PE）';
-        const d = resolveRrDomainById(form.getFieldValue(domainField));
-        return d
-          ? `RR 反射域 · ${d.displayName}（${d.name}）· AS${d.remoteAs} · ${d.nodes.length} RR`
-          : 'RR 反射域（未选域）';
-      };
-      const renderEndpointDisplay = (rawId: unknown, includeHa: boolean): React.ReactNode => {
-        const id = String(rawId || '').trim();
-        if (!id) return '-';
-        const ann = includeHa ? lookupHaAnnotationByVrUuid(haGroups, id) : null;
-        const name =
-          vrNameMap[id] ||
-          (ann?.memberName ? String(ann.memberName).trim() : '');
-        const haSuffix = ann
-          ? ` · HA ${ann.haGroupName}（${ann.memberRole === 'primary' ? '主' : '备'}）`
-          : '';
-        if (name && name !== id) {
-          return (
-            <>
-              <span>{name}</span>
-              <span style={{ color: 'rgba(0, 0, 0, 0.45)', marginLeft: 6 }}>({id})</span>
-              {haSuffix ? <span>{haSuffix}</span> : null}
-            </>
-          );
+  const renderStepForms = () => (
+    <Form
+      layout="vertical"
+      form={form}
+      preserve
+      style={{ display: current <= 1 ? 'block' : 'none' }}
+      onKeyDown={handleFormKeyDown}
+      onBlur={handleFormBlur}
+      onValuesChange={(changed, all) => {
+        if (saveConflicts.length) setSaveConflicts([]);
+        if (current === 0 && Object.keys(changed || {}).every((k) => k === 'tunnelName')) {
+          markTunnelFormDirty();
+          return;
         }
-        return `${id}${haSuffix}`;
-      };
-      return wizardStepShell(
-        <>
-          {editId && !tunnelFormTouched ? (
-            <Alert
-              type="info"
-              showIcon
-              style={{ marginBottom: 12 }}
-              message="配置未变更"
-              description="与平台已保存内容一致，无需再次保存，也无需进入下发向导。请返回列表；若要改配置请回到上一步修改。"
-            />
-          ) : null}
-          <Descriptions bordered column={1} size="small">
-            <Descriptions.Item label="隧道名称">{form.getFieldValue('tunnelName') || '-'}</Descriptions.Item>
-            <Descriptions.Item label="隧道类型">{tunnelLinkTypeLabel(tunnelLinkType)}</Descriptions.Item>
-            <Descriptions.Item label="档案拓扑">
-              {selectedTopology === 'H' ? 'Hub–Spoke (H)' : '点对点 (S)'}
-            </Descriptions.Item>
-            <Descriptions.Item label="CE-A">
-              {renderEndpointDisplay(form.getFieldValue('ceA'), true)}
-            </Descriptions.Item>
-            <Descriptions.Item label="CE-B">
-              {renderEndpointDisplay(form.getFieldValue('ceB'), true)}
-            </Descriptions.Item>
-            <Descriptions.Item label="PE-A">
-              {renderEndpointDisplay(form.getFieldValue('peA'), false)}
-            </Descriptions.Item>
-            <Descriptions.Item label="PE-A 公网邻居">{neighborLabel('peA')}</Descriptions.Item>
-            <Descriptions.Item label="PE-B">
-              {renderEndpointDisplay(form.getFieldValue('peB'), false)}
-            </Descriptions.Item>
-            <Descriptions.Item label="PE-B 公网邻居">{neighborLabel('peB')}</Descriptions.Item>
-            {selectedTopology === 'H' ? (
-              <>
-                <Descriptions.Item label="Hub 槽位">
-                  {inferredHubPeSlot === 'peA' ? 'PE-A' : inferredHubPeSlot === 'peB' ? 'PE-B' : '-'}
-                </Descriptions.Item>
-                <Descriptions.Item label="Hub WAN">{form.getFieldValue('hubWanIf') || '-'}</Descriptions.Item>
-                <Descriptions.Item label="Hub LAN">
-                  {(() => {
-                    const lanIf = String(form.getFieldValue('hubLanIf') ?? '').trim();
-                    const lanId = String(form.getFieldValue('hubLanInventoryId') ?? '').trim();
-                    const meta =
-                      hubLanInventoryOptions.find((o) => o.value === lanId) ??
-                      hubLanInventoryOptions.find((o) => o.ifName === lanIf);
-                    const parts = [lanIf || undefined, meta?.vrf != null ? `VRF ${meta.vrf}` : undefined].filter(
-                      Boolean,
-                    );
-                    return parts.length ? parts.join(' · ') : '-';
-                  })()}
-                </Descriptions.Item>
-                <Descriptions.Item label="客户侧模式">
-                  {resolvedHubVrfMode === 'DEDICATED_VRF' ? '独立专网（DEDICATED_VRF）' : '共用客户侧（REUSE_VRF）'}
-                </Descriptions.Item>
-              </>
-            ) : null}
-            <Descriptions.Item label="公共 RT">{rdRtMeta?.rtCommon || '-'}</Descriptions.Item>
-            <Descriptions.Item label="PE-A RD">{rdRtMeta?.rdMap?.peA || '-'}</Descriptions.Item>
-            <Descriptions.Item label="PE-B RD">{rdRtMeta?.rdMap?.peB || '-'}</Descriptions.Item>
-          </Descriptions>
+        void handleValuesChange(changed, all);
+      }}
+    >
+      <div style={{ display: current === 0 ? 'block' : 'none' }}>
+        <Form.Item
+          name="tunnelName"
+          label="隧道名称"
+          required
+          extra="1–64 个字符，支持中文、英文字母、数字以及 - _ .，不可包含空格、/、# 等特殊字符"
+          rules={[
+            {
+              validator(_, value) {
+                const err = validateSrv6TunnelNameValue(value, existingTunnelNamesRef.current);
+                return err ? Promise.reject(new Error(err)) : Promise.resolve();
+              },
+            },
+          ]}
+        >
+          <Input placeholder="例如：beijing-to-shanghai 或 北京-上海_01" showCount />
+        </Form.Item>
+        <Form.Item label="隧道类型" required>
+          <Radio.Group
+            value={tunnelLinkType}
+            onChange={(e) => {
+              const next = e.target.value as Srv6TunnelLinkType;
+              if (next === tunnelLinkType) return;
+              setSaveConflicts([]);
+              markTunnelFormDirty();
+              setTunnelLinkType(next);
+              clearPeSelectionsForLinkTypeChange();
+            }}
+          >
+            <Radio value="spoke_spoke">Spoke – Spoke</Radio>
+            <Radio value="spoke_hub">Spoke – Hub</Radio>
+            <Radio value="hub_hub">Hub – Hub</Radio>
+          </Radio.Group>
+        </Form.Item>
+      </div>
+      <div style={{ display: current === 1 ? 'block' : 'none' }}>
+        {wizardStepShell(
+          <>
+            <Row gutter={24}>
+              <Col xs={24} lg={12}>
+                {renderEndpointColumn('local')}
+              </Col>
+              <Col xs={24} lg={12}>
+                {renderEndpointColumn('remote')}
+              </Col>
+            </Row>
+          </>,
+        )}
+      </div>
+    </Form>
+  );
 
-          {sid64BlockError ? (
-            <Alert
-              type="error"
-              showIcon
-              style={{ marginTop: 12, marginBottom: 12 }}
-              message={editId ? '无法保存隧道' : '无法创建隧道'}
-              description={<span style={{ whiteSpace: 'pre-line' }}>{sid64BlockError}</span>}
-            />
-          ) : null}
-          {!sid64BlockError && sid64SkipNote ? (
-            <Alert
-              type="info"
-              showIcon
-              style={{ marginTop: 12, marginBottom: 12 }}
-              message="路由说明"
-              description={<span style={{ whiteSpace: 'pre-line' }}>{sid64SkipNote}</span>}
-            />
-          ) : null}
-
-          {rdRtDiagnosis.issue ? (
-            <Alert
-              type="warning"
-              showIcon
-              message={rdRtDiagnosis.issue.title}
-              description={rdRtDiagnosis.issue.description}
-            />
-          ) : (
-            <Alert
-              type="info"
-              showIcon
-              message="RD / RT"
-              description="取值来自 PE 角色向导已写入的 LAN BGP（所选内网 VRF）。如需修改请前往对应 PE 的角色配置向导。"
-            />
-          )}
-        </>,
-      );
-    }
-    if (current === 3) {
-      return wizardStepShell(
-        <>
-          <IbrDeployWizardPanel
-            steps={srv6DeployWizard.steps}
-            activeStep={srv6DeployWizard.activeStep}
-            logs={srv6DeployWizard.logs}
-            status={srv6DeployWizard.status}
-            onRunStep={(idx) => void srv6DeployWizard.runStep(idx)}
+  const renderConfirmStep = () => {
+    const neighborLabel = (side: 'peA' | 'peB') => {
+      const modeField = side === 'peA' ? 'peANeighborMode' : 'peBNeighborMode';
+      const domainField = side === 'peA' ? 'peARrDomainId' : 'peBRrDomainId';
+      const m = form.getFieldValue(modeField) || 'static';
+      if (m !== 'rr_domain') return '静态（PE–PE）';
+      const d = resolveRrDomainById(form.getFieldValue(domainField));
+      return d
+        ? `RR 反射域 · ${d.displayName}（${d.name}）· AS${d.remoteAs} · ${d.nodes.length} RR`
+        : 'RR 反射域（未选域）';
+    };
+    const renderEndpointDisplay = (rawId: unknown, includeHa: boolean): React.ReactNode => {
+      const id = String(rawId || '').trim();
+      if (!id) return '-';
+      const ann = includeHa ? lookupHaAnnotationByVrUuid(haGroups, id) : null;
+      const name =
+        vrNameMap[id] ||
+        (ann?.memberName ? String(ann.memberName).trim() : '');
+      const haSuffix = ann
+        ? ` · HA ${ann.haGroupName}（${ann.memberRole === 'primary' ? '主' : '备'}）`
+        : '';
+      if (name && name !== id) {
+        return (
+          <>
+            <span>{name}</span>
+            <span style={{ color: 'rgba(0, 0, 0, 0.45)', marginLeft: 6 }}>({id})</span>
+            {haSuffix ? <span>{haSuffix}</span> : null}
+          </>
+        );
+      }
+      return `${id}${haSuffix}`;
+    };
+    const conflictGroups = saveConflicts.length ? groupSrv6ConflictsBySlot(saveConflicts) : [];
+    return wizardStepShell(
+      <>
+        {editId && !tunnelFormTouched ? (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="配置未变更"
+            description="与平台已保存内容一致，无需再次保存，也无需进入下发向导。请返回列表；若要改配置请回到上一步修改。"
           />
-        </>,
-      );
-    }
-    return null;
+        ) : null}
+        <Descriptions bordered column={1} size="small">
+          <Descriptions.Item label="隧道名称">{form.getFieldValue('tunnelName') || '-'}</Descriptions.Item>
+          <Descriptions.Item label="隧道类型">{tunnelLinkTypeLabel(tunnelLinkType)}</Descriptions.Item>
+          <Descriptions.Item label="档案拓扑">
+            {selectedTopology === 'H' ? 'Hub–Spoke (H)' : '点对点 (S)'}
+          </Descriptions.Item>
+          <Descriptions.Item label="CE-A">
+            {renderEndpointDisplay(form.getFieldValue('ceA'), true)}
+          </Descriptions.Item>
+          <Descriptions.Item label="CE-B">
+            {renderEndpointDisplay(form.getFieldValue('ceB'), true)}
+          </Descriptions.Item>
+          <Descriptions.Item label="PE-A">
+            {renderEndpointDisplay(form.getFieldValue('peA'), false)}
+          </Descriptions.Item>
+          <Descriptions.Item label="PE-A 公网邻居">{neighborLabel('peA')}</Descriptions.Item>
+          <Descriptions.Item label="PE-B">
+            {renderEndpointDisplay(form.getFieldValue('peB'), false)}
+          </Descriptions.Item>
+          <Descriptions.Item label="PE-B 公网邻居">{neighborLabel('peB')}</Descriptions.Item>
+          {selectedTopology === 'H' ? (
+            <>
+              <Descriptions.Item label="Hub 槽位">
+                {inferredHubPeSlot === 'peA' ? 'PE-A' : inferredHubPeSlot === 'peB' ? 'PE-B' : '-'}
+              </Descriptions.Item>
+              <Descriptions.Item label="Hub WAN">{form.getFieldValue('hubWanIf') || '-'}</Descriptions.Item>
+              <Descriptions.Item label="Hub LAN">
+                {(() => {
+                  const lanIf = String(form.getFieldValue('hubLanIf') ?? '').trim();
+                  const lanId = String(form.getFieldValue('hubLanInventoryId') ?? '').trim();
+                  const meta =
+                    hubLanInventoryOptions.find((o) => o.value === lanId) ??
+                    hubLanInventoryOptions.find((o) => o.ifName === lanIf);
+                  const parts = [lanIf || undefined, meta?.vrf != null ? `VRF ${meta.vrf}` : undefined].filter(
+                    Boolean,
+                  );
+                  return parts.length ? parts.join(' · ') : '-';
+                })()}
+              </Descriptions.Item>
+              <Descriptions.Item label="客户侧模式">
+                {resolvedHubVrfMode === 'DEDICATED_VRF' ? '独立专网（DEDICATED_VRF）' : '共用客户侧（REUSE_VRF）'}
+              </Descriptions.Item>
+            </>
+          ) : null}
+          <Descriptions.Item label="公共 RT">{rdRtMeta?.rtCommon || '-'}</Descriptions.Item>
+          <Descriptions.Item label="PE-A RD">{rdRtMeta?.rdMap?.peA || '-'}</Descriptions.Item>
+          <Descriptions.Item label="PE-B RD">{rdRtMeta?.rdMap?.peB || '-'}</Descriptions.Item>
+        </Descriptions>
+
+        {saveConflicts.length > 0 ? (
+          <Alert
+            type="error"
+            showIcon
+            closable
+            style={{ marginTop: 12, marginBottom: 12 }}
+            onClose={() => setSaveConflicts([])}
+            message={
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                  paddingRight: 16,
+                }}
+              >
+                <span>{`检测到 ${saveConflicts.length} 项配置冲突，无法保存隧道`}</span>
+                <Button size="small" icon={<CopyOutlined />} onClick={() => void copySaveConflicts()}>
+                  复制冲突详情
+                </Button>
+              </div>
+            }
+            description={
+              <div style={{ maxHeight: 280, overflowY: 'auto', marginTop: 8, paddingRight: 4 }}>
+                {conflictGroups.map((group) => (
+                  <div key={group.slot} style={{ marginBottom: 8 }}>
+                    <div style={{ fontWeight: 600 }}>
+                      {group.label}{' '}
+                      <Tag color="red" style={{ marginInlineStart: 4 }}>
+                        {group.items.length} 项
+                      </Tag>
+                    </div>
+                    <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                      {group.items.map((item, idx) => (
+                        <li key={`${group.slot}-${idx}-${item.code ?? 'x'}`} style={{ marginBottom: 2 }}>
+                          {item.displayMessage}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            }
+          />
+        ) : null}
+
+        {sid64BlockError ? (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginTop: 12, marginBottom: 12 }}
+            message={editId ? '无法保存隧道' : '无法创建隧道'}
+            description={<span style={{ whiteSpace: 'pre-line' }}>{sid64BlockError}</span>}
+          />
+        ) : null}
+        {!sid64BlockError && sid64SkipNote ? (
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginTop: 12, marginBottom: 12 }}
+            message="路由说明"
+            description={<span style={{ whiteSpace: 'pre-line' }}>{sid64SkipNote}</span>}
+          />
+        ) : null}
+
+        {rdRtDiagnosis.issue ? (
+          <Alert
+            type="warning"
+            showIcon
+            message={rdRtDiagnosis.issue.title}
+            description={rdRtDiagnosis.issue.description}
+          />
+        ) : (
+          <Alert
+            type="info"
+            showIcon
+            message="RD / RT"
+            description="取值来自 PE 角色向导已写入的 LAN BGP（所选内网 VRF）。如需修改请前往对应 PE 的角色配置向导。"
+          />
+        )}
+      </>,
+    );
   };
+
+  const renderDeployStep = () =>
+    wizardStepShell(
+      <>
+        <IbrDeployWizardPanel
+          steps={srv6DeployWizard.steps}
+          activeStep={srv6DeployWizard.activeStep}
+          logs={srv6DeployWizard.logs}
+          status={srv6DeployWizard.status}
+          onRunStep={(idx) => void srv6DeployWizard.runStep(idx)}
+        />
+      </>,
+    );
 
   const handleWizardStepChange = async (idx: number) => {
     if (idx === current) return;
+    if (idx < current) {
+      setSaveConflicts([]);
+      setCurrent(idx);
+      return;
+    }
     if (idx >= 3 && !confirmStepActions.deployEnabled) {
       message.warning(
         editId && !tunnelFormTouched
@@ -2760,17 +2928,22 @@ const SRv6CreatePage: React.FC = () => {
       );
       return;
     }
-    if (idx > current) {
-      if (current === 0) {
-        try {
-          await form.validateFields(['tunnelName']);
-        } catch {
-          return;
-        }
+    if (current === 0) {
+      try {
+        await form.validateFields(['tunnelName']);
+      } catch (err) {
+        warnFormValidationFailure(err, '请输入合法的隧道名称');
+        return;
       }
-      if (idx > 1) {
-        if (!validateTunnelForm()) return;
+    }
+    if (idx > 1) {
+      try {
+        await form.validateFields(getStep1FieldNames());
+      } catch (err) {
+        warnFormValidationFailure(err, '请先完善本端与对端设备必填项');
+        return;
       }
+      if (!validateTunnelForm()) return;
     }
     setCurrent(idx);
   };
@@ -2860,7 +3033,9 @@ const SRv6CreatePage: React.FC = () => {
               </>
             }
           >
-            <CoreContent />
+            {renderStepForms()}
+            {current === 2 ? renderConfirmStep() : null}
+            {current === 3 ? renderDeployStep() : null}
           </IbrWizardStepPane>
         }
         preview={

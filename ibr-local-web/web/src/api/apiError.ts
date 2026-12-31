@@ -1,4 +1,8 @@
-export type ApiError = Error & { httpStatus?: number };
+export type ApiError = Error & {
+	httpStatus?: number;
+	conflictUuid?: string;
+	conflictHealthStatus?: string;
+};
 
 export function getHttpStatus(e: unknown): number | undefined {
 	if (e && typeof e === 'object' && 'httpStatus' in e) {

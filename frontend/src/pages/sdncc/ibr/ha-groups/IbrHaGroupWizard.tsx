@@ -146,6 +146,7 @@ const IbrHaGroupWizard: React.FC = () => {
 	const [current, setCurrent] = useState(0);
 	const [loading, setLoading] = useState(false);
 	const [vrLoading, setVrLoading] = useState(false);
+	const [haGroupsLoading, setHaGroupsLoading] = useState(false);
 	const [catalogVrs, setCatalogVrs] = useState<IbrVrRow[]>([]);
 	const [vrMgmtMap, setVrMgmtMap] = useState<Record<string, string>>({});
 	const [vrNameMap, setVrNameMap] = useState<Record<string, string>>({});
@@ -352,11 +353,14 @@ const IbrHaGroupWizard: React.FC = () => {
 	}, []);
 
 	const loadHaGroups = useCallback(async () => {
+		setHaGroupsLoading(true);
 		try {
 			const groups = await fetchIbrHaGroups({ skipCache: true });
 			setHaGroupList(groups);
 		} catch {
 			setHaGroupList([]);
+		} finally {
+			setHaGroupsLoading(false);
 		}
 	}, []);
 
@@ -432,13 +436,17 @@ const IbrHaGroupWizard: React.FC = () => {
 		return [];
 	};
 
-	const occupiedMemberError = (values: HaGroupWizardFormValues): string | null => {
-		const primaryOwner = occupiedMembers.get(String(values.primaryUuid || '').trim());
-		if (primaryOwner) return `主节点已属于高可用组「${primaryOwner}」`;
-		const backupOwner = occupiedMembers.get(String(values.backupUuid || '').trim());
-		if (backupOwner) return `备节点已属于高可用组「${backupOwner}」`;
-		return null;
+	const formatOccupiedMemberError = (uuid?: string): string | null => {
+		const id = String(uuid || '').trim();
+		if (!id) return null;
+		const owner = occupiedMembers.get(id);
+		if (!owner) return null;
+		const name = vrNameMap[id] || id;
+		return `${name} 已属于 HA 组 ${owner}，请先移出或删除该组`;
 	};
+
+	const occupiedMemberError = (values: HaGroupWizardFormValues): string | null =>
+		formatOccupiedMemberError(values.primaryUuid) || formatOccupiedMemberError(values.backupUuid);
 
 	const validateHaStepsThrough = (from: number, to: number) =>
 		validateWizardStepsThrough(form, from, to, haFieldsForStep, {
@@ -616,7 +624,26 @@ const IbrHaGroupWizard: React.FC = () => {
 		refreshPreview();
 	};
 
-	const renderStep0 = () => (
+	const renderStep0 = () => {
+		const noEligiblePair = !isEdit && !vrLoading && !haGroupsLoading && eligibleActiveVrs.length < 2;
+		const noFreePair =
+			!isEdit && !vrLoading && !haGroupsLoading && eligibleActiveVrs.length >= 2 && freeVrCount < 2;
+		const slotSelectPlaceholder = (fallback: string) => {
+			if (noEligiblePair) return '暂无符合条件的运行中设备';
+			if (noFreePair) return '暂无可用未编组设备（均已属于其它 HA 组）';
+			return fallback;
+		};
+		const primaryRequiredMsg = noEligiblePair
+			? '运行中的 CE 或标准模式设备不足 2 台，无法创建 HA 组'
+			: noFreePair
+				? '符合条件的设备均已属于其它 HA 组，请先移出或删除已有 HA 组'
+				: '请选择主节点';
+		const backupRequiredMsg = noEligiblePair
+			? '运行中的 CE 或标准模式设备不足 2 台，无法创建 HA 组'
+			: noFreePair
+				? '可用未编组设备不足 2 台，请先移出或删除已有 HA 组'
+				: '请选择备节点';
+		return (
 		<>
 			<Alert
 				type="info"
@@ -685,13 +712,21 @@ const IbrHaGroupWizard: React.FC = () => {
 					<Form.Item
 						name="primaryUuid"
 						label="主节点"
-						rules={[{ required: true, message: '请选择主节点' }]}
+						rules={[
+							{ required: true, message: primaryRequiredMsg },
+							() => ({
+								validator(_rule, value) {
+									const err = formatOccupiedMemberError(value);
+									return err ? Promise.reject(new Error(err)) : Promise.resolve();
+								},
+							}),
+						]}
 					>
 						<Select
 							showSearch
-							loading={vrLoading}
+							loading={vrLoading || haGroupsLoading}
 							optionFilterProp="label"
-							placeholder="选择主节点设备"
+							placeholder={slotSelectPlaceholder('选择主节点设备')}
 							options={primaryVrOptions}
 						/>
 					</Form.Item>
@@ -701,7 +736,13 @@ const IbrHaGroupWizard: React.FC = () => {
 						name="backupUuid"
 						label="备节点"
 						rules={[
-							{ required: true, message: '请选择备节点' },
+							{ required: true, message: backupRequiredMsg },
+							() => ({
+								validator(_rule, value) {
+									const err = formatOccupiedMemberError(value);
+									return err ? Promise.reject(new Error(err)) : Promise.resolve();
+								},
+							}),
 							({ getFieldValue }) => ({
 								validator(_rule, value) {
 									if (!value || value !== getFieldValue('primaryUuid')) {
@@ -714,16 +755,17 @@ const IbrHaGroupWizard: React.FC = () => {
 					>
 						<Select
 							showSearch
-							loading={vrLoading}
+							loading={vrLoading || haGroupsLoading}
 							optionFilterProp="label"
-							placeholder="选择备节点设备"
+							placeholder={slotSelectPlaceholder('选择备节点设备')}
 							options={backupVrOptions}
 						/>
 					</Form.Item>
 				</Col>
 			</Row>
 		</>
-	);
+		);
+	};
 
 	const renderStep1 = () => (
 		<>

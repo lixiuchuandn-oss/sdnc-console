@@ -1,6 +1,7 @@
 import { RightOutlined } from '@ant-design/icons';
-import { App as AntApp, Button, Form, Input, List, Space, Spin, Tag } from 'antd';
+import { Alert, App as AntApp, Button, Form, Input, List, Space, Spin, Tag } from 'antd';
 import { useCallback, useEffect, useState } from 'react';
+import type { ApiError } from '../../../api/apiError';
 import { api } from '../../../api/client';
 import { BlockHeader } from '../../../components/BlockHeader';
 import { Card } from '../../../components/Card';
@@ -9,7 +10,21 @@ import { ContentBlock } from '../../../components/ContentBlock';
 import { PageHeader } from '../../../components/PageHeader';
 import { PageStack } from '../../../components/PageStack';
 import { useConfigFileEditor } from '../../../hooks/useConfigFileEditor';
-import { generateRandomMac, generateSnowflakeUuid } from '../../../utils/registerVrIdentity';
+
+type IdentitySaveError = {
+	message: string;
+	conflictUuid?: string;
+	conflictHealthStatus?: string;
+};
+
+const MAC_ADDR_RE = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
+
+function formatConflictHealthStatus(status?: string): string {
+	const s = String(status ?? '').trim().toUpperCase();
+	if (s === 'ONLINE') return '在线（ONLINE）';
+	if (s === 'OFFLINE') return '离线（OFFLINE）';
+	return String(status ?? '').trim();
+}
 
 type ServiceForm = {
 	tower_base?: string;
@@ -49,6 +64,7 @@ export function DeviceServicePage() {
 	const [saving, setSaving] = useState(false);
 	const [identityLoading, setIdentityLoading] = useState(true);
 	const [identitySaving, setIdentitySaving] = useState(false);
+	const [identitySaveError, setIdentitySaveError] = useState<IdentitySaveError | null>(null);
 	const [registrationOnline, setRegistrationOnline] = useState<boolean | null>(null);
 	const [form] = Form.useForm<ServiceForm>();
 	const [identityForm] = Form.useForm<IdentityForm>();
@@ -65,6 +81,7 @@ export function DeviceServicePage() {
 			if (data.name_check_warning) message.warning(data.name_check_warning);
 		},
 		onSaved: () => {
+			setIdentitySaveError(null);
 			message.success('已保存 registervr.conf');
 			void reloadIdentityForm();
 		},
@@ -116,8 +133,8 @@ export function DeviceServicePage() {
 			vm_id: id.vm_id || undefined,
 			pool_id: id.pool_id || undefined,
 			pool_name: id.pool_name || undefined,
-			uuid: id.uuid || generateSnowflakeUuid(),
-			mac: id.mac || generateRandomMac(),
+			uuid: id.uuid || undefined,
+			mac: id.mac || undefined,
 			type: id.type || 'VR',
 			version: id.version || 'V1.0',
 		});
@@ -181,8 +198,9 @@ export function DeviceServicePage() {
 	};
 
 	const saveIdentity = async () => {
+		setIdentitySaveError(null);
 		try {
-			await identityForm.validateFields(['uuid', 'mac', 'type', 'version']);
+			await identityForm.validateFields(['mac', 'type', 'version']);
 			const values = identityForm.getFieldsValue(true);
 			setIdentitySaving(true);
 			const { data } = await api.post<RegisterIdentityPayload>('/sys/register', {
@@ -198,6 +216,7 @@ export function DeviceServicePage() {
 				},
 			});
 			if (!data?.ok) throw new Error(data?.error || '保存失败');
+			setIdentitySaveError(null);
 			const id = data.identity ?? {};
 			identityForm.setFieldsValue({
 				name: id.name || undefined,
@@ -239,10 +258,18 @@ export function DeviceServicePage() {
 			}
 		} catch (e) {
 			if (e && typeof e === 'object' && 'errorFields' in (e as object)) {
-				message.error('请填写必填项：UUID、MAC、类型、版本');
+				const firstErr = (e as { errorFields?: Array<{ errors?: string[] }> }).errorFields?.[0]?.errors?.[0];
+				message.error(firstErr || '请检查表单项：MAC 格式、类型、版本');
 				return;
 			}
-			message.error(e instanceof Error ? e.message : '保存失败');
+			const apiErr = e as ApiError;
+			const msg = e instanceof Error ? e.message : '保存失败';
+			setIdentitySaveError({
+				message: msg,
+				conflictUuid: apiErr?.conflictUuid,
+				conflictHealthStatus: apiErr?.conflictHealthStatus,
+			});
+			message.error(msg);
 		} finally {
 			setIdentitySaving(false);
 		}
@@ -329,21 +356,21 @@ export function DeviceServicePage() {
 		{
 			key: 'uuid',
 			title: 'UUID',
-			description: '实例主键，空则自动生成，保存后固定不可改',
+			description: '实例主键；首次保存时自动生成并固化，恢复出厂后将清空并重新生成新 UUID',
 			name: 'uuid',
-			placeholder: '保存后生成',
-			required: true,
-			requiredMessage: 'UUID 不能为空',
+			placeholder: '首次保存时自动生成',
+			required: false,
+			requiredMessage: '',
 			editable: false,
 		},
 		{
 			key: 'mac',
 			title: 'MAC',
-			description: '注册用地址，空则自动生成，可按需修改',
+			description: '注册用地址；空则首次保存时自动生成，可按需修改',
 			name: 'mac',
-			placeholder: 'XX:XX:XX:XX:XX:XX',
-			required: true,
-			requiredMessage: '请填写 MAC',
+			placeholder: '首次保存时自动生成（XX:XX:XX:XX:XX:XX）',
+			required: false,
+			requiredMessage: '',
 			editable: true,
 		},
 		{
@@ -457,7 +484,14 @@ export function DeviceServicePage() {
 					</ContentBlock>
 				</Form>
 
-				<Form form={identityForm} layout="vertical" component={false}>
+				<Form
+					form={identityForm}
+					layout="vertical"
+					component={false}
+					onValuesChange={() => {
+						if (identitySaveError) setIdentitySaveError(null);
+					}}
+				>
 					<ContentBlock>
 						<BlockHeader
 							title="设备身份"
@@ -479,6 +513,40 @@ export function DeviceServicePage() {
 								</Space>
 							}
 						/>
+						{identitySaveError ? (
+							<Alert
+								type="error"
+								showIcon
+								closable
+								style={{ marginBottom: 12 }}
+								onClose={() => setIdentitySaveError(null)}
+								message={
+									identitySaveError.conflictUuid
+										? '设备名称已被占用，本次未写入本地身份配置'
+										: '保存设备身份失败'
+								}
+								description={
+									identitySaveError.conflictUuid ? (
+										<div style={{ whiteSpace: 'pre-line' }}>
+											<div>{identitySaveError.message}</div>
+											<div>
+												占用实例 UUID：{identitySaveError.conflictUuid}
+												{identitySaveError.conflictHealthStatus
+													? ` ｜ 当前状态：${formatConflictHealthStatus(identitySaveError.conflictHealthStatus)}`
+													: ''}
+											</div>
+											<div>
+												{String(identitySaveError.conflictHealthStatus ?? '').toUpperCase() === 'OFFLINE'
+													? '处理建议：请更换上方「设备名称」后重新保存；若需继续沿用原名称，请先由管理员在 SDN Console 中删除该离线旧实例（支持失联摘除），再返回此处重新保存。'
+													: '处理建议：请更换上方「设备名称」后重新保存；若需继续沿用原名称，请先确认旧实例状态并在 SDN Console 中删除旧实例后再重新保存。'}
+											</div>
+										</div>
+									) : (
+										identitySaveError.message
+									)
+								}
+							/>
+						) : null}
 						<Card variant="list">
 							<Spin spinning={identityLoading}>
 								<List
@@ -532,9 +600,21 @@ export function DeviceServicePage() {
 													name={item.name}
 													noStyle
 													rules={
-														item.required
-															? [{ required: true, whitespace: true, message: item.requiredMessage }]
-															: []
+														item.name === 'mac'
+															? [
+																	{
+																		validator: (_, value) => {
+																			const s = String(value ?? '').trim();
+																			if (!s) return Promise.resolve();
+																			return MAC_ADDR_RE.test(s)
+																				? Promise.resolve()
+																				: Promise.reject(new Error('MAC 格式无效，须为 XX:XX:XX:XX:XX:XX'));
+																		},
+																	},
+																]
+															: item.required
+																? [{ required: true, whitespace: true, message: item.requiredMessage }]
+																: []
 													}
 												>
 													<Input

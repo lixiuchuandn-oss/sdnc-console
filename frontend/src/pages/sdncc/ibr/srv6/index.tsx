@@ -95,13 +95,13 @@ function mapSrv6TunnelRow(it: any): Srv6TunnelRow {
 function renderEndpointOfflineTag(healthStatus?: string | null) {
   if (String(healthStatus || '').toUpperCase() !== 'OFFLINE') return null;
   return (
-    <Tag color="red" style={{ marginLeft: 6, marginInlineEnd: 0 }}>
+    <Tag color="red" style={{ marginLeft: 2, marginInlineEnd: 0 }}>
       离线
     </Tag>
   );
 }
 
-function renderSrv6ListPeCell(
+export function renderSrv6ListPeCell(
   uuid: string,
   runtime: Srv6EndpointRuntime | undefined,
   vrLabel: (id?: string | null) => string,
@@ -111,13 +111,12 @@ function renderSrv6ListPeCell(
   if (!offlineTag) return device;
   return (
     <span title={uuid}>
-      {device}
-      {offlineTag}
+      {device} {offlineTag}
     </span>
   );
 }
 
-function renderSrv6ListCeCell(
+export function renderSrv6ListCeCell(
   uuid: string,
   haGroupName: string | null | undefined,
   runtime: Srv6EndpointRuntime | undefined,
@@ -129,15 +128,15 @@ function renderSrv6ListCeCell(
   if (!haGroupName) {
     return (
       <span title={uuid}>
-        {device}
-        {offlineTag}
+        {device} {offlineTag}
       </span>
     );
   }
   return (
     <span>
       <span title={uuid}>{device}</span>
-      {offlineTag}
+      {offlineTag ? <> {offlineTag}</> : null}
+      {' '}
       <Tooltip
         title={
           <span style={{ whiteSpace: 'pre-line' }}>
@@ -145,7 +144,7 @@ function renderSrv6ListCeCell(
           </span>
         }
       >
-        <Tag style={{ marginLeft: 6, marginInlineEnd: 0 }}>{haGroupName}</Tag>
+        <Tag style={{ marginLeft: 2, marginInlineEnd: 0 }}>{haGroupName}</Tag>
       </Tooltip>
     </span>
   );

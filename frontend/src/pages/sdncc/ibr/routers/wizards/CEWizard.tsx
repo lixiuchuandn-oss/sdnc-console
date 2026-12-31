@@ -713,6 +713,7 @@ const CEWizard: React.FC = () => {
       setLoading(true);
 
       // 1. 先保存到平台（saveVRConfig + setVRRole），失败则中止设备下发
+      const isUpdate = hasRoleConfig || Boolean(existingCfg?.role);
       let finalCfg = cfg;
       try {
         if (tunnelReferenced) {
@@ -745,7 +746,9 @@ const CEWizard: React.FC = () => {
       }
       setExistingCfg(finalCfg);
       message.success(
-        formatDispatchSuccessToast(tunnelReferenced ? TUNNEL_REF_OK_TOAST : data?.msg || '配置已下发'),
+        formatDispatchSuccessToast(
+          tunnelReferenced ? TUNNEL_REF_OK_TOAST : isUpdate ? '更新 VR 配置成功' : '新增 VR 配置成功',
+        ),
       );
       scheduleReturnToList();
     } catch (err: any) {

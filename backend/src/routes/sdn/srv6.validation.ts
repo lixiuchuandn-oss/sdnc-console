@@ -162,6 +162,31 @@ const sameId = (a: unknown, b: unknown) => String(a ?? '') === String(b ?? '');
 const sameName = (a: unknown, b: unknown) =>
   normalizeText(a).toLowerCase() === normalizeText(b).toLowerCase();
 
+export const SRV6_TUNNEL_NAME_MAX_LEN = 64;
+export const SRV6_TUNNEL_NAME_RE = /^[\u4e00-\u9fa5A-Za-z0-9._-]+$/;
+
+export const validateSrv6TunnelName = (
+  raw: unknown,
+): { ok: true; value: string } | { ok: false; message: string } => {
+  const name = normalizeText(raw);
+  if (!name) {
+    return { ok: false, message: '请输入隧道名称' };
+  }
+  if (name.length > SRV6_TUNNEL_NAME_MAX_LEN) {
+    return {
+      ok: false,
+      message: `隧道名称长度不能超过 ${SRV6_TUNNEL_NAME_MAX_LEN} 个字符`,
+    };
+  }
+  if (!SRV6_TUNNEL_NAME_RE.test(name)) {
+    return {
+      ok: false,
+      message: '隧道名称仅支持中文、英文字母、数字以及 - _ .，不可包含空格、/、# 等特殊字符',
+    };
+  }
+  return { ok: true, value: name };
+};
+
 export const normalizeSrv6TunnelPayload = (payload: unknown): NormalizeResult => {
   const body = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
   const value: Srv6TunnelPayload = {
@@ -174,7 +199,14 @@ export const normalizeSrv6TunnelPayload = (payload: unknown): NormalizeResult =>
       body.tunnelTopology !== undefined ? parseTunnelTopology(body.tunnelTopology) : undefined,
   };
 
-  if (!value.name || !value.peA || !value.peB || !value.ceA || !value.ceB) {
+  if (!value.name && (!value.peA || !value.peB || !value.ceA || !value.ceB)) {
+    return { ok: false, message: '请填写隧道名称并选择四端（PE-A、PE-B、CE-A、CE-B）' };
+  }
+  const nameCheck = validateSrv6TunnelName(value.name);
+  if (!nameCheck.ok) {
+    return nameCheck;
+  }
+  if (!value.peA || !value.peB || !value.ceA || !value.ceB) {
     return { ok: false, message: '请填写隧道名称并选择四端（PE-A、PE-B、CE-A、CE-B）' };
   }
   if (sameId(value.peA, value.peB)) {

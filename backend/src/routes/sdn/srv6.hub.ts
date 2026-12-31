@@ -294,6 +294,7 @@ export const assertNoSrv6ContributionConflictsForTunnel = async (
       if (existing.length > 0) {
         allConflicts.push({
           code: 'NO_BASELINE',
+          slot,
           message: `${slotLabel(slot)}：该设备尚未保存向导基线，无法校验多隧道冲突。请使用「配置对账」检查，或删除相关历史隧道后重新创建`,
         });
       }
@@ -329,6 +330,7 @@ export const assertNoSrv6ContributionConflictsForTunnel = async (
     for (const c of conflicts) {
       allConflicts.push({
         ...c,
+        slot,
         message: `${slotLabel(slot)}：${c.message}`,
       });
     }

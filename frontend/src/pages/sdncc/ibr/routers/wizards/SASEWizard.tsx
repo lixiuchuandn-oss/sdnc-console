@@ -329,6 +329,12 @@ const SASEWizard: React.FC = () => {
       setLoading(true);
       const values = form.getFieldsValue(true);
       const existing = (await getVRConfig(uuid, { skipCache: true })) || {};
+      const isUpdate = Boolean(
+        (existing as any)?.ipsec_preset ||
+          (existing as any)?.role ||
+          existingCfg?.ipsec_preset ||
+          existingCfg?.role,
+      );
       let cfg: Record<string, unknown>;
       if (tunnelReferenced) {
         const patched = applyIpsecPresetWizardReferencedChanges(
@@ -378,7 +384,9 @@ const SASEWizard: React.FC = () => {
       }
       
       message.success(
-        formatDispatchSuccessToast(tunnelReferenced ? TUNNEL_REF_OK_TOAST : '配置已下发到设备'),
+        formatDispatchSuccessToast(
+          tunnelReferenced ? TUNNEL_REF_OK_TOAST : isUpdate ? '更新 VR 配置成功' : '新增 VR 配置成功',
+        ),
       );
       scheduleReturnToList();
     } catch (e: any) {

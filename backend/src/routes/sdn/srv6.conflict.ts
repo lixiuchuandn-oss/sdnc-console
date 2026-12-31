@@ -8,6 +8,7 @@ import { routeKey } from './srv6.merge';
 export type Srv6ContributionConflict = {
   code: string;
   message: string;
+  slot?: 'peA' | 'peB' | 'ceA' | 'ceB';
   tunnelId?: string;
   tunnelName?: string;
 };
