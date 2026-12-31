@@ -157,20 +157,63 @@ export function clearAgentRegistrationFinish(paths: Paths): boolean {
 	return true;
 }
 
-function pokeByPattern(pattern: string): boolean {
+export type PokeMonitoringOpts = {
+	allowUnregistered?: boolean;
+	minUptimeSec?: number;
+	listPidsFn?: (pattern: string) => number[];
+	getUptimeSecFn?: (pid: number) => number | null;
+	killFn?: (pid: number, signal: NodeJS.Signals) => void;
+};
+
+function getProcessElapsedSeconds(pid: number): number | null {
+	if (process.platform === 'win32') return null;
+	try {
+		const out = execFileSync('ps', ['-o', 'etimes=', '-p', String(pid)], {
+			encoding: 'utf8',
+			timeout: 2000,
+		}).trim();
+		if (!/^\d+$/.test(out)) return null;
+		const sec = Number(out);
+		return Number.isFinite(sec) && sec >= 0 ? sec : null;
+	} catch {
+		return null;
+	}
+}
+
+function listPidsByPattern(pattern: string): number[] {
 	try {
 		const out = execFileSync('pgrep', ['-f', pattern], {
 			encoding: 'utf8',
 			timeout: 3000,
 		});
-		const pids = out
+		return out
 			.split(/\s+/)
 			.map((s) => s.trim())
-			.filter((s) => /^\d+$/.test(s));
+			.filter((s) => /^\d+$/.test(s))
+			.map(Number);
+	} catch {
+		return [];
+	}
+}
+
+function pokeByPattern(
+	pattern: string,
+	opts?: Pick<PokeMonitoringOpts, 'minUptimeSec' | 'listPidsFn' | 'getUptimeSecFn' | 'killFn'>,
+): boolean {
+	try {
+		const listPids = opts?.listPidsFn ?? listPidsByPattern;
+		const getUptime = opts?.getUptimeSecFn ?? getProcessElapsedSeconds;
+		const kill = opts?.killFn ?? ((p: number, sig: NodeJS.Signals) => process.kill(p, sig));
+		const minUptimeSec = opts?.minUptimeSec ?? 0;
+		const pids = listPids(pattern);
 		let poked = false;
 		for (const pid of pids) {
+			if (minUptimeSec > 0) {
+				const uptime = getUptime(pid);
+				if (uptime !== null && uptime < minUptimeSec) continue;
+			}
 			try {
-				process.kill(Number(pid), 'SIGUSR1');
+				kill(pid, 'SIGUSR1');
 				poked = true;
 			} catch {
 				/* 进程已退出则忽略 */
@@ -187,9 +230,17 @@ export function pokeVrctlAgent(): boolean {
 	return pokeByPattern('^/bin/bash /rhos/etc/agent/vrctl\\.agent');
 }
 
-/** send/download 进程在 sleep 上守着 USR1；清 finish 或清空 uuid 后叫醒，避免继续用内存里的旧 uuid 报 VR3。 */
-export function pokeMonitoringAgent(): boolean {
-	return pokeByPattern('/rhos/etc/agent/monitoring\\.agent');
+/**
+ * send/download 进程在 sleep 上守着 USR1；清 finish 或清空 uuid 后叫醒，避免继续用内存里的旧 uuid 报 VR3。
+ * 兼容未在顶层注册 trap 的旧版 monitoring.agent：默认仅在已注册（.registration_finish 存在）
+ * 且进程启动超过 minUptimeSec（默认 3s）后才发送 SIGUSR1，防止启动/未注册等待期误杀进程。
+ */
+export function pokeMonitoringAgent(paths?: Paths, opts?: PokeMonitoringOpts): boolean {
+	if (paths && !opts?.allowUnregistered && !isAgentRegistrationOnline(paths)) {
+		return false;
+	}
+	const minUptimeSec = opts?.minUptimeSec ?? 3;
+	return pokeByPattern('/rhos/etc/agent/monitoring\\.agent', { ...opts, minUptimeSec });
 }
 
 /** monitoring.agent 采集完成后会把 conf/conf.json 移到 conf/monitoring/<timestamp>，需回退读最新快照。 */

@@ -347,7 +347,7 @@ export type PoolDeps = {
 	applyCleanClishFn?: typeof applyCleanPhysicalInterfaceViaClish;
 	suppressIpsFn?: typeof suppressUnappliedInterfaceIps;
 	buildSnapshotFn?: typeof buildNicRolesSnapshot;
-	pokeMonitoringFn?: () => boolean;
+	pokeMonitoringFn?: (paths?: Paths) => boolean;
 	syncDpdkWhitelistFn?: typeof syncVbrasStartupDpdkWhitelist;
 };
 
@@ -996,8 +996,12 @@ export async function runNicPoolApply(params: {
 		logs.push(`快照刷新: ${e instanceof Error ? e.message : String(e)}`);
 	}
 	if (addPcis.length > 0 || removePcis.length > 0 || vbrasRestarted) {
-		const poked = pokeMonFn();
-		logs.push(poked ? '已触发 monitoring-agent 立即刷新 VR3 接口列表' : 'monitoring-agent 触发跳过（可能未运行）');
+		const poked = pokeMonFn(params.paths);
+		logs.push(
+			poked
+				? '已触发 monitoring-agent 立即刷新 VR3 接口列表'
+				: 'monitoring-agent 触发跳过（未注册、刚启动或未运行）',
+		);
 	}
 
 	return {
@@ -1060,7 +1064,7 @@ export function resetFactoryDeviceIdentity(paths: Paths, logs: string[]): Factor
 
 	const firstClear = applyAgentCacheClear(paths, logs, '');
 	const vrctl = pokeVrctlAgent();
-	const mon = pokeMonitoringAgent();
+	const mon = finishCleared ? pokeMonitoringAgent(paths, { allowUnregistered: true }) : false;
 	logs.push(
 		`已通知 agent 重读身份（vrctl=${vrctl ? '是' : '否'}，monitoring=${mon ? '是' : '否'}）。uuid 需在「端点配置及IBR注册」重新填写并保存后才会再次注册。`,
 	);

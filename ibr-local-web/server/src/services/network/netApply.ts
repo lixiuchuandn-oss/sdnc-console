@@ -413,7 +413,7 @@ export async function applyInterfacesIpConfig(params: {
 	}
 
 	await syncNicRolesSnapshot(paths, logs, nicRolesAfter);
-	pokeMonitoringAgent();
+	pokeMonitoringAgent(paths);
 
 	return { ok: true, logs };
 }
