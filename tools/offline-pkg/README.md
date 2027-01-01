@@ -10,6 +10,8 @@
 
 `01` 与 `02` 已在干净环境用包内 `install.sh` 验证：不访问镜像仓库、不访问 npm。`03` 不是同一类纯离线包，见下文。
 
+本批核对：`01` 为平台 **1.1.0**，git `b5064bfb`，镜像构建号 `20270101-b5064bfb`。console 依赖锁 `23dc43c8df16a92bd69a8680b64962aded8dd1c7559b4ed7ea651beecce48371`，与热补丁 `sdnc-hotfix-1.1.0-hf.20270101-base1.1.0.zip`（只含 console）相同。`02` 为 Paas-VRv2 **2.0.0**，git `d1703db`。`03` 的 ipoe 提交为 `61e8b29a`，包内 vbras 为 `1.9.9-135~gd37e74f1`。热补丁在 SDNC 发布目录，不在这三个离线包里。
+
 解压后在**该包目录内**以 root 执行安装脚本（`sudo -i`）。装完后的业务顺序见同目录的 `业务配置指南.md`（《IBR 业务配置简要指南》）。仓库内权威副本为 `docs/sdnc-business-config-guide.md`。
 
 ---
@@ -166,13 +168,13 @@ bash install.sh
 
 - 安装目录 `/opt/paas-vr-v2`，systemd 服务 `paas-vr-v2.service`，监听 `3000`。
 - 验收：`systemctl is-active paas-vr-v2` 为 `active`，`curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/` 为 `200`。
-- 浏览器：`http://<设备>:3000/`。
+- 浏览器：`http://<设备>:3000/`。接入和身份在 **端点配置及IBR注册**，业务口在 **业务网卡** 接管；设备页不划分 WAN/LAN。
 - 与 `01` 无启动顺序依赖；设备要被云侧纳管时，再按现网流程把设备注册到 SDNC。
 - 卸载：`bash uninstall.sh`。
 
 ## 03 IBR agent（设备数据面）
 
-装在 **IBR 设备**上，交付 vbras / ipoe **1.9.9**（包内 deb 修订号以 `ipoe_pkg.tar.gz` 为准）。入口脚本是 `install_ipoe_deb.sh`，不是 `install.sh`。
+装在 **IBR 设备**上，交付 vbras / ipoe **1.9.9**。本包 vbras deb 为 `1.9.9-135~gd37e74f1`，ipoe 提交为 `61e8b29a`；安装脚本和 agent 与该提交一致。入口脚本是 `install_ipoe_deb.sh`，不是 `install.sh`。
 
 ```bash
 tar -xzf 03-ibr-agent-1.9.9-ubuntu2004.tar.gz
